@@ -135,6 +135,13 @@ class TestOverrideProvenance:
             raise AssertionError("runner without command not caught")
 
 
+import subprocess as _sp
+import sys as _sys
+def run(argv):
+    return _sp.run([_sys.executable, "-m", "expdesign.cli", *argv],
+                   capture_output=True, text=True)
+
+
 class TestDogfood2Fixes:
     def test_timeout_recorded_not_lost(self):
         from expdesign import dispatch as D
