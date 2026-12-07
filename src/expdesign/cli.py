@@ -161,16 +161,6 @@ def cmd_dispatch(args) -> int:
         print("DISPATCH REFUSED: " + reason, file=sys.stderr)
         return 3
     doc = json.loads(pr["doc"])
-    if args.dry_run:
-        prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],
-                                     doc["critical_unknowns"])
-        print(prompt)
-        return 0
-    arms = {a["name"]: a for a in led.arms()}
-    target = args.arm
-    if target not in arms:
-        print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
-        return 2
     doc_budget = doc.get("budget", {})
     ceiling = float(doc_budget.get("max_acquisition_minutes", 0) or 0)
     if ceiling:
@@ -185,6 +175,16 @@ def cmd_dispatch(args) -> int:
             return 3
         print(f"budget: {spent:.0f}/{ceiling:.0f} acquisition-min recorded",
               file=sys.stderr)
+    if args.dry_run:
+        prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],
+                                     doc["critical_unknowns"])
+        print(prompt)
+        return 0
+    arms = {a["name"]: a for a in led.arms()}
+    target = args.arm
+    if target not in arms:
+        print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
+        return 2
     did = led.decision_add(args.label or f"hand-{utc_now()}")
     arm_note = (f"\nARM CONTEXT: work under {arms[target]['path']} (isolated "
                 f"{arms[target]['kind']}). " if arms[target]["kind"] != "dir" else "\n")
