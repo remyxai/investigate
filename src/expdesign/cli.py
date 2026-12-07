@@ -54,6 +54,10 @@ def cmd_decide(args) -> int:
         return 0
     if args.submit:
         doc = _load_json(args.submit)
+        doc["_provenance"] = {"actor": args.actor or "agent",
+                              "recorded_at": utc_now()}
+        if getattr(args, "amendment_note", None):
+            doc["_amendment_note"] = args.amendment_note
         try:
             P.validate_prereg(doc)
         except P.PreregError as e:
@@ -94,6 +98,8 @@ def cmd_challenge(args) -> int:
         return 0
     if args.submit:
         doc = _load_json(args.submit)
+        doc["_provenance"] = {"actor": args.actor or "agent",
+                              "recorded_at": utc_now()}
         try:
             P.validate_challenge(doc)
         except P.PreregError as e:
@@ -271,11 +277,17 @@ def main() -> int:
     s.add_argument("--render-prompt", action="store_true")
     s.add_argument("--submit", metavar="FILE")
     s.add_argument("--lock", action="store_true")
+    s.add_argument("--actor", default=None,
+                   help="who authored this pre-registration (default: agent)")
+    s.add_argument("--amendment-note", default=None,
+                   help="required reason when superseding a locked pre-reg")
     s.set_defaults(func=cmd_decide)
 
     s = sub.add_parser("challenge")
     s.add_argument("--render-prompt", action="store_true")
     s.add_argument("--submit", metavar="FILE")
+    s.add_argument("--actor", default=None,
+                   help="who filed this challenge (default: agent)")
     s.set_defaults(func=cmd_challenge)
 
     s = sub.add_parser("arm"); s.add_argument("name")

@@ -106,3 +106,30 @@ class TestLockGate:
     def test_invalid_challenge_refused(self):
         r = P.lock_check(VALID, {"verdict": "maybe"}, "draft")
         assert r and "challenge invalid" in r
+
+
+class TestOverrideProvenance:
+    def test_human_baseline_override_via_human_challenge(self):
+        # A human may replace the baseline directly: their challenge IS the
+        # challenge; provenance records who decided. Still one uniform rule:
+        # nothing locks without an upheld challenge.
+        ch = {"verdict": "upheld", "reasoning": "human-selected",
+              "_provenance": {"actor": "human"}}
+        try:
+            P.validate_challenge(ch)
+        except P.PreregError:
+            raise AssertionError("human-filed challenge rejected")
+        assert P.lock_check(VALID, ch, "locked") is None
+
+    def test_manual_runner_pinning_validated(self):
+        doc = json.loads(json.dumps(VALID))
+        doc["runner"] = {"command": ["python3", "acquire.py", "--seeds", "0"],
+                         "cohort": "sst2[0:4000]@seed13", "notes": "pinned by human"}
+        P.validate_prereg(doc)  # accepted
+        doc["runner"] = {"cohort": "x"}  # command missing
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            assert "runner" in str(e)
+        else:
+            raise AssertionError("runner without command not caught")

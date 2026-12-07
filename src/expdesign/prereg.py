@@ -22,6 +22,11 @@ from typing import Any, Optional
 REQUIRED_TOP = ("question", "alternatives", "adversarial_baseline",
                 "critical_unknowns", "experiment_ladder", "budget",
                 "stopping_rule")
+# Optional, schema-checked when present:
+#   "runner": {"command": [...], "cohort": "...", "notes": "..."}
+#     — a manually pinned acquisition command; dispatch must run exactly this.
+#   "_provenance": {"actor": "...", "recorded_at": "..."}  (stamped by CLI)
+#   "_amendment_note": "..."  (required when superseding a locked pre-reg)
 
 CHALLENGE_REQUIRED = ("verdict", "reasoning")
 BASELINE_REQUIRED = ("name", "description", "why_strongest", "rejected_candidates")
@@ -103,6 +108,11 @@ def validate_prereg(doc: dict) -> None:
                 missing.append("'stopping_rule' must include an explicit 'inconclusive' "
                                "row — inconclusive results route somewhere, they do not "
                                "authorize scope expansion")
+
+    runner = doc.get("runner")
+    if runner is not None:
+        if not isinstance(runner, dict) or not runner.get("command"):
+            missing.append("'runner' when present needs a command list")
 
     if missing:
         raise PreregError(missing)
