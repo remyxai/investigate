@@ -134,7 +134,16 @@ def cmd_arm(args) -> int:
     else:
         dest.mkdir(parents=True, exist_ok=True)
         led.arm_add(args.name, str(dest), "dir")
-    _print_json({"record_type": "arm_added", "name": args.name, "path": str(dest)})
+    import subprocess as sp
+    sp.run(["chmod", "-R", "u+w", str(dest)], check=False)
+    writable = True
+    try:
+        (dest / ".writable").write_text("ok")
+        (dest / ".writable").unlink()
+    except OSError:
+        writable = False
+    _print_json({"record_type": "arm_added", "name": args.name, "path": str(dest),
+                 "writable": writable})
     return 0
 
 

@@ -108,7 +108,9 @@ def run_agent(prompt: str, cwd: Path, timeout: int = 3600) -> tuple[str, float]:
     cmd = os.environ.get("EXPDESIGN_AGENT_CMD", "claude -p --output-format json")
     argv = cmd.split()
     if argv[0] == "claude":
-        argv = ["claude", "-p", "--output-format", "json"]
+        # hands must be able to write/execute inside their arm worktree
+        argv = ["claude", "-p", "--output-format", "json"] + os.environ.get(
+            "EXPDESIGN_AGENT_ARGS", "--permission-mode acceptEdits").split()
     t0 = time.time()
     proc = subprocess.run(argv, input=prompt, cwd=str(cwd), capture_output=True,
                           text=True, timeout=timeout)
