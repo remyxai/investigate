@@ -105,9 +105,12 @@ def cmd_challenge(args) -> int:
         except P.PreregError as e:
             print("challenge invalid: " + e.args[0], file=sys.stderr)
             return 2
+        rounds = led.db.execute("SELECT COUNT(*) c FROM challenges"
+                                ).fetchone()["c"] + 1
+        doc["_round"] = rounds
         cid = led.challenge_submit(doc)
         _print_json({"record_type": "challenge_recorded", "id": cid,
-                     "verdict": doc["verdict"]})
+                     "round": rounds, "verdict": doc["verdict"]})
         return 0
     print("challenge needs --render-prompt | --submit FILE", file=sys.stderr)
     return 2
@@ -168,6 +171,20 @@ def cmd_dispatch(args) -> int:
     if target not in arms:
         print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
         return 2
+    doc_budget = doc.get("budget", {})
+    ceiling = float(doc_budget.get("max_acquisition_minutes", 0) or 0)
+    if ceiling:
+        spent = sum(e["value"] or 0 for e in led.entries()
+                    if e["kind"] == "acquisition_minutes")
+        if spent >= ceiling:
+            print(f"DISPATCH REFUSED: acquisition budget exhausted "
+                  f"({spent:.0f}/{ceiling:.0f} min recorded; the ceiling is a "
+                  f"ceiling, not a suggestion — amend the pre-registration "
+                  f"with --amendment-note if more is truly warranted)",
+                  file=sys.stderr)
+            return 3
+        print(f"budget: {spent:.0f}/{ceiling:.0f} acquisition-min recorded",
+              file=sys.stderr)
     did = led.decision_add(args.label or f"hand-{utc_now()}")
     arm_note = (f"\nARM CONTEXT: work under {arms[target]['path']} (isolated "
                 f"{arms[target]['kind']}). " if arms[target]["kind"] != "dir" else "\n")
@@ -178,6 +195,13 @@ def cmd_dispatch(args) -> int:
     text, wall = D.run_agent(prompt, cwd=cwd, timeout=args.timeout)
     parsed = D.parse_hand(text)
     hid = led.hand_record(did, target, prompt, text, parsed, wall)
+    if text.startswith("__AGENT_TIMEOUT__") or text.startswith("__AGENT_ERROR__"):
+        led.entry_add("hand_failure", 1.0, decision=did, arm=target,
+                      notes=f"hand {hid}: {text.splitlines()[0]}")
+    if not parsed.get("parse_ok"):
+        print(f"note: hand {hid} return UNPARSEABLE — consider one re-dispatch "
+              f"with the same arm (format miss, not agent failure)",
+              file=sys.stderr)
     led.entry_add("agent_wall_seconds", round(wall, 1), decision=did, arm=target,
                   notes=f"hand {hid}")
     if parsed.get("cost_minutes") not in (None, ""):

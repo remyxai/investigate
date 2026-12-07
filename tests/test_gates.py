@@ -133,3 +133,40 @@ class TestOverrideProvenance:
             assert "runner" in str(e)
         else:
             raise AssertionError("runner without command not caught")
+
+
+class TestDogfood2Fixes:
+    def test_timeout_recorded_not_lost(self):
+        from expdesign import dispatch as D
+        import subprocess
+        # a command that times out instantly with timeout=1
+        text, wall = D.run_agent("x", cwd=__import__("pathlib").Path("/tmp"),
+                                 timeout=1)
+        assert text.startswith(("__AGENT_TIMEOUT__", "__AGENT_ERROR__"))
+
+    def test_budget_gate_refuses_at_ceiling(self, tmp_path, monkeypatch):
+        import json as j
+        from expdesign.ledger import Ledger
+        monkeypatch.chdir(tmp_path)
+        run(["init", "Q?"])
+        doc = {"question": "Q?", "alternatives": [{"name": "X", "description": "p"}],
+            "adversarial_baseline": {"name": "b", "description": "d",
+                "why_strongest": "s",
+                "rejected_candidates": [{"name": "w", "why_rejected": "r"}]},
+            "critical_unknowns": ["u"],
+            "experiment_ladder": [{"fidelity": 0, "description": "read", "est_cost": "m"}],
+            "budget": {"max_acquisition_minutes": 10, "max_wall_hours": 1},
+            "stopping_rule": {"outcomes": [
+                {"label": "X wins", "decision": "a"},
+                {"label": "inconclusive", "decision": "b"}]}}
+        (tmp_path / "p.json").write_text(j.dumps(doc))
+        run(["decide", "--submit", "p.json"])
+        (tmp_path / "c.json").write_text(j.dumps(
+            {"verdict": "upheld", "reasoning": "r"}))
+        run(["challenge", "--submit", "c.json"])
+        run(["decide", "--lock"])
+        run(["arm", "A"])
+        led = Ledger(tmp_path / ".expdesign")
+        led.entry_add("acquisition_minutes", 10.0)  # at the ceiling
+        r = run(["dispatch", "--arm", "A", "--dry-run"])
+        assert r.returncode == 3 and "budget exhausted" in r.stderr

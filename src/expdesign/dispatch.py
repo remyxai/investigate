@@ -108,12 +108,23 @@ def run_agent(prompt: str, cwd: Path, timeout: int = 3600) -> tuple[str, float]:
     cmd = os.environ.get("EXPDESIGN_AGENT_CMD", "claude -p --output-format json")
     argv = cmd.split()
     if argv[0] == "claude":
-        # hands must be able to write/execute inside their arm worktree
+        # hands must be able to write/execute inside their arm worktree; the
+        # default grants file edits plus scoped python (acceptEdits alone
+        # auto-denies interpreters — measured in dogfood2)
+        default_args = ("--permission-mode acceptEdits "
+                        "--allowedTools Bash(python3:*)")
         argv = ["claude", "-p", "--output-format", "json"] + os.environ.get(
-            "EXPDESIGN_AGENT_ARGS", "--permission-mode acceptEdits").split()
+            "EXPDESIGN_AGENT_ARGS", default_args).split()
     t0 = time.time()
-    proc = subprocess.run(argv, input=prompt, cwd=str(cwd), capture_output=True,
-                          text=True, timeout=timeout)
+    try:
+        proc = subprocess.run(argv, input=prompt, cwd=str(cwd), capture_output=True,
+                              text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        partial = (e.stdout or b"").decode("utf-8", "replace") if isinstance(
+            e.stdout, bytes) else (e.stdout or "")
+        return f"__AGENT_TIMEOUT__ after {timeout}s\n{partial}", time.time() - t0
+    except (OSError, ValueError) as e:
+        return f"__AGENT_ERROR__ {type(e).__name__}: {e}", time.time() - t0
     wall = time.time() - t0
     out = proc.stdout.strip()
     # claude -p --output-format json wraps the text in {"result": ...}, but
