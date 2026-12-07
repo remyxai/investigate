@@ -1,0 +1,309 @@
+"""expdesign CLI — local-first experimental decision intelligence."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+from . import dispatch as D
+from . import prereg as P
+from .ledger import Ledger, find_root, utc_now
+from .receipts import emit_receipt
+
+
+def _load_json(path: str) -> dict:
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise SystemExit(f"cannot read JSON from {path}: {e}")
+
+
+def _print_json(obj) -> None:
+    print(json.dumps(obj, indent=1, sort_keys=True))
+
+
+# --- subcommands ---------------------------------------------------------
+
+def cmd_init(args) -> int:
+    root = Path.cwd() / ".expdesign"
+    root.mkdir(exist_ok=False)
+    led = Ledger(root)
+    led.set_meta("question", args.question)
+    led.set_meta("created_at", utc_now())
+    _print_json({"record_type": "investigation", "root": str(root),
+                 "question": args.question, "version": __version__})
+    return 0
+
+
+def cmd_gather(args) -> int:
+    led = Ledger(find_root())
+    gid = led.gather_add(args.kind, args.ref, args.note or "")
+    _print_json({"record_type": "gathered", "id": gid, "kind": args.kind,
+                 "ref": args.ref})
+    return 0
+
+
+def cmd_decide(args) -> int:
+    led = Ledger(find_root())
+    if args.render_prompt:
+        q = led.meta("question")
+        _print_json({"prompt": D.build_decide_prompt(q, led.gather_all())})
+        return 0
+    if args.submit:
+        doc = _load_json(args.submit)
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            print(e.args[0], file=sys.stderr)
+            return 2
+        pid = led.prereg_submit(doc)
+        _print_json({"record_type": "prereg_submitted", "id": pid,
+                     "note": "validate + challenge, then 'decide lock'"})
+        return 0
+    if args.lock:
+        pr = led.prereg_latest()
+        ch = led.challenge_latest()
+        reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
+                              json.loads(ch["doc"]) if ch else None,
+                              pr["status"] if pr else None)
+        if reason and reason.startswith("pre-registration is"):
+            led.prereg_lock(pr["id"])
+            _print_json({"record_type": "prereg_locked", "id": pr["id"]})
+            return 0
+        if reason:
+            print("refused: " + reason, file=sys.stderr)
+            return 3
+        led.prereg_lock(pr["id"])
+        _print_json({"record_type": "prereg_locked", "id": pr["id"]})
+        return 0
+    print("decide needs --render-prompt | --submit FILE | --lock", file=sys.stderr)
+    return 2
+
+
+def cmd_challenge(args) -> int:
+    led = Ledger(find_root())
+    if args.render_prompt:
+        pr = led.prereg_latest()
+        if not pr:
+            print("refused: submit a pre-registration first", file=sys.stderr)
+            return 3
+        _print_json({"prompt": D.build_challenge_prompt(json.loads(pr["doc"]))})
+        return 0
+    if args.submit:
+        doc = _load_json(args.submit)
+        try:
+            P.validate_challenge(doc)
+        except P.PreregError as e:
+            print("challenge invalid: " + e.args[0], file=sys.stderr)
+            return 2
+        cid = led.challenge_submit(doc)
+        _print_json({"record_type": "challenge_recorded", "id": cid,
+                     "verdict": doc["verdict"]})
+        return 0
+    print("challenge needs --render-prompt | --submit FILE", file=sys.stderr)
+    return 2
+
+
+def cmd_arm(args) -> int:
+    led = Ledger(find_root())
+    root = find_root()
+    dest = root.parent / "arms" / args.name
+    dest.parent.mkdir(exist_ok=True)
+    if args.source:
+        if args.source.endswith(".git") or Path(args.source, ".git").exists():
+            argv = ["git", "clone", "-q"]
+            if args.base:
+                argv += ["--branch", args.base]
+            argv += [args.source, str(dest)]
+            subprocess.run(argv, check=True)
+            sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
+                                 capture_output=True, text=True, check=True
+                                 ).stdout.strip()
+            led.arm_add(args.name, str(dest), "git-clone", sha)
+        else:
+            raise SystemExit("--source must be a git repo path or URL")
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        led.arm_add(args.name, str(dest), "dir")
+    _print_json({"record_type": "arm_added", "name": args.name, "path": str(dest)})
+    return 0
+
+
+def cmd_dispatch(args) -> int:
+    led = Ledger(find_root())
+    pr = led.prereg_latest()
+    ch = led.challenge_latest()
+    reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
+                          json.loads(ch["doc"]) if ch else None,
+                          pr["status"] if pr else None)
+    if reason:
+        print("DISPATCH REFUSED: " + reason, file=sys.stderr)
+        return 3
+    doc = json.loads(pr["doc"])
+    if args.dry_run:
+        prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],
+                                     doc["critical_unknowns"])
+        print(prompt)
+        return 0
+    arms = {a["name"]: a for a in led.arms()}
+    target = args.arm
+    if target not in arms:
+        print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
+        return 2
+    did = led.decision_add(args.label or f"hand-{utc_now()}")
+    arm_note = (f"\nARM CONTEXT: work under {arms[target]['path']} (isolated "
+                f"{arms[target]['kind']}). " if arms[target]["kind"] != "dir" else "\n")
+    prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],
+                                 doc["critical_unknowns"], arm_note)
+    cwd = Path(arms[target]["path"])
+    print(f"dispatching {did} to arm '{target}' (cwd={cwd}) ...", file=sys.stderr)
+    text, wall = D.run_agent(prompt, cwd=cwd, timeout=args.timeout)
+    parsed = D.parse_hand(text)
+    hid = led.hand_record(did, target, prompt, text, parsed, wall)
+    led.entry_add("agent_wall_seconds", round(wall, 1), decision=did, arm=target,
+                  notes=f"hand {hid}")
+    if parsed.get("cost_minutes") not in (None, ""):
+        try:
+            led.entry_add("acquisition_minutes", float(parsed["cost_minutes"]),
+                          decision=did, arm=target, notes=f"self-reported, hand {hid}")
+        except ValueError:
+            pass
+    _print_json({"record_type": "hand_recorded", "hand_id": hid, "decision": did,
+                 "arm": target, "parse_ok": parsed.get("parse_ok"),
+                 "phase1": parsed.get("phase1"), "phase2": parsed.get("phase2"),
+                 "executions": parsed.get("executions"),
+                 "wall_seconds": round(wall, 1)})
+    return 0
+
+
+def cmd_score(args) -> int:
+    led = Ledger(find_root())
+    doc = _load_json(args.file)
+    hid = led.entry_add("score", float(doc.get("correct", 0.0)),
+                        decision=doc.get("decision", ""), arm=doc.get("arm", ""),
+                        notes=doc.get("notes", ""))
+    _print_json({"record_type": "score_recorded", "entry": hid})
+    return 0
+
+
+def cmd_receipt(args) -> int:
+    out = emit_receipt(Path(args.evidence), args.claim,
+                       json.loads(args.scope),
+                       instrument_path=Path(args.instrument) if args.instrument else None)
+    _print_json({"record_type": "receipt", "path": str(out)})
+    return 0
+
+
+def cmd_ledger(args) -> int:
+    led = Ledger(find_root())
+    pr = led.prereg_latest()
+    rows = led.entries()
+    _print_json({
+        "question": led.meta("question"),
+        "prereg_status": pr["status"] if pr else None,
+        "arms": [a["name"] for a in led.arms()],
+        "entries": [{"kind": r["kind"], "value": r["value"], "arm": r["arm"],
+                     "decision": r["decision"]} for r in rows],
+    })
+    return 0
+
+
+def cmd_resume(args) -> int:
+    led = Ledger(find_root())
+    pr = led.prereg_latest()
+    ch = led.challenge_latest()
+    reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
+                          json.loads(ch["doc"]) if ch else None,
+                          pr["status"] if pr else None)
+    _print_json({
+        "question": led.meta("question"),
+        "prereg": pr["status"] if pr else "none",
+        "cleared_to_dispatch": reason is None,
+        "blocker": reason,
+        "gathered": len(led.gather_all()),
+        "arms": [a["name"] for a in led.arms()],
+        "hands": led.db.execute("SELECT COUNT(*) c FROM hands").fetchone()["c"],
+    })
+    return 0
+
+
+def cmd_close(args) -> int:
+    led = Ledger(find_root())
+    pr = led.prereg_latest()
+    if not pr:
+        print("no pre-registration to close against", file=sys.stderr)
+        return 3
+    rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
+    match = next((o for o in rule
+                  if o.get("label", "").lower() == args.outcome.lower()), None)
+    if not match:
+        labels = [o.get("label") for o in rule]
+        print(f"outcome '{args.outcome}' is not a pre-committed row ({labels}); "
+              "closing under an unregistered outcome is how scope creeps in",
+              file=sys.stderr)
+        return 3
+    led.entry_add("close", 0.0, notes=json.dumps(
+        {"outcome": args.outcome, "decision": match.get("decision")}))
+    _print_json({"record_type": "closed", "outcome": args.outcome,
+                 "pre_committed_decision": match.get("decision")})
+    return 0
+
+
+# --- entrypoint ----------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="expdesign",
+                                 description=__doc__)
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("init"); s.add_argument("question"); s.set_defaults(func=cmd_init)
+    s = sub.add_parser("gather")
+    s.add_argument("--kind", required=True,
+                   choices=["internal-code", "internal-history", "external"])
+    s.add_argument("--ref", required=True); s.add_argument("--note", default="")
+    s.set_defaults(func=cmd_gather)
+
+    s = sub.add_parser("decide")
+    s.add_argument("--render-prompt", action="store_true")
+    s.add_argument("--submit", metavar="FILE")
+    s.add_argument("--lock", action="store_true")
+    s.set_defaults(func=cmd_decide)
+
+    s = sub.add_parser("challenge")
+    s.add_argument("--render-prompt", action="store_true")
+    s.add_argument("--submit", metavar="FILE")
+    s.set_defaults(func=cmd_challenge)
+
+    s = sub.add_parser("arm"); s.add_argument("name")
+    s.add_argument("--source"); s.add_argument("--base")
+    s.set_defaults(func=cmd_arm)
+
+    s = sub.add_parser("dispatch"); s.add_argument("--arm", required=True)
+    s.add_argument("--label"); s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--timeout", type=int, default=3600)
+    s.set_defaults(func=cmd_dispatch)
+
+    s = sub.add_parser("score"); s.add_argument("--file", required=True)
+    s.set_defaults(func=cmd_score)
+
+    s = sub.add_parser("receipt"); s.add_argument("evidence")
+    s.add_argument("--claim", action="append", required=True)
+    s.add_argument("--scope", required=True)
+    s.add_argument("--instrument")
+    s.set_defaults(func=cmd_receipt)
+
+    s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
+    s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
+    s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
+    s.set_defaults(func=cmd_close)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,163 @@
+"""Sqlite investigation ledger — the spine of an expdesign investigation.
+
+Every investigation lives in a `.expdesign/` directory containing `ledger.db`.
+State is append-mostly: hands and ledger entries are records of what happened;
+the pre-registration is the one document whose lifecycle (draft -> locked) is
+gated, because dispatch refuses to run against an unlocked pre-registration.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS gather(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ref TEXT NOT NULL,
+  note TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS prereg(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL, status TEXT NOT NULL,
+  created_at TEXT NOT NULL, locked_at TEXT);
+CREATE TABLE IF NOT EXISTS challenges(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS arms(
+  name TEXT PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL, pinned TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS decisions(
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, status TEXT NOT NULL,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hands(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, decision TEXT NOT NULL, arm TEXT NOT NULL,
+  prompt TEXT NOT NULL, raw TEXT, parsed TEXT, wall_seconds REAL,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS entries(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, decision TEXT, arm TEXT, kind TEXT NOT NULL,
+  value REAL, notes TEXT, created_at TEXT NOT NULL);
+"""
+
+ROOT_DIRNAME = ".expdesign"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def find_root(start: Optional[Path] = None) -> Path:
+    """Walk up from `start` (default cwd) to find a .expdesign directory."""
+    p = (start or Path.cwd()).resolve()
+    while True:
+        cand = p / ROOT_DIRNAME
+        if cand.is_dir():
+            return cand
+        if p.parent == p:
+            raise SystemExit("not inside an investigation: no .expdesign/ found (run `expdesign init`)")
+        p = p.parent
+
+
+class Ledger:
+    def __init__(self, root: Path):
+        self.root = root
+        self.db = sqlite3.connect(root / "ledger.db")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    # -- meta -----------------------------------------------------------
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.db.commit()
+
+    def meta(self, key: str) -> Optional[str]:
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    # -- gather ---------------------------------------------------------
+    def gather_add(self, kind: str, ref: str, note: str = "") -> int:
+        cur = self.db.execute(
+            "INSERT INTO gather(kind,ref,note,created_at) VALUES(?,?,?,?)",
+            (kind, ref, note, utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def gather_all(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM gather ORDER BY id")]
+
+    # -- prereg ---------------------------------------------------------
+    def prereg_submit(self, doc: dict) -> int:
+        cur = self.db.execute(
+            "INSERT INTO prereg(doc,status,created_at) VALUES(?,?,?)",
+            (json.dumps(doc, indent=1, sort_keys=True), "draft", utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def prereg_latest(self) -> Optional[dict]:
+        row = self.db.execute(
+            "SELECT * FROM prereg ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def prereg_lock(self, prereg_id: int) -> None:
+        self.db.execute(
+            "UPDATE prereg SET status='locked', locked_at=? WHERE id=?",
+            (utc_now(), prereg_id))
+        self.db.commit()
+
+    def challenge_submit(self, doc: dict) -> int:
+        cur = self.db.execute(
+            "INSERT INTO challenges(doc,created_at) VALUES(?,?)",
+            (json.dumps(doc, indent=1, sort_keys=True), utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def challenge_latest(self) -> Optional[dict]:
+        row = self.db.execute(
+            "SELECT * FROM challenges ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    # -- arms -----------------------------------------------------------
+    def arm_add(self, name: str, path: str, kind: str, pinned: str = "") -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO arms(name,path,kind,pinned,created_at) "
+            "VALUES(?,?,?,?,?)", (name, path, kind, pinned, utc_now()))
+        self.db.commit()
+
+    def arms(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM arms ORDER BY name")]
+
+    # -- decisions / hands / entries ------------------------------------
+    def decision_add(self, label: str) -> str:
+        did = "d_" + uuid.uuid4().hex[:12]
+        self.db.execute(
+            "INSERT INTO decisions(id,label,status,created_at) VALUES(?,?,?,?)",
+            (did, label, "open", utc_now()))
+        self.db.commit()
+        return did
+
+    def hand_record(self, decision: str, arm: str, prompt: str, raw: str,
+                    parsed: dict, wall_seconds: float) -> int:
+        cur = self.db.execute(
+            "INSERT INTO hands(decision,arm,prompt,raw,parsed,wall_seconds,created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (decision, arm, prompt, raw, json.dumps(parsed, indent=1),
+             wall_seconds, utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def entry_add(self, kind: str, value: float, decision: str = "",
+                  arm: str = "", notes: str = "") -> int:
+        cur = self.db.execute(
+            "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (decision or "", arm or "", kind, value, notes, utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def entries(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM entries ORDER BY id")]

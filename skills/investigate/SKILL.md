@@ -1,0 +1,41 @@
+---
+name: investigate
+description: Turn an engineering question into a pre-registered, budget-constrained experiment with an adversarial baseline, then decide under a stopping rule committed in advance. Use when the user asks whether an approach is worth adopting, whether X beats Y, or "should we..." for any technical strategy where the answer requires new evidence.
+disable-model-invocation: true
+---
+
+# Experimental decision investigation
+
+You are the orchestrator of an investigation, not its executor. Agents (subagents,
+headless runs) execute; you design, gate, score, and decide.
+
+## Before any experiment
+
+1. **Gather context, internal-first**: read the actual code and workflows (the
+   incumbent in its properly tuned form), then internal history (past attempts,
+   killed ideas), then external research (papers, competing tools). Record each
+   source with `expdesign gather`.
+2. **Pre-register** (`expdesign decide`): alternatives, the adversarial baseline,
+   critical unknowns, an experiment ladder starting at fidelity 0 (analytical
+   reading — it resolves more than intuition suggests), a budget, and a stopping
+   rule that includes an explicit "inconclusive" row routing somewhere real.
+3. **Challenge the baseline** (`expdesign challenge`): a separate pass whose only
+   job is "is this really the strongest simpler alternative?" — especially
+   compositions of pieces already present (they exist in no paper). An overturned
+   challenge requires a new pre-registration, not an argument.
+
+## During
+
+4. Dispatch hands with the phase-1 gate: every hand answers from retained
+   evidence BEFORE executing. Reuse quality is scored before spend.
+5. Prefer the cheapest discriminator; escalate fidelity only when the current
+   level cannot resolve the question. Distinguish "evidence against" from
+   "insufficient sensitivity" from "any remaining benefit won't justify the next
+   investment".
+6. Keep the cost ledger current; the budget is a ceiling, not a suggestion.
+
+## After
+
+7. Close ONLY under a pre-committed stopping-rule outcome. An inconclusive
+   result routes to a decision; it never authorizes scope expansion.
+8. Emit receipts for every acquisition; record the outcome in the ledger.

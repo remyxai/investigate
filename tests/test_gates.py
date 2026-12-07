@@ -1,0 +1,108 @@
+"""Gate tests: the discipline layer must refuse what it claims to refuse."""
+from __future__ import annotations
+
+import json
+
+from expdesign import prereg as P
+
+VALID = {
+    "question": "Adopt X or keep Y?",
+    "alternatives": [{"name": "X", "description": "proposed"},
+                     {"name": "Y", "description": "incumbent, tuned"}],
+    "adversarial_baseline": {
+        "name": "Y-tuned + fresh reviewer",
+        "description": "incumbent with matched information access",
+        "why_strongest": "composes pieces already present; exists in no paper",
+        "rejected_candidates": [
+            {"name": "bare Y", "why_rejected": "caricature; not its tuned form"}],
+    },
+    "critical_unknowns": ["delta under matched cohort"],
+    "experiment_ladder": [
+        {"fidelity": 0, "description": "read code/tests", "est_cost": "minutes"},
+        {"fidelity": 2, "description": "paired pilot", "est_cost": "~1h"}],
+    "budget": {"max_acquisition_minutes": 60, "max_wall_hours": 4},
+    "stopping_rule": {"outcomes": [
+        {"label": "X wins", "decision": "adopt X"},
+        {"label": "inconclusive", "decision": "keep Y; revisit in Q1"}]},
+}
+
+UPHELD = {"verdict": "upheld", "reasoning": "checked compositions; none stronger"}
+
+
+def _mutate(remove=None, **overrides):
+    doc = json.loads(json.dumps(VALID))
+    for k in (remove or []):
+        doc.pop(k, None)
+    doc.update(overrides)
+    return doc
+
+
+class TestPreregValidation:
+    def test_valid_passes(self):
+        P.validate_prereg(VALID)
+
+    def test_missing_each_top_field(self):
+        for k in ("question", "adversarial_baseline", "budget", "stopping_rule"):
+            try:
+                P.validate_prereg(_mutate(remove=[k]))
+            except P.PreregError as e:
+                assert f"'{k}'" in str(e) or k in str(e)
+            else:
+                raise AssertionError(f"{k} removal not caught")
+
+    def test_no_rejected_candidates_rejected(self):
+        doc = _mutate()
+        doc["adversarial_baseline"]["rejected_candidates"] = []
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            assert "rejected_candidates" in str(e)
+        else:
+            raise AssertionError("empty rejected_candidates not caught")
+
+    def test_inconclusive_row_required(self):
+        doc = _mutate()
+        doc["stopping_rule"]["outcomes"] = [{"label": "X wins", "decision": "adopt"}]
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            assert "inconclusive" in str(e)
+        else:
+            raise AssertionError("missing inconclusive row not caught")
+
+    def test_ladder_must_start_low_and_have_costs(self):
+        doc = _mutate()
+        doc["experiment_ladder"] = [
+            {"fidelity": 3, "description": "full run"}]
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            assert "est_cost" in str(e)
+        else:
+            raise AssertionError("costless ladder step not caught")
+
+
+class TestLockGate:
+    def test_no_prereg_refused(self):
+        r = P.lock_check(None, None, None)
+        assert r and "no pre-registration" in r
+
+    def test_unchallenged_refused(self):
+        r = P.lock_check(VALID, None, "draft")
+        assert r and "not challenged" in r
+
+    def test_overturned_refused(self):
+        ch = {"verdict": "overturned", "reasoning": "stronger composite exists"}
+        r = P.lock_check(VALID, ch, "draft")
+        assert r and "OVERTURNED" in r
+
+    def test_upheld_unlocked_refused(self):
+        r = P.lock_check(VALID, UPHELD, "draft")
+        assert r and "not locked" in r
+
+    def test_upheld_locked_cleared(self):
+        assert P.lock_check(VALID, UPHELD, "locked") is None
+
+    def test_invalid_challenge_refused(self):
+        r = P.lock_check(VALID, {"verdict": "maybe"}, "draft")
+        assert r and "challenge invalid" in r
