@@ -114,13 +114,25 @@ def run_agent(prompt: str, cwd: Path, timeout: int = 3600) -> tuple[str, float]:
                           text=True, timeout=timeout)
     wall = time.time() - t0
     out = proc.stdout.strip()
-    # claude -p --output-format json wraps the text in {"result": ...}
-    try:
-        payload = json.loads(out)
-        if isinstance(payload, dict) and "result" in payload:
-            out = payload["result"]
-    except json.JSONDecodeError:
-        pass
+    # claude -p --output-format json wraps the text in {"result": ...}, but
+    # warning/banner lines may precede the JSON object — find the first line
+    # that begins a parseable JSON object.
+    payload = None
+    for line in out.splitlines():
+        ls = line.strip()
+        if ls.startswith("{"):
+            try:
+                payload = json.loads(ls)
+                break
+            except json.JSONDecodeError:
+                continue
+    if payload is None and out.startswith("{"):
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError:
+            payload = None
+    if isinstance(payload, dict) and "result" in payload:
+        out = payload["result"]
     return out, wall
 
 
