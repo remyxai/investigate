@@ -284,18 +284,15 @@ function render(b) {
       </div>`;
     }
   }
-  const chalHtml = challenges.map(c => {
+  const chalHtml = challenges.map((c, i) => {
     const d = c.doc || {};
-    const r = d.reasoning || '';
-    let title = 'Design review finding';
-    if (/elementwise|clip|winsor/i.test(r)) title = 'Could a simpler change eliminate the need?';
-    else if (/horizon|short.run|invert/i.test(r)) title = 'Are we learning the wrong lesson?';
-    else if (/routing|unrouted|total/i.test(r)) title = 'What happens in the untested branches?';
-    else if (/single.seed|one.seed/i.test(r)) title = 'Is one data point enough to conclude?';
+    const pres = (b.presentation?.challenges || [])[i] || {};
+    const title = pres.title || `Round ${d._round || i + 1}`;
     return `<div class="item">
       <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
       <span class="label" style="font-size:.8rem">${esc(title)}</span>
-      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(r)}</div></details></div>
+      ${pres.finding ? `<div class="detail" style="color:var(--text)">${esc(pres.finding)}</div>` : ''}
+      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
     </div>`;
   }).join('');
 
@@ -333,7 +330,7 @@ function render(b) {
 
   $('#app').innerHTML = `
     <div class="hero">
-      <div class="tag">${close?.outcome ? 'Investigation' : 'Design review complete'}</div>
+      <div class="tag">${close?.outcome ? 'Investigation' : (challenges.length > 0 ? 'Design review complete · experiments pending' : 'Investigation started')}</div>
       <h1>${esc(b.question || 'Untitled')}</h1>
       <div class="meta">
         ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
@@ -351,53 +348,27 @@ function render(b) {
     <div class="content">
       ${findings.length || close?.rationale
       ? `<div class="card"><h2>Key findings</h2>${findingsHtml}</div>`
-      : `<div class="card"><h2>What the design review uncovered</h2>
-          ${challenges.filter(c=>c.doc?.verdict==='overturned').map((c,i) => {
-            const d = c.doc || {};
-            const r = d.reasoning || '';
-            // Extract the key tension from the reasoning
-            let title = '';
-            if (/elementwise|clip|winsor/i.test(r)) title = 'A simpler approach was overlooked';
-            else if (/horizon|short.run|invert/i.test(r)) title = 'Short experiments can select misleading configurations';
-            else if (/routing|unrouted|total/i.test(r)) title = 'Some outcomes could produce unjustified conclusions';
-            else if (/single.seed|one.seed/i.test(r)) title = 'Single-seed results were given too much authority';
-            else title = 'Design weakness identified';
-            return `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(title)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(r.slice(0,120))}…</span></span></div>`;
-          }).join('')}
-          ${(prereg.experiment_ladder||[]).length ? `<div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>Next experiment:</strong> ${esc((prereg.experiment_ladder||[])[0]?.description.slice(0,100) || 'planned')}…</span></div>` : ''}
+      : (b.presentation?.discoveries || []).length
+      ? `<div class="card"><h2>What the design review uncovered</h2>
+          ${b.presentation.discoveries.map(d =>
+            `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(d.title)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(d.finding||'')}</span></span></div>`
+          ).join('')}
+          ${(prereg.experiment_ladder||[]).filter(l => !l.completed).length
+            ? `<div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>Next experiment:</strong> ${esc((prereg.experiment_ladder||[]).find(l => !l.completed)?.description.slice(0,100) || 'planned')}…</span></div>`
+            : ''}
+        </div>`
+      : `<div class="card"><h2>Investigation plan</h2>
+          <div class="finding"><span class="mark" style="color:var(--accent)">◎</span><span class="text">Pre-registered · awaiting execution</span></div>
         </div>`}
       ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
       ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
 
-      ${skill.name ? `<div class="install">
-        <h2>Continue this investigation</h2>
-        <p>Import this bundle and pick up the open questions:</p>
-        <code>${esc(skill.install)}</code>
-        <p>Then: <code style="display:inline;background:var(--text);color:var(--accent-soft);padding:.15rem .4rem;border-radius:4px;font-size:.76rem">/investigate continue from ${esc(manifest.digest?.slice(0,8) || 'this bundle')}</code></p>
-        <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
-      </div>` : ''}
+      
 
-      ${(() => {
-      const insights = [];
-      for (const g of gathered) {
-        const ref = (g.ref||'').toLowerCase();
-        const note = (g.note||'');
-        if (ref.includes('rode_merit')) {
-          insights.push({learned: 'Short-run optimizer rankings can invert at full budget', applied: 'Tuning refinement set at evaluation horizon'});
-          insights.push({learned: 'Closest architectural relative is not the strongest comparator', applied: 'Comparator set expanded beyond closest relative'});
-          insights.push({learned: 'Existing experimental harness and sweep protocol', applied: 'Reused measurement environment'});
-        } else if (ref.includes('root_investigation') && ref.includes('readiness')) {
-          insights.push({learned: 'Filing playbook and upstream conventions', applied: 'Sequencing and timing of upstream PR'});
-        } else if (ref.includes('portfolio') || ref.includes('triage')) {
-          insights.push({learned: 'Portfolio prioritization and validation lessons', applied: 'Activation-witness requirements retained'});
-        }
-      }
-      if (!insights.length) return '';
-      const seen = new Set();
-      return `<div class="card"><h2>Knowledge reused</h2>${insights.filter(i => !seen.has(i.learned) && seen.add(i.learned)).map(i =>
-        `<div class="item"><span class="label" style="font-size:.85rem">${esc(i.learned)}</span><div class="detail">→ ${esc(i.applied)}</div></div>`
-      ).join('')}</div>`;
-    })()}
+      ${((b.presentation?.reused_knowledge || []).length)
+        ? `<div class="card"><h2>Knowledge reused</h2>${b.presentation.reused_knowledge.map(r =>
+      `<div class="item"><span class="label" style="font-size:.85rem">${esc(r.learned)}</span><div class="detail">→ ${esc(r.applied)} <span style="opacity:.6">(${esc(r.source || '')})</span></div></div>`
+    ).join('')}</div>` : ''}
 
       <details><summary>How we investigated</summary>
         <div class="card"><h2>Alternatives</h2>${alts}</div>
@@ -408,8 +379,16 @@ function render(b) {
         ${gatheredHtml ? `<div class="card"><h2>Sources</h2>${gatheredHtml}</div>` : ''}
       </details>
 
+      ${skill.name ? `<div class="install">
+        <h2>Continue this investigation</h2>
+        <p>Import this bundle and pick up the open questions:</p>
+        <code>${esc(skill.install)}</code>
+        <p>Then: <code style="display:inline;background:var(--text);color:var(--accent-soft);padding:.15rem .4rem;border-radius:4px;font-size:.76rem">/investigate continue from ${esc(manifest.digest?.slice(0,8) || 'this bundle')}</code></p>
+        <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
+      </div>` : ''}
+
       <div class="actions">
-        ${window._embeddedBundle ? '' : `<button onclick="downloadEvidence()" class="primary">${close?.outcome ? 'Download bundle' : 'Download investigation'}</button>`}
+        <button onclick="downloadEvidence()" class="primary">${close?.outcome ? 'Download bundle' : 'Download investigation'}</button>
         ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
       </div>
     </div>

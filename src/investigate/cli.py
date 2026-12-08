@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 import os
 import subprocess
 import sys
@@ -332,6 +333,40 @@ def cmd_verify(args) -> int:
     return 0 if not problems else 1
 
 
+def cmd_present(args) -> int:
+    """Author the structured presentation record for this investigation.
+
+    The investigating agent understands what each challenge meant, which
+    prior knowledge it reused, and what the next experiment is; the viewer
+    should never guess that from prose. This stores the agent's own
+    presentation records in the ledger so export carries them and any
+    renderer just displays them.
+    """
+    led = Ledger(find_root())
+    doc = json.loads(pathlib.Path(args.file).read_text())
+    errors = []
+    for key in ("challenges",):
+        for i, c in enumerate(doc.get(key, [])):
+            if not c.get("title"):
+                errors.append(f"{key}[{i}].title missing")
+    for i, r in enumerate(doc.get("reused_knowledge", [])):
+        if not (r.get("learned") and r.get("applied")):
+            errors.append(f"reused_knowledge[{i}] needs learned+applied")
+    if errors:
+        print("presentation invalid:")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+    led.set_meta("presentation", json.dumps(doc, ensure_ascii=False))
+    led.entry_add(kind="presentation", value=0.0, decision="", arm="",
+                  notes=f"authored presentation: "
+                        f"{len(doc.get('challenges', []))} challenges, "
+                        f"{len(doc.get('reused_knowledge', []))} reused, "
+                        f"{len(doc.get('discoveries', []))} discoveries")
+    print(f"presentation recorded ({args.file})")
+    return 0
+
+
 def cmd_export(args) -> int:
     """Export the investigation as a portable, digest-manifested bundle.
 
@@ -414,6 +449,7 @@ def cmd_export(args) -> int:
             "cli": "pip install investigate-cli"
         },
         "question": led.meta("question"),
+        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
         "preregistrations": preregs,
         "challenges": challenges,
         "arms": led.arms(),
@@ -512,6 +548,7 @@ def cmd_ledger(args) -> int:
     rows = led.entries()
     _print_json({
         "question": led.meta("question"),
+        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
         "prereg_status": pr["status"] if pr else None,
         "arms": [a["name"] for a in led.arms()],
         "entries": [{"kind": r["kind"], "value": r["value"], "arm": r["arm"],
@@ -529,6 +566,7 @@ def cmd_resume(args) -> int:
                           pr["status"] if pr else None)
     _print_json({
         "question": led.meta("question"),
+        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
         "prereg": pr["status"] if pr else "none",
         "cleared_to_dispatch": reason is None,
         "blocker": reason,
@@ -637,6 +675,9 @@ def main() -> int:
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
+    s = sub.add_parser("present")
+    s.add_argument("--file", required=True, help="path to presentation.json")
+    s.set_defaults(func=cmd_present)
     s = sub.add_parser("export")
     s.add_argument("--out", default=None, help="output path (default: investigation_bundle.json)")
     s.set_defaults(func=cmd_export)
