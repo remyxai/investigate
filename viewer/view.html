@@ -361,6 +361,8 @@ function render(b) {
         <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
       </div>` : ''}
 
+      ${gathered.some(g => /investigation|rode|merit|readiness|bundle/i.test(g.ref||'')) ? `<div class="card"><h2>Reused knowledge</h2>${gathered.filter(g => /investigation|rode|merit|readiness|bundle/i.test(g.ref||'')).map(g => `<div class="item"><span class="badge pass">reuse</span> <span class="label" style="font-size:.8rem">${esc((g.ref||'').split('/').pop())}</span><div class="detail">${esc((g.note||'').slice(0,100))}</div></div>`).join('')}</div>` : ''}
+
       <details><summary>How we investigated</summary>
         <div class="card"><h2>Alternatives</h2>${alts}</div>
         ${chalDiff ? `<div class="card"><h2>Baseline revision</h2>${chalDiff}</div>` : ''}
