@@ -5,35 +5,156 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Investigation</title>
 <style>
-:root{--bg:#fafafa;--card:#fff;--text:#1a1a2e;--muted:#666;--accent:#4338ca;--pass:#059669;--fail:#dc2626;--unknown:#d97706;--border:#e5e7eb}
+:root{
+  --bg:#f8f9fb;--card:#fff;--text:#111827;--muted:#6b7280;
+  --accent:#4338ca;--accent-soft:#eef2ff;
+  --pass:#059669;--pass-bg:#ecfdf5;
+  --fail:#dc2626;--fail-bg:#fef2f2;
+  --unknown:#d97706;--unknown-bg:#fffbeb;
+  --border:#e5e7eb;--border-focus:#c7d2fe;
+  --radius:10px;
+  --mono:'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --bg:#0f1117;--card:#1a1d27;--text:#f3f4f6;--muted:#9ca3af;
+    --accent:#818cf8;--accent-soft:#1e1b4b;
+    --pass:#34d399;--pass-bg:#052e16;
+    --fail:#f87171;--fail-bg:#450a0a;
+    --unknown:#fbbf24;--unknown-bg:#451a03;
+    --border:#272b36;--border-focus:#3730a3;
+  }
+}
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.6;padding:2rem 1rem;max-width:720px;margin:0 auto}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem;margin-bottom:1rem}
-h1{font-size:1.4rem;font-weight:600;margin-bottom:.25rem}
-h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:.5rem}
-.badge{display:inline-block;padding:.15rem .6rem;border-radius:99px;font-size:.7rem;font-weight:600;margin-right:.3rem}
-.badge.pass{background:#d1fae5;color:var(--pass)}
-.badge.fail{background:#fee2e2;color:var(--fail)}
-.badge.unknown{background:#fef3c7;color:var(--unknown)}
-.badge.locked{background:#e0e7ff;color:var(--accent)}
-.badge.overturned{background:#fce7f3;color:#be185d}
-.badge.upheld{background:#d1fae5;color:var(--pass)}
-.meta{font-size:.8rem;color:var(--muted);margin-bottom:1rem}
-.item{padding:.5rem 0;border-bottom:1px solid var(--border)}
+html{scroll-behavior:smooth}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,sans-serif;
+  background:var(--bg);color:var(--text);line-height:1.65;
+  padding:0;max-width:680px;margin:0 auto;
+  -webkit-font-smoothing:antialiased;
+}
+
+/* Hero: question + recommendation front and center */
+.hero{
+  background:var(--card);border-bottom:1px solid var(--border);
+  padding:2.5rem 1.5rem 2rem;text-align:left;
+}
+.hero .tag{
+  display:inline-block;font-size:.65rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.1em;color:var(--accent);background:var(--accent-soft);
+  padding:.2rem .6rem;border-radius:4px;margin-bottom:.75rem;
+}
+.hero h1{
+  font-size:1.35rem;font-weight:700;line-height:1.35;
+  margin-bottom:1rem;letter-spacing:-.01em;
+}
+.hero .meta{
+  font-size:.75rem;color:var(--muted);
+  display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;
+}
+.hero .meta code{font-family:var(--mono);font-size:.7rem;background:var(--bg);padding:.1rem .3rem;border-radius:3px}
+
+/* Verdict strip */
+.verdict{
+  display:flex;align-items:center;gap:.6rem;
+  padding:.8rem 1.5rem;background:var(--card);
+  border-bottom:1px solid var(--border);font-weight:600;font-size:.9rem;
+}
+.verdict .icon{font-size:1.1rem}
+
+/* Content cards */
+.content{padding:1.25rem 1.5rem 1.5rem}
+.card{
+  background:var(--card);border:1px solid var(--border);
+  border-radius:var(--radius);padding:1.1rem 1.25rem;margin-bottom:.9rem;
+}
+.card h2{
+  font-size:.7rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.09em;color:var(--muted);margin-bottom:.6rem;
+  display:flex;align-items:center;gap:.4rem;
+}
+.card h2 .count{
+  background:var(--bg);border-radius:99px;padding:.05rem .4rem;
+  font-size:.65rem;color:var(--muted);
+}
+
+/* Badges */
+.badge{
+  display:inline-flex;align-items:center;padding:.15rem .55rem;
+  border-radius:99px;font-size:.68rem;font-weight:600;white-space:nowrap;
+}
+.badge.pass{background:var(--pass-bg);color:var(--pass)}
+.badge.fail{background:var(--fail-bg);color:var(--fail)}
+.badge.unknown{background:var(--unknown-bg);color:var(--unknown)}
+.badge.neutral{background:var(--bg);color:var(--muted)}
+.badge.overturned{background:var(--fail-bg);color:#e11d48}
+.badge.upheld{background:var(--pass-bg);color:var(--pass)}
+.badge.locked{background:var(--accent-soft);color:var(--accent)}
+
+/* Items in cards */
+.item{padding:.4rem 0;border-bottom:1px solid var(--border)}
 .item:last-child{border-bottom:none}
-.item .label{font-weight:500}
-.item .detail{font-size:.85rem;color:var(--muted);margin-left:1rem}
-.install{background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #c7d2fe;border-radius:12px;padding:1.25rem;margin-bottom:1rem}
-.install h2{color:var(--accent)}
-.install code{display:block;background:#1a1a2e;color:#a5b4fc;padding:.5rem .75rem;border-radius:6px;font-size:.8rem;font-family:'SF Mono',Monaco,monospace;margin:.35rem 0;white-space:pre-wrap;word-break:break-all}
-.install p{font-size:.85rem;color:#4338ca;margin-bottom:.5rem}
-.actions{display:flex;gap:.75rem;flex-wrap:wrap;margin-top:.5rem}
-.actions a,.actions button{display:inline-block;padding:.5rem 1rem;border-radius:8px;font-size:.85rem;font-weight:500;text-decoration:none;cursor:pointer;border:1px solid var(--border);background:var(--card);color:var(--text);transition:all .15s}
-.actions a:hover,.actions button:hover{border-color:var(--accent);color:var(--accent)}
+.item .label{font-weight:550;font-size:.85rem}
+.item .detail{font-size:.8rem;color:var(--muted);margin:.1rem 0 0 .25rem}
+
+/* Ladder steps */
+.ladder-step{display:flex;gap:.75rem;padding:.4rem 0;align-items:baseline}
+.ladder-step .fid{
+  font-family:var(--mono);font-size:.7rem;font-weight:700;color:var(--accent);
+  min-width:1.5rem;text-align:right;
+}
+.ladder-step .desc{font-size:.85rem}
+.ladder-step .cost{font-size:.7rem;color:var(--muted);margin-left:.4rem}
+
+/* Install card */
+.install{
+  background:linear-gradient(135deg,var(--accent-soft),var(--card));
+  border:1.5px solid var(--border-focus);border-radius:var(--radius);
+  padding:1.25rem;margin-bottom:.9rem;
+}
+.install h2{color:var(--accent);font-size:.7rem;font-weight:700;
+  text-transform:uppercase;letter-spacing:.09em;margin-bottom:.5rem}
+.install p{font-size:.82rem;color:var(--text);margin-bottom:.5rem}
+.install code{
+  display:block;background:var(--text);color:var(--accent-soft);
+  padding:.55rem .8rem;border-radius:6px;font-size:.76rem;
+  font-family:var(--mono);margin:.35rem 0;white-space:pre-wrap;
+  word-break:break-all;
+}
+.install .invoke-hint{
+  font-size:.8rem;color:var(--accent);margin-top:.35rem;
+}
+.install .invoke-hint code{
+  display:inline;background:var(--text);color:var(--accent-soft);
+  padding:.15rem .4rem;border-radius:4px;font-size:.76rem;
+}
+.install .meta-line{font-size:.7rem;color:var(--muted);margin-top:.4rem}
+
+/* Actions */
+.actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.25rem}
+.actions button{
+  padding:.45rem .9rem;border-radius:7px;font-size:.8rem;font-weight:550;
+  cursor:pointer;border:1px solid var(--border);background:var(--card);
+  color:var(--text);transition:border-color .15s,color .15s;
+  font-family:inherit;
+}
+.actions button:hover{border-color:var(--accent);color:var(--accent)}
 .actions .primary{background:var(--accent);color:#fff;border-color:var(--accent)}
-.loading{text-align:center;padding:3rem;color:var(--muted)}
-.error{text-align:center;padding:3rem;color:var(--fail)}
-a{color:var(--accent)}
+.actions .primary:hover{opacity:.9;color:#fff}
+
+/* States */
+.loading,.error{
+  text-align:center;padding:4rem 1rem;color:var(--muted);font-size:.9rem;
+}
+.error{color:var(--fail)}
+
+/* Responsive */
+@media(max-width:480px){
+  .hero{padding:1.75rem 1rem 1.5rem}
+  .hero h1{font-size:1.1rem}
+  .content{padding:1rem}
+  .card{padding:.9rem 1rem}
+}
 </style>
 </head>
 <body>
@@ -45,23 +166,18 @@ const esc = s => { const d = document.createElement('div'); d.textContent = s ??
 const fmt = iso => { try { return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) } catch { return iso } };
 
 async function loadBundle() {
-  // Prefer embedded bundle (self-contained share)
   if (window._embeddedBundle) { render(window._embeddedBundle); return; }
-
   const params = new URLSearchParams(location.search);
   let src = params.get('src');
   let gist = params.get('gist');
-
   if (gist) src = `https://api.github.com/gists/${gist}`;
-  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=<bundle-url> or ?gist=<gist-id> to view an investigation.</div>'; return; }
-
+  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=&lt;bundle-url&gt; or ?gist=&lt;gist-id&gt; to view an investigation.</div>'; return; }
   try {
     let data;
     if (gist) {
       const r = await fetch(src);
       const g = await r.json();
-      const file = Object.values(g.files)[0];
-      data = JSON.parse(file.content);
+      data = JSON.parse(Object.values(g.files)[0].content);
     } else {
       const r = await fetch(src);
       data = await r.json();
@@ -73,61 +189,134 @@ async function loadBundle() {
 }
 
 function render(b) {
-  const prereg = b.preregistrations?.[b.preregistrations.length-1]?.doc || {};
+  const preregs = b.preregistrations || [];
+  const prereg = preregs[preregs.length-1]?.doc || {};
   const challenges = b.challenges || [];
   const hands = b.hands || [];
   const gathered = b.gathered || [];
+  const entries = b.entries || [];
   const skill = b.skill || {};
   const manifest = b.manifest || {};
 
-  const alts = (prereg.alternatives||[]).map(a=>`<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`).join('');
-  const baseline = prereg.adversarial_baseline ? `<div class="item"><span class="label">${esc(prereg.adversarial_baseline.name)}</span><div class="detail">${esc(prereg.adversarial_baseline.description)}</div></div>` : '';
-  const unknowns = (prereg.critical_unknowns||[]).map(u=>`<div class="item"><span class="detail">? ${esc(u)}</div></div>`).join('');
-  const ladder = (prereg.experiment_ladder||[]).map(l=>`<div class="item"><span class="label">F${esc(l.fidelity)}</span><div class="detail">${esc(l.description)} (${esc(l.est_cost)})</div></div>`).join('');
-  const outcomes = ((prereg.stopping_rule||{}).outcomes||[]).map(o=>`<div class="item"><span class="label badge ${o.label==='inconclusive'?'unknown':''}">${esc(o.label)}</span><div class="detail">${esc(o.decision)}</div></div>`).join('');
-  const chalHtml = challenges.map(c=>{
-    const d=c.doc||{};
-    return `<div class="item"><span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span> <span class="label">Round ${esc(d._round||c.id)}</span><div class="detail">${esc((d.reasoning||'').slice(0,200))}${(d.reasoning||'').length>200?'…':''}</div></div>`;
+  // Find the close entry for the outcome
+  const close = entries.find(e => e.kind === 'close');
+  const closeOutcome = close ? (JSON.parse(close.notes||'{}').outcome || null) : null;
+  const outcomeRow = closeOutcome ?
+    ((prereg.stopping_rule||{}).outcomes||[]).find(o => o.label === closeOutcome) : null;
+
+  // Verdict icon
+  const vIcon = closeOutcome === 'inconclusive' ? '◇' :
+    closeOutcome ? '●' : '○';
+  const vText = closeOutcome ? outcomeRow?.decision || closeOutcome :
+    'Investigation in progress';
+
+  const alts = (prereg.alternatives||[]).map(a =>
+    `<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`
+  ).join('');
+
+  const baseline = prereg.adversarial_baseline ?
+    `<div class="item">
+      <span class="label">${esc(prereg.adversarial_baseline.name)}</span>
+      <span class="badge neutral" style="margin-left:.4rem">baseline</span>
+      <div class="detail">${esc(prereg.adversarial_baseline.description)}</div>
+      ${(prereg.adversarial_baseline.rejected_candidates||[]).map(r =>
+        `<div class="detail" style="margin-top:.2rem;color:var(--muted)">✗ ${esc(r.name)}: ${esc(r.why_rejected)}</div>`
+      ).join('')}
+    </div>` : '';
+
+  const unknowns = (prereg.critical_unknowns||[]).map(u =>
+    `<div class="item"><span class="detail" style="color:var(--unknown)">? ${esc(u)}</span></div>`
+  ).join('');
+
+  const ladder = (prereg.experiment_ladder||[]).map(l =>
+    `<div class="ladder-step">
+      <span class="fid">F${esc(l.fidelity)}</span>
+      <span class="desc">${esc(l.description)}</span>
+      <span class="cost">${esc(l.est_cost)}</span>
+    </div>`
+  ).join('');
+
+  const outcomes = ((prereg.stopping_rule||{}).outcomes||[]).map(o => {
+    const active = o.label === closeOutcome;
+    return `<div class="item">
+      <span class="badge ${active?'pass':'neutral'}">${esc(o.label)}</span>
+      ${active?'<span style="font-size:.7rem;color:var(--pass);margin-left:.3rem">← closed</span>':''}
+      <div class="detail">${esc(o.decision)}</div>
+    </div>`;
   }).join('');
-  const handHtml = hands.map(h=>{
-    const p=h.parsed||{};
-    return `<div class="item"><span class="label">${esc(h.arm)}</span> — ${p.parse_ok?`<span class="badge ${p.phase2?.includes('GO')?'pass':p.phase2?.includes('NO')?'fail':'unknown'}">${esc((p.phase2||'').slice(0,80))}…</span>`:'<span class="badge unknown">unparseable</span>'}<div class="detail">${esc((p.evidence||'').slice(0,120))}</div></div>`;
+
+  const chalHtml = challenges.map(c => {
+    const d = c.doc || {};
+    const v = d.verdict === 'upheld' ? 'upheld' : 'overturned';
+    return `<div class="item">
+      <span class="badge ${v}">${esc(d.verdict||'?')}</span>
+      <span class="label" style="font-size:.8rem">Round ${esc(d._round || c.id)}</span>
+      <div class="detail">${esc((d.reasoning||'').slice(0,220))}${(d.reasoning||'').length>220?'…':''}</div>
+    </div>`;
   }).join('');
-  const gatheredHtml = gathered.map(g=>`<div class="item"><span class="badge">${esc(g.kind)}</span> <span class="label">${esc(g.ref)}</span><div class="detail">${esc((g.note||'').slice(0,100))}</div></div>`).join('');
+
+  const handHtml = hands.map(h => {
+    const p = h.parsed || {};
+    const badge = !p.parse_ok ? '<span class="badge unknown">unparseable</span>' :
+      p.phase2?.match(/GO|advance|adopt/i) ? '<span class="badge pass">GO</span>' :
+      p.phase2?.match(/NO|stop|reject/i) ? '<span class="badge fail">NO-GO</span>' :
+      '<span class="badge unknown">mixed</span>';
+    return `<div class="item">
+      <span class="label" style="font-size:.85rem">${esc(h.arm)}</span>
+      <span style="margin-left:.4rem">${badge}</span>
+      ${p.phase2 ? `<div class="detail">${esc(p.phase2.slice(0,120))}…</div>` : ''}
+      ${p.executions ? `<div class="detail">${esc(p.executions)} exec · ${esc(p.cost_minutes||'?')} min</div>` : ''}
+    </div>`;
+  }).join('');
+
+  const gatheredHtml = gathered.map(g =>
+    `<div class="item">
+      <span class="badge neutral">${esc(g.kind)}</span>
+      <span class="label" style="font-size:.8rem">${esc(g.ref)}</span>
+      ${g.note ? `<div class="detail">${esc(g.note.slice(0,100))}</div>` : ''}
+    </div>`
+  ).join('');
 
   $('#app').innerHTML = `
-    <div class="card">
-      <h1>${esc(b.question||'Untitled investigation')}</h1>
+    <div class="hero">
+      <div class="tag">Investigation</div>
+      <h1>${esc(b.question || 'Untitled')}</h1>
       <div class="meta">
-        ${manifest.digest?`digest <code>${esc(manifest.digest.slice(0,16))}</code> · `:''}
-        ${b.exported_at?esc(fmt(b.exported_at)):''} ·
-        ${manifest.prereg_count||0} preregs ·
-        ${manifest.challenge_count||0} challenges ·
-        ${manifest.hand_count||0} hands
+        ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
+        ${b.exported_at ? `<span>·</span><span>${esc(fmt(b.exported_at))}</span>` : ''}
+        <span>·</span><span>${manifest.prereg_count || preregs.length} preregs</span>
+        <span>·</span><span>${manifest.challenge_count || challenges.length} challenges</span>
+        <span>·</span><span>${manifest.hand_count || hands.length} hands</span>
       </div>
-      ${prereg.alternatives?`<h2>Alternatives</h2>${alts}`:''}
-      ${baseline?`<h2>Adversarial baseline</h2>${baseline}`:''}
-      ${unknowns?`<h2>Critical unknowns</h2>${unknowns}`:''}
-      ${ladder?`<h2>Experiment ladder</h2>${ladder}`:''}
     </div>
 
-    ${challenges.length?`<div class="card"><h2>Challenge history</h2>${chalHtml}</div>`:''}
-    ${hands.length?`<div class="card"><h2>Hands</h2>${handHtml}</div>`:''}
-    ${gathered.length?`<div class="card"><h2>Sources gathered</h2>${gatheredHtml}</div>`:''}
-    ${outcomes?`<div class="card"><h2>Stopping rule</h2>${outcomes}</div>`:''}
+    <div class="verdict">
+      <span class="icon">${vIcon}</span>
+      <span>${esc(vText)}</span>
+    </div>
 
-    ${skill.name?`<div class="install">
-      <h2>Continue investigating like this</h2>
-      <p>This investigation used the <strong>${esc(skill.name)}</strong> skill — pre-registered decisions, adversarial baselines, budget-gated experiments.</p>
-      <code>${esc(skill.install)}</code>
-      <p>Then: <code style="display:inline;background:none;color:#4338ca;padding:0">${esc(skill.invoke)}</code></p>
-      <p style="margin-top:.5rem;font-size:.75rem">${esc(skill.method_cards||'')} method cards · CLI: <code style="display:inline;background:none;color:#4338ca;padding:0">${esc(skill.cli)}</code></p>
-    </div>`:''}
+    <div class="content">
+      ${skill.name ? `<div class="install">
+        <h2>Continue investigating like this</h2>
+        <p>This investigation used the <strong>${esc(skill.name)}</strong> skill.</p>
+        <code>${esc(skill.install)}</code>
+        <p class="invoke-hint">Then: <code>${esc(skill.invoke)}</code></p>
+        <p class="meta-line">${esc(skill.method_cards || '')} method cards · CLI: ${esc(skill.cli || '')}</p>
+      </div>` : ''}
 
-    <div class="actions">
-      ${b.manifest?.digest?`<button onclick="copyJson()" class="primary">Copy bundle JSON URL</button>`:''}
-      <button onclick="copyInstall()">Copy install commands</button>
-      <a href="${esc(location.href)}" target="_blank">Permalink</a>
+      ${alts ? `<div class="card"><h2>Alternatives</h2>${alts}</div>` : ''}
+      ${baseline ? `<div class="card"><h2>Adversarial baseline</h2>${baseline}</div>` : ''}
+      ${unknowns ? `<div class="card"><h2>Critical unknowns</h2>${unknowns}</div>` : ''}
+      ${ladder ? `<div class="card"><h2>Experiment ladder</h2>${ladder}</div>` : ''}
+      ${chalHtml ? `<div class="card"><h2>Challenge history <span class="count">${challenges.length}</span></h2>${chalHtml}</div>` : ''}
+      ${handHtml ? `<div class="card"><h2>Hands <span class="count">${hands.length}</span></h2>${handHtml}</div>` : ''}
+      ${gatheredHtml ? `<div class="card"><h2>Sources <span class="count">${gathered.length}</span></h2>${gatheredHtml}</div>` : ''}
+      ${outcomes ? `<div class="card"><h2>Stopping rule</h2>${outcomes}</div>` : ''}
+
+      <div class="actions">
+        ${window._embeddedBundle ? '' : `<button onclick="copyUrl()" class="primary">Copy bundle URL</button>`}
+        ${skill.install ? '<button onclick="copyInstall()">Copy install commands</button>' : ''}
+      </div>
     </div>
   `;
 
@@ -135,13 +324,14 @@ function render(b) {
   window._srcUrl = new URLSearchParams(location.search).get('src') || '';
 }
 
-function copyJson() {
-  navigator.clipboard.writeText(window._srcUrl).then(()=>alert('Bundle URL copied'));
+function copyUrl() {
+  navigator.clipboard.writeText(window._srcUrl).then(() => alert('Bundle URL copied'));
 }
 function copyInstall() {
   const s = window._bundle?.skill;
-  if (!s) return alert('No skill metadata in this bundle');
-  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke).then(()=>alert('Install commands copied'));
+  if (!s) return;
+  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke)
+    .then(() => alert('Install commands copied'));
 }
 
 loadBundle();
