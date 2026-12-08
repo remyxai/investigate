@@ -158,6 +158,35 @@ async function loadBundle() {
   } catch(e) { $('#app').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
 }
 
+
+function renderEvidenceData(ev) {
+  if (!ev.data || !ev.embedded) return '';
+  const d = ev.data;
+  let html = '';
+  if (typeof d === 'object' && !Array.isArray(d)) {
+    for (const [key, val] of Object.entries(d)) {
+      if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'object') {
+        const cols = Object.keys(val[0]).slice(0, 6);
+        html += `<div style="margin:.5rem 0"><div style="font-weight:600;font-size:.8rem;color:var(--accent)">${esc(key)} (${val.length})</div>`;
+        html += '<div style="overflow-x:auto"><table style="font-size:.72rem;border-collapse:collapse;width:100%">';
+        html += '<tr>' + cols.map(c=>`<th style="text-align:left;padding:.2rem .4rem;border:1px solid var(--border);color:var(--muted)">${esc(c)}</th>`).join('') + '</tr>';
+        for (const row of val.slice(0, 8)) {
+          html += '<tr>' + cols.map(c=>{
+            const v = row[c];
+            const fmt = typeof v === 'number' ? (Math.abs(v)<0.01 && v!==0 ? v.toExponential(2) : v.toFixed(4)) : esc(String(v??'').slice(0,12));
+            return `<td style="padding:.15rem .4rem;border:1px solid var(--border);font-family:var(--mono)">${fmt}</td>`;
+          }).join('') + '</tr>';
+        }
+        if (val.length > 8) html += `<tr><td colspan="${cols.length}" style="padding:.2rem;text-align:center;color:var(--muted)">… ${val.length-8} more</td></tr>`;
+        html += '</table></div></div>';
+      } else if (typeof val === 'number') {
+        html += `<div class="finding"><span class="text">${esc(key)}: <span class="num">${Math.abs(val)>1000?Math.round(val):val}</span></span></div>`;
+      }
+    }
+  }
+  return html;
+}
+
 function render(b) {
   const preregs = b.preregistrations || [];
   const prereg = preregs[preregs.length-1]?.doc || {};
@@ -192,7 +221,7 @@ function render(b) {
   }
   // From close rationale
   if (close.rationale) {
-    findings.push({mark: 'pass', text: close.rationale.slice(0, 200)});
+    findings.push({mark: 'pass', text: close.rationale});
   }
   const findingsHtml = findings.length
     ? findings.map(f => `<div class="finding"><span class="mark ${f.mark}">${f.mark==='pass'?'✓':f.mark==='fail'?'✕':'?'}</span><span class="text">${esc(f.text)}</span></div>`).join('')
@@ -249,7 +278,13 @@ function render(b) {
     `<div class="item"><span class="badge neutral">${esc(g.kind)}</span> <span class="label" style="font-size:.8rem">${esc(g.ref)}</span></div>`).join('');
 
   const evidenceHtml = evidence.length
-    ? evidence.map(e => `<div class="item"><span class="badge pass">evidence</span> <span class="label" style="font-size:.8rem">${esc(e.file||'')}</span><div class="detail">sha:${esc(e.sha||'?')} · ${esc(e.size||'?')} results</div></div>`).join('')
+    ? evidence.map(e => `<div style="margin-bottom:.5rem">
+        <div class="item"><span class="badge pass">evidence</span>
+          <span class="label" style="font-size:.8rem">${esc(e.file||'')}</span>
+          <div class="detail">sha:${esc(e.sha||'?')} · ${e.embedded?'embedded':'not embedded'}</div>
+        </div>
+        ${renderEvidenceData(e)}
+      </div>`).join(('')
     : '<div class="item"><span class="detail">No evidence files ingested.</span></div>';
 
   $('#app').innerHTML = `

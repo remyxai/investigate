@@ -366,23 +366,38 @@ def cmd_export(args) -> int:
                       "wall_seconds": r["wall_seconds"],
                       "created_at": r["created_at"]})
 
-    # Extract close data (rationale, limitations) from the close entry
+    # Extract the AUTHORITATIVE close (latest non-superseded)
     close_data = {}
-    for e in led.entries():
+    for e in reversed(led.entries()):
         if e["kind"] == "close":
             try:
-                close_data = json.loads(e.get("notes") or "{}")
+                d = json.loads(e.get("notes") or "{}")
+                if "superseded_by" not in d:
+                    close_data = d
+                    break
             except json.JSONDecodeError:
                 pass
 
-    # Extract evidence entries
+    # Extract evidence entries AND embed their actual contents
     evidence = []
     for e in led.entries():
         if e["kind"] == "evidence":
             try:
-                evidence.append({"decision": e.get("decision",""),
-                                "arm": e.get("arm",""),
-                                **json.loads(e.get("notes") or "{}")})
+                meta = json.loads(e.get("notes") or "{}")
+                ev = {"decision": e.get("decision",""), "arm": e.get("arm",""), **meta}
+                # Embed the actual file contents if the file exists
+                fname = meta.get("file","")
+                if fname:
+                    for search_dir in [root.parent, root.parent / "arms" / (e.get("arm") or "")]:
+                        fpath = search_dir / fname
+                        if fpath.exists():
+                            try:
+                                ev["data"] = json.loads(fpath.read_text())
+                                ev["embedded"] = True
+                            except (json.JSONDecodeError, OSError):
+                                pass
+                            break
+                evidence.append(ev)
             except json.JSONDecodeError:
                 pass
 
@@ -544,9 +559,24 @@ def cmd_close(args) -> int:
         close_data["rationale"] = args.rationale
     if getattr(args, 'limitations', None):
         close_data["limitations"] = args.limitations
+    # Mark prior close entries as superseded
+    for prior in led.db.execute(
+        "SELECT id, notes FROM entries WHERE kind='close'").fetchall():
+        try:
+            prior_data = json.loads(prior["notes"] or "{}")
+            prior_data["superseded_by"] = utc_now()
+            led.db.execute(
+                "UPDATE entries SET notes=? WHERE id=?",
+                (json.dumps(prior_data), prior["id"]))
+        except (json.JSONDecodeError, KeyError):
+            pass
+    led.db.commit()
+
     led.entry_add("close", 0.0, notes=json.dumps(close_data))
     _print_json({"record_type": "closed", "outcome": args.outcome,
-                 "pre_committed_decision": match.get("decision")})
+                 "pre_committed_decision": match.get("decision"),
+                 "rationale": close_data.get("rationale","")[:80],
+                 "limitations": close_data.get("limitations","")[:80]})
     return 0
 
 
