@@ -345,13 +345,35 @@ def cmd_present(args) -> int:
     led = Ledger(find_root())
     doc = json.loads(pathlib.Path(args.file).read_text())
     errors = []
-    for key in ("challenges",):
-        for i, c in enumerate(doc.get(key, [])):
-            if not c.get("title"):
-                errors.append(f"{key}[{i}].title missing")
+    # Every claim must say what it is and where it comes from — the summary
+    # layer corrupts knowledge precisely when items float free of their
+    # sources. refs must point at real ledger records where they name one.
+    valid_kinds = {"factual_finding", "methodological_observation",
+                   "design_decision", "design_gap", "erratum"}
+    def _check(item, where, *, require_ref=False):
+        if not item.get("kind") or item["kind"] not in valid_kinds:
+            errors.append(f"{where}.kind must be one of {sorted(valid_kinds)}")
+        if not item.get("sources"):
+            errors.append(f"{where}.sources must reference at least one "
+                          f"record (e.g. 'challenge:2', 'gathered:3')")
+        if require_ref and not item.get("ref"):
+            errors.append(f"{where}.ref must name the ledger record "
+                          f"(e.g. 'challenge:2') — position is not identity")
+    for i, c in enumerate(doc.get("challenges", [])):
+        if not c.get("title"):
+            errors.append(f"challenges[{i}].title missing")
+        _check(c, f"challenges[{i}]", require_ref=True)
+        if not (c.get("finding") and c.get("resolution")):
+            errors.append(f"challenges[{i}] needs finding+resolution")
+    for i, d in enumerate(doc.get("discoveries", [])):
+        if not (d.get("title") and d.get("finding")):
+            errors.append(f"discoveries[{i}] needs title+finding")
+        _check(d, f"discoveries[{i}]")
     for i, r in enumerate(doc.get("reused_knowledge", [])):
         if not (r.get("learned") and r.get("applied")):
             errors.append(f"reused_knowledge[{i}] needs learned+applied")
+        if not r.get("source"):
+            errors.append(f"reused_knowledge[{i}].source missing")
     if errors:
         print("presentation invalid:")
         for e in errors:
@@ -436,11 +458,17 @@ def cmd_export(args) -> int:
             except json.JSONDecodeError:
                 pass
 
+    # Recorded expenditure, kept distinct from the budget ceiling: absent
+    # entries mean nothing was recorded, never that nothing was spent.
+    spend = sum(e["value"] or 0 for e in led.entries()
+                if e["kind"] == "acquisition_minutes")
+
     bundle = {
         "format": "investigate-bundle/v1",
         "exported_at": utc_now(),
         "close": close_data if close_data else None,
         "evidence": evidence,
+        "recorded_acquisition_minutes": spend,
         "skill": {
             "name": "investigate",
             "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",

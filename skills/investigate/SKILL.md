@@ -39,3 +39,17 @@ headless runs) execute; you design, gate, score, and decide.
 7. Close ONLY under a pre-committed stopping-rule outcome. An inconclusive
    result routes to a decision; it never authorizes scope expansion.
 8. Emit receipts for every acquisition; record the outcome in the ledger.
+
+## Sharing
+
+9. Before `investigate share`, author the presentation records
+   (`investigate present --file presentation.json`). Every item must be
+   grounded, not narrated: each challenge entry carries a stable `ref`
+   (`challenge:N`), a `kind` (factual_finding | methodological_observation |
+   design_decision | design_gap | erratum), and `sources` naming the records
+   it rests on; discoveries lead with engineering significance, not mechanism;
+   unresolved errata from the final challenge and the next experiment (with
+   its precondition) are recorded explicitly. The summary layer can corrupt
+   otherwise-sound engineering knowledge — numbers must be checked against
+   the records they cite before recording, not paraphrased from memory.
+   The viewer renders what you record; it never guesses from prose.

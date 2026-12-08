@@ -243,27 +243,16 @@ function render(b) {
   const vClass = verdictClass(outcome);
   const vIcon = verdictIcon(outcome);
 
-  // Findings from evidence entries or hand results
+  // Findings: agent-authored presentation records first (sourced, grounded);
+  // close rationale is authored at close time. No prose keyword extraction —
+  // the summary layer renders what the investigation recorded, nothing else.
   const findings = [];
-  for (const h of hands) {
-    const p = h.parsed || {};
-    if (p.phase2) {
-      // Extract sentences with numbers as findings
-      const sentences = p.phase2.split(/[.;]/).filter(s => /\d/.test(s) && s.trim().length > 10);
-      for (const s of sentences.slice(0, 5)) {
-        const isNeg = /no advantage|not enough|worse|fail/i.test(s);
-        const isCond = /conditional|only|narrow|requires/i.test(s);
-        findings.push({mark: isNeg ? 'fail' : isCond ? 'warn' : 'pass', text: s.trim()});
-      }
-    }
-  }
-  // From close rationale
   if (close.rationale) {
-    findings.push({mark: 'warn', text: close.rationale, source: 'interpreted'});
+    findings.push({mark: 'warn', text: close.rationale, source: 'close record'});
   }
   const findingsHtml = findings.length
     ? findings.map(f => `<div class="finding"><span class="mark ${f.mark}">${f.mark==='pass'?'✓':f.mark==='fail'?'✕':'?'}</span><span class="text">${esc(f.text)}</span></div>`).join('')
-    : '<div class="item"><span class="detail" style="color:var(--warn)">Measurements not captured in this export. See investigation directory.</span></div>';
+    : '';
 
   // Limitations
   const limitsHtml = close.limitations
@@ -284,23 +273,84 @@ function render(b) {
       </div>`;
     }
   }
-  const chalHtml = challenges.map((c, i) => {
+
+  // Resolve a source reference ("challenge:2", "preregistration:3",
+  // "gathered:3", "evidence:file.json") to the record it names. Presentation
+  // items cite records; position is never identity.
+  const byId = (arr) => Object.fromEntries((arr||[]).map(r => [String(r.id), r]));
+  const chalById = byId(challenges), preregById = byId(b.preregistrations),
+        gatherById = byId(b.gathered);
+  function sourceSnippet(ref) {
+    const [kind, key] = ref.split(':');
+    let text = null;
+    if (kind === 'challenge') {
+      const c = chalById[key]; if (c) text = `verdict: ${c.doc?.verdict}\n\n${(c.doc?.reasoning||'').slice(0,600)}`;
+    } else if (kind === 'preregistration') {
+      const p = preregById[key]; if (p) text = `status: ${p.status}\n\n${JSON.stringify(p.doc?.adversarial_baseline||{}, null, 1).slice(0,600)}`;
+    } else if (kind === 'gathered') {
+      const g = gatherById[key]; if (g) text = `${g.kind}: ${g.ref}\n\n${(g.note||'').slice(0,600)}`;
+    } else if (kind === 'evidence') {
+      const e = (b.evidence||[]).find(x => (x.file||'').includes(key));
+      if (e) text = `sha:${e.sha||'?'} · ${e.embedded?'embedded':'not embedded'}\n\n${JSON.stringify(e.data||{}, null, 1).slice(0,600)}`;
+    }
+    return text;
+  }
+  const sourcesHtml = (refs) => (refs||[]).length
+    ? `<div class="detail" style="margin-top:.15rem"><details><summary style="font-size:.7rem;color:var(--muted);cursor:pointer;padding:0;background:none;border:none">sources: ${refs.map(esc).join(', ')}</summary>${refs.map(r => {
+        const snip = sourceSnippet(r);
+        return snip
+          ? `<div style="margin:.25rem 0;padding:.35rem .5rem;background:var(--bg);border-radius:6px;font-size:.72rem;white-space:pre-wrap"><strong style="color:var(--accent)">${esc(r)}</strong>\n${esc(snip)}</div>`
+          : `<div style="font-size:.72rem;color:var(--muted);padding:.15rem 0">${esc(r)} — record not in bundle</div>`;
+      }).join('')}</details></div>` : '';
+
+  const pres = b.presentation || {};
+  const presChalByRef = Object.fromEntries((pres.challenges||[]).map(c => [c.ref, c]));
+  const chalHtml = challenges.map(c => {
     const d = c.doc || {};
-    const pres = (b.presentation?.challenges || [])[i] || {};
-    const title = pres.title || `Round ${d._round || i + 1}`;
+    const p = presChalByRef[`challenge:${c.id}`] || {};
+    const title = p.title || `Round ${d._round || c.id}`;
     return `<div class="item">
       <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
+      ${p.kind ? `<span class="badge neutral">${esc(p.kind)}</span>` : ''}
       <span class="label" style="font-size:.8rem">${esc(title)}</span>
-      ${pres.finding ? `<div class="detail" style="color:var(--text)">${esc(pres.finding)}</div>` : ''}
-      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
+      ${p.finding ? `<div class="detail" style="color:var(--text)">${esc(p.finding)}</div>` : ''}
+      ${p.implication ? `<div class="detail"><em>Implication:</em> ${esc(p.implication)}</div>` : ''}
+      ${p.resolution ? `<div class="detail"><em>Resolution:</em> ${esc(p.resolution)}</div>` : ''}
+      ${sourcesHtml(p.sources)}
+      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show full challenge record</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
     </div>`;
   }).join('');
+
+  // Lifecycle from ledger state, not challenge counts: closed > locked(+errata
+  // gate) > locked > drafted
+  const latestPreregStatus = (b.preregistrations||[]).slice(-1)[0]?.status;
+  const lifecycle = close.outcome ? 'closed'
+    : latestPreregStatus === 'locked' ? ((pres.errata||[]).length ? 'locked-gated' : 'locked')
+    : 'in-design';
+  const lifecycleTag = {
+    'closed': 'Investigation closed',
+    'locked-gated': 'Design locked · execution gated on errata',
+    'locked': 'Design locked · awaiting execution',
+    'in-design': 'In design',
+  }[lifecycle];
+
+  // Recorded spend vs ceiling — absent entries mean nothing recorded, never
+  // zero spent; the presentation layer carries that distinction.
+  const ceiling = Number(prereg?.budget?.max_acquisition_minutes || 0);
+  const recorded = Number(b.recorded_acquisition_minutes || 0);
+  const costLine = ceiling
+    ? `<span>·</span><span>recorded ${recorded}/${ceiling} acq-min</span>` : '';
 
   const alts = (prereg.alternatives||[]).map(a =>
     `<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`).join('');
 
-  const ladder = (prereg.experiment_ladder||[]).map(l =>
-    `<div class="finding"><span class="mark" style="color:var(--accent);font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span></span></div>`).join('');
+  const ladderStatus = Object.fromEntries((pres.ladder_status||[]).map(s => [s.fidelity, s]));
+  const ladder = (prereg.experiment_ladder||[]).map(l => {
+    const st = ladderStatus[l.fidelity] || {};
+    const mark = st.state === 'done' ? '✓' : st.blocked_by ? '☐' : '○';
+    const markColor = st.state === 'done' ? 'var(--pass)' : st.blocked_by ? 'var(--warn)' : 'var(--accent)';
+    return `<div class="finding"><span class="mark" style="color:${markColor};font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)} ${mark}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span>${st.blocked_by ? `<br><span style="color:var(--warn);font-size:.75rem">blocked by: ${esc(st.blocked_by)}</span>` : ''}</span></div>`;
+  }).join('');
 
   const handHtml = hands.map(h => {
     const p = h.parsed || {};
@@ -330,13 +380,14 @@ function render(b) {
 
   $('#app').innerHTML = `
     <div class="hero">
-      <div class="tag">${close?.outcome ? 'Investigation' : (challenges.length > 0 ? 'Design review complete · experiments pending' : 'Investigation started')}</div>
+      <div class="tag">${lifecycleTag}</div>
       <h1>${esc(b.question || 'Untitled')}</h1>
       <div class="meta">
         ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
         <span>·</span><span>${manifest.prereg_count || preregs.length} preregs</span>
         <span>·</span><span>${manifest.challenge_count || challenges.length} challenges</span>
         <span>·</span><span>${evidence.length} evidence</span>
+        ${costLine}
       </div>
     </div>
 
@@ -346,28 +397,39 @@ function render(b) {
     </div>
 
     <div class="content">
-      ${findings.length || close?.rationale
-      ? `<div class="card"><h2>Key findings</h2>${findingsHtml}</div>`
-      : (b.presentation?.discoveries || []).length
-      ? `<div class="card"><h2>What the design review uncovered</h2>
-          ${b.presentation.discoveries.map(d =>
-            `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(d.title)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(d.finding||'')}</span></span></div>`
+      ${findingsHtml
+      ? `<div class="card"><h2>Verdict rationale</h2>${findingsHtml}</div>`
+      : ''}
+      ${(pres.discoveries || []).length
+      ? `<div class="card"><h2>${close.outcome ? 'Key findings' : 'What the design review uncovered'}</h2>
+          ${pres.discoveries.map(d =>
+            `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(d.title)}</strong><br><span style="color:var(--text);font-size:.82rem">${esc(d.finding||'')}</span>${d.implication ? `<br><span style="color:var(--muted);font-size:.8rem"><em>So:</em> ${esc(d.implication)}</span>` : ''}</span></div>
+            <div style="margin:-.2rem 0 .1rem 1.5rem">${sourcesHtml(d.sources)}</div>`
           ).join('')}
-          ${(prereg.experiment_ladder||[]).filter(l => !l.completed).length
-            ? `<div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>Next experiment:</strong> ${esc((prereg.experiment_ladder||[]).find(l => !l.completed)?.description.slice(0,100) || 'planned')}…</span></div>`
-            : ''}
         </div>`
-      : `<div class="card"><h2>Investigation plan</h2>
+      : (findingsHtml ? '' : `<div class="card"><h2>Investigation plan</h2>
           <div class="finding"><span class="mark" style="color:var(--accent)">◎</span><span class="text">Pre-registered · awaiting execution</span></div>
-        </div>`}
+        </div>`)}
+      ${(pres.errata || []).length
+      ? `<div class="card"><h2>Outstanding before execution</h2>
+          ${pres.errata.map(e =>
+            `<div class="finding"><span class="mark" style="color:var(--warn)">☐</span><span class="text" style="font-size:.82rem">${esc(e)}</span></div>`
+          ).join('')}
+        </div>`
+      : ''}
+      ${pres.next_experiment
+      ? `<div class="card"><h2>Next experiment</h2>
+          <div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>${esc(pres.next_experiment.title || `Ladder rung ${pres.next_experiment.rung}`)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(pres.next_experiment.precondition || '')}</span>${pres.next_experiment.est_cost ? `<br><span style="color:var(--muted);font-size:.75rem">${esc(pres.next_experiment.est_cost)}</span>` : ''}</span></div>
+        </div>`
+      : ''}
       ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
       ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
 
       
 
-      ${((b.presentation?.reused_knowledge || []).length)
-        ? `<div class="card"><h2>Knowledge reused</h2>${b.presentation.reused_knowledge.map(r =>
-      `<div class="item"><span class="label" style="font-size:.85rem">${esc(r.learned)}</span><div class="detail">→ ${esc(r.applied)} <span style="opacity:.6">(${esc(r.source || '')})</span></div></div>`
+      ${((pres.reused_knowledge || []).length)
+        ? `<div class="card"><h2>Knowledge reused</h2>${pres.reused_knowledge.map(r =>
+      `<div class="item"><span class="label" style="font-size:.85rem">${esc(r.learned)}</span><div class="detail">→ ${esc(r.applied)} <span style="opacity:.6">(from ${esc(r.source || '')})</span></div>${sourcesHtml(r.refs)}</div>`
     ).join('')}</div>` : ''}
 
       <details><summary>How we investigated</summary>
