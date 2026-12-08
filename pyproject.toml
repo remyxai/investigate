@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Turn engineering questions into experiments: pre-registered, budget-constrained investigations with adversarial baselines, from Remyx."
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "Remyx", email = "team@remyx.ai" }]
+authors = [{ name = "Remyx", email = "contact@remyx.ai" }]
 keywords = ["experimentation", "engineering-decisions", "coding-agents", "pre-registration"]
 dependencies = []
 
