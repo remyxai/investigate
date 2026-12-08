@@ -162,6 +162,13 @@ def cmd_dispatch(args) -> int:
     if reason:
         print("DISPATCH REFUSED: " + reason, file=sys.stderr)
         return 3
+    open_gate = led.gate_open()
+    if open_gate:
+        print(f"DISPATCH REFUSED: {len(open_gate)} open gate condition(s) "
+              f"before execution (investigate gate list):", file=sys.stderr)
+        for g in open_gate:
+            print(f"  [{g['id']}] {g['text'][:110]}", file=sys.stderr)
+        return 3
     doc = json.loads(pr["doc"])
     doc_budget = doc.get("budget", {})
     ceiling = float(doc_budget.get("max_acquisition_minutes", 0) or 0)
@@ -333,6 +340,282 @@ def cmd_verify(args) -> int:
     return 0 if not problems else 1
 
 
+def cmd_gate(args) -> int:
+    """Authoritative execution gate — conditions that must be resolved before
+    dispatch (e.g. errata binding on a locked design).
+
+    The gate is investigation state, not presentation: `dispatch` refuses
+    while any condition is open. The presentation layer communicates it;
+    this table is where it exists.
+    """
+    led = Ledger(find_root())
+    if args.add:
+        gid = led.gate_add(args.add, args.source or "")
+        _print_json({"record_type": "gate_condition", "id": gid,
+                     "resolved": False, "source": args.source or ""})
+        return 0
+    if args.resolve:
+        ok = led.gate_resolve(args.resolve, args.note or "")
+        if not ok:
+            print(f"no gate condition {args.resolve}", file=sys.stderr)
+            return 2
+        _print_json({"record_type": "gate_resolved", "id": args.resolve,
+                     "note": args.note or ""})
+        return 0
+    items = led.gate_all()
+    _print_json({"record_type": "gate", "open": len(led.gate_open()),
+                 "conditions": items})
+    return 0
+
+
+def cmd_ingest(args) -> int:
+    """Record a result file as investigation evidence (with digest).
+
+    Evidence lives in the ledger, not just on disk — export embeds what is
+    recorded, and claims cite what is embedded.
+    """
+    led = Ledger(find_root())
+    import hashlib
+    path = Path(args.file)
+    doc = json.loads(path.read_text())
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    eid = led.entry_add("evidence", 0.0,
+                        notes=json.dumps({"file": path.name, "sha": sha,
+                                          "type": args.type,
+                                          "provenance": args.provenance or "",
+                                          "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
+    # One filename names one active evidence payload. Preserve old ledger rows
+    # as history, but mark them superseded so export cannot attach today's file
+    # contents to yesterday's digest.
+    superseded = 0
+    for prior in led.entries():
+        if prior["id"] == eid or prior["kind"] != "evidence":
+            continue
+        try:
+            meta = json.loads(prior.get("notes") or "{}")
+        except json.JSONDecodeError:
+            continue
+        if (prior.get("arm") or prior.get("decision") or
+                meta.get("file") != path.name or meta.get("superseded_by")):
+            continue
+        meta["superseded_by"] = eid
+        led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                       (json.dumps(meta), prior["id"]))
+        superseded += 1
+    led.db.commit()
+    _print_json({"record_type": "evidence_ingested", "entry": eid,
+                 "file": path.name, "sha": sha,
+                 "superseded_entries": superseded})
+    return 0
+
+
+def cmd_import(args) -> int:
+    """Reconstruct a working investigation from an exported bundle.
+
+    This is the continuity path: a collaborator (or a fresh agent) imports
+    the bundle and gets the question, pre-registrations, challenges, gathered
+    sources, presentation, execution gate and evidence digests — enough to
+    resume, challenge, or dispatch without repeating the work.
+    """
+    bundle = json.loads(Path(args.file).read_text())
+    if not str(bundle.get("format", "")).startswith("investigate-bundle/"):
+        print(f"not an investigate bundle: {bundle.get('format')!r}", file=sys.stderr)
+        return 2
+
+    # Reject tampered bundles and unsafe materialization paths before creating
+    # any local state, so a failed import can be corrected and retried in the
+    # same directory.
+    manifest_digest = (bundle.get("manifest") or {}).get("digest")
+    if manifest_digest:
+        import hashlib
+        unsigned = dict(bundle)
+        unsigned.pop("manifest", None)
+        actual_digest = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True).encode()).hexdigest()
+        if actual_digest != manifest_digest:
+            print("refused: bundle manifest digest mismatch", file=sys.stderr)
+            return 3
+    cwd = Path.cwd().resolve()
+
+    def _evidence_path(ev: dict, *, create_parent: bool = False) -> Path:
+        """Resolve a bundle evidence destination without leaving cwd."""
+        fname = ev.get("file") or ""
+        arm = ev.get("arm") or ""
+        base = cwd
+        if arm:
+            arms_root = (cwd / "arms").resolve()
+            base = (arms_root / arm).resolve()
+            if not base.is_relative_to(arms_root):
+                raise ValueError(f"unsafe arm path: {arm}")
+        fpath = (base / fname).resolve()
+        if fpath.parent != base:
+            raise ValueError(f"unsafe evidence path: {fname}")
+        if create_parent:
+            base.mkdir(parents=True, exist_ok=True)
+        return fpath
+
+    for ev in bundle.get("evidence", []):
+        if ev.get("file") and ev.get("data") is not None:
+            try:
+                _evidence_path(ev)
+            except ValueError as exc:
+                print(f"refused {exc}", file=sys.stderr)
+                return 3
+
+    root = Path.cwd() / ".investigate"
+    if root.exists():
+        print("refused: .investigate already exists here", file=sys.stderr)
+        return 3
+    root.mkdir()
+    led = Ledger(root)
+    led.set_meta("question", bundle.get("question") or "untitled")
+    led.set_meta("created_at", utc_now())
+    led.set_meta("imported_from_digest",
+                 (bundle.get("manifest") or {}).get("digest", ""))
+    # Preserve stable record IDs: presentation refs such as challenge:4 and
+    # evidence provenance such as direct_execution:8 must still resolve after
+    # a collaborator imports the bundle.
+    for g in bundle.get("gathered", []):
+        led.db.execute(
+            "INSERT INTO gather(id,kind,ref,note,created_at) VALUES(?,?,?,?,?)",
+            (g.get("id"), g.get("kind", "imported"), g.get("ref", ""),
+             g.get("note", ""), g.get("created_at", utc_now())))
+    for pr in bundle.get("preregistrations", []):
+        led.db.execute(
+            "INSERT INTO prereg(id,doc,status,created_at,locked_at)"
+            " VALUES(?,?,?,?,?)",
+            (pr.get("id"), json.dumps(pr.get("doc", {})),
+             pr.get("status", "draft"), pr.get("created_at", utc_now()),
+             pr.get("locked_at")))
+    for c in bundle.get("challenges", []):
+        led.db.execute(
+            "INSERT INTO challenges(id,doc,created_at) VALUES(?,?,?)",
+            (c.get("id"), json.dumps(c.get("doc", {})),
+             c.get("created_at", utc_now())))
+    for arm in bundle.get("arms", []):
+        led.db.execute(
+            "INSERT INTO arms(name,path,kind,pinned,created_at) VALUES(?,?,?,?,?)",
+            (arm.get("name"), arm.get("path", ""), arm.get("kind", "imported"),
+             arm.get("pinned", ""), arm.get("created_at", utc_now())))
+    for hand in bundle.get("hands", []):
+        led.db.execute(
+            "INSERT INTO hands(id,decision,arm,prompt,raw,parsed,wall_seconds,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (hand.get("id"), hand.get("decision", ""), hand.get("arm", ""),
+             hand.get("prompt", ""), hand.get("raw", ""),
+             json.dumps(hand.get("parsed")) if hand.get("parsed") is not None else None,
+             hand.get("wall_seconds"), hand.get("created_at", utc_now())))
+    led.db.commit()
+    if bundle.get("presentation"):
+        led.set_meta("presentation",
+                     json.dumps(bundle["presentation"], ensure_ascii=False))
+    for g in (bundle.get("execution_gate") or []):
+        led.db.execute(
+            "INSERT INTO gate(id,text,source,resolved,resolution_note,created_at,resolved_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (g.get("id"), g.get("text", ""), g.get("source", ""),
+             int(bool(g.get("resolved"))), g.get("resolution_note"),
+             g.get("created_at", utc_now()), g.get("resolved_at")))
+    led.db.commit()
+
+    # Evidence identity includes the decision arm: different arms routinely
+    # emit the same basename, and must not supersede or overwrite one another.
+    def _evidence_key(record: dict, fname: str | None = None) -> tuple:
+        return (record.get("decision") or "", record.get("arm") or "",
+                fname if fname is not None else record.get("file"))
+
+    # Keep only the latest active record per identity, materialize embedded
+    # payloads, and make the on-disk digest authoritative for the continued
+    # investigation. The source digest remains as provenance when JSON
+    # re-serialization changes the bytes.
+    raw_evidence = [ev for ev in bundle.get("evidence", [])
+                    if not ev.get("superseded_by")]
+    last_for_key = {
+        _evidence_key(ev): i for i, ev in enumerate(raw_evidence)
+        if ev.get("file")
+    }
+    active_evidence = []
+    materialized_meta = {}
+    for i, ev in enumerate(raw_evidence):
+        fname = ev.get("file")
+        key = _evidence_key(ev)
+        if fname and last_for_key[key] != i:
+            continue
+        meta = {k: v for k, v in ev.items()
+                if k not in {"data", "embedded", "decision", "arm"}}
+        meta["imported"] = True
+        source_sha = ev.get("sha")
+        if fname and ev.get("data") is not None:
+            fpath = _evidence_path(ev, create_parent=True)
+            fpath.write_text(json.dumps(ev["data"], indent=1))
+            import hashlib
+            materialized_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()[:16]
+            meta["sha"] = materialized_sha
+            meta["materialized"] = True
+            if source_sha and source_sha != materialized_sha:
+                meta["source_sha"] = source_sha
+        else:
+            if source_sha:
+                meta["sha"] = source_sha
+            meta["materialized"] = False
+        active_evidence.append((key, ev, meta))
+        if fname:
+            materialized_meta[key] = meta
+
+    # Reconstruct the full append-only ledger, not merely evidence digests.
+    # Close decisions, execution cost, and supersession history are part of the
+    # handoff. For legacy bundles with duplicate active identities, the latest
+    # matching entry is authoritative and older rows become history.
+    source_entries = bundle.get("entries") or []
+    active_entry_id = {}
+    for entry in source_entries:
+        if entry.get("kind") != "evidence":
+            continue
+        try:
+            meta = json.loads(entry.get("notes") or "{}")
+        except json.JSONDecodeError:
+            continue
+        key = _evidence_key(entry, meta.get("file"))
+        if key in materialized_meta and not meta.get("superseded_by"):
+            active_entry_id[key] = entry.get("id")
+
+    inserted_active = set()
+    for entry in source_entries:
+        notes = entry.get("notes") or ""
+        if entry.get("kind") == "evidence":
+            try:
+                meta = json.loads(notes or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            key = _evidence_key(entry, meta.get("file"))
+            if key in materialized_meta:
+                if entry.get("id") == active_entry_id.get(key):
+                    meta = materialized_meta[key]
+                    inserted_active.add(key)
+                elif not meta.get("superseded_by"):
+                    meta["superseded_by"] = active_entry_id.get(key)
+                notes = json.dumps(meta)
+        led.db.execute(
+            "INSERT INTO entries(id,decision,arm,kind,value,notes,created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (entry.get("id"), entry.get("decision", ""), entry.get("arm", ""),
+             entry.get("kind", "imported"), entry.get("value"), notes,
+             entry.get("created_at", utc_now())))
+    led.db.commit()
+
+    for key, ev, meta in active_evidence:
+        if key not in inserted_active:
+            led.entry_add("evidence", 0.0, decision=ev.get("decision", ""),
+                          arm=ev.get("arm", ""), notes=json.dumps(meta))
+    _print_json({"record_type": "investigation_imported",
+                 "question": led.meta("question"),
+                 "preregs": len(bundle.get("preregistrations", [])),
+                 "challenges": len(bundle.get("challenges", [])),
+                 "gate_open": len(led.gate_open()),
+                 "note": "gate conditions refuse dispatch until resolved"})
+    return 0
+
+
 def cmd_present(args) -> int:
     """Author the structured presentation record for this investigation.
 
@@ -441,19 +724,42 @@ def cmd_export(args) -> int:
         if e["kind"] == "evidence":
             try:
                 meta = json.loads(e.get("notes") or "{}")
+                if meta.get("superseded_by"):
+                    continue
                 ev = {"decision": e.get("decision",""), "arm": e.get("arm",""), **meta}
-                # Embed the actual file contents if the file exists
-                fname = meta.get("file","")
+                # Active evidence must be both present and byte-identical to
+                # the ingested digest. Never attach changed contents to an old
+                # hash or emit a bundle that only claims to carry a payload.
+                fname = meta.get("file", "")
                 if fname:
-                    for search_dir in [root.parent, root.parent / "arms" / (e.get("arm") or "")]:
+                    found = False
+                    for search_dir in [root.parent,
+                                       root.parent / "arms" / (e.get("arm") or "")]:
                         fpath = search_dir / fname
-                        if fpath.exists():
-                            try:
-                                ev["data"] = json.loads(fpath.read_text())
-                                ev["embedded"] = True
-                            except (json.JSONDecodeError, OSError):
-                                pass
-                            break
+                        if not fpath.exists():
+                            continue
+                        found = True
+                        try:
+                            raw = fpath.read_bytes()
+                            actual_sha = hashlib.sha256(raw).hexdigest()[:16]
+                            if meta.get("sha") and actual_sha != meta["sha"]:
+                                print(
+                                    f"export refused: evidence digest mismatch for {fname} "
+                                    f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it",
+                                    file=sys.stderr,
+                                )
+                                return 3
+                            ev["data"] = json.loads(raw)
+                            ev["embedded"] = True
+                        except (json.JSONDecodeError, OSError) as exc:
+                            print(f"export refused: unreadable evidence {fname}: {exc}",
+                                  file=sys.stderr)
+                            return 3
+                        break
+                    if not found:
+                        print(f"export refused: active evidence file missing: {fname}",
+                              file=sys.stderr)
+                        return 3
                 evidence.append(ev)
             except json.JSONDecodeError:
                 pass
@@ -469,6 +775,7 @@ def cmd_export(args) -> int:
         "close": close_data if close_data else None,
         "evidence": evidence,
         "recorded_acquisition_minutes": spend,
+        "execution_gate": led.gate_all(),
         "skill": {
             "name": "investigate",
             "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
@@ -703,6 +1010,22 @@ def main() -> int:
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
+    s = sub.add_parser("gate")
+    s.add_argument("--add", default=None, help="new condition text")
+    s.add_argument("--source", default=None, help="record this enforces (e.g. challenge:4)")
+    s.add_argument("--resolve", type=int, default=None, help="condition id to resolve")
+    s.add_argument("--note", default=None, help="how it was resolved")
+    s.set_defaults(func=cmd_gate)
+
+    s = sub.add_parser("ingest"); s.add_argument("file")
+    s.add_argument("--type", default="experimental_results")
+    s.add_argument("--provenance", default=None)
+    s.set_defaults(func=cmd_ingest)
+
+    s = sub.add_parser("import"); s.add_argument("file",
+        help="path to investigation_bundle.json")
+    s.set_defaults(func=cmd_import)
+
     s = sub.add_parser("present")
     s.add_argument("--file", required=True, help="path to presentation.json")
     s.set_defaults(func=cmd_present)
