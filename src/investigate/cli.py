@@ -162,6 +162,13 @@ def cmd_dispatch(args) -> int:
     if reason:
         print("DISPATCH REFUSED: " + reason, file=sys.stderr)
         return 3
+    open_gate = led.gate_open()
+    if open_gate:
+        print(f"DISPATCH REFUSED: {len(open_gate)} open gate condition(s) "
+              f"before execution (investigate gate list):", file=sys.stderr)
+        for g in open_gate:
+            print(f"  [{g['id']}] {g['text'][:110]}", file=sys.stderr)
+        return 3
     doc = json.loads(pr["doc"])
     doc_budget = doc.get("budget", {})
     ceiling = float(doc_budget.get("max_acquisition_minutes", 0) or 0)
@@ -333,6 +340,110 @@ def cmd_verify(args) -> int:
     return 0 if not problems else 1
 
 
+def cmd_gate(args) -> int:
+    """Authoritative execution gate — conditions that must be resolved before
+    dispatch (e.g. errata binding on a locked design).
+
+    The gate is investigation state, not presentation: `dispatch` refuses
+    while any condition is open. The presentation layer communicates it;
+    this table is where it exists.
+    """
+    led = Ledger(find_root())
+    if args.add:
+        gid = led.gate_add(args.add, args.source or "")
+        _print_json({"record_type": "gate_condition", "id": gid,
+                     "resolved": False, "source": args.source or ""})
+        return 0
+    if args.resolve:
+        ok = led.gate_resolve(args.resolve, args.note or "")
+        if not ok:
+            print(f"no gate condition {args.resolve}", file=sys.stderr)
+            return 2
+        _print_json({"record_type": "gate_resolved", "id": args.resolve,
+                     "note": args.note or ""})
+        return 0
+    items = led.gate_all()
+    _print_json({"record_type": "gate", "open": len(led.gate_open()),
+                 "conditions": items})
+    return 0
+
+
+def cmd_ingest(args) -> int:
+    """Record a result file as investigation evidence (with digest).
+
+    Evidence lives in the ledger, not just on disk — export embeds what is
+    recorded, and claims cite what is embedded.
+    """
+    led = Ledger(find_root())
+    import hashlib
+    path = Path(args.file)
+    doc = json.loads(path.read_text())
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    eid = led.entry_add("evidence", 0.0,
+                        notes=json.dumps({"file": path.name, "sha": sha,
+                                          "type": args.type,
+                                          "provenance": args.provenance or "",
+                                          "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
+    _print_json({"record_type": "evidence_ingested", "entry": eid,
+                 "file": path.name, "sha": sha})
+    return 0
+
+
+def cmd_import(args) -> int:
+    """Reconstruct a working investigation from an exported bundle.
+
+    This is the continuity path: a collaborator (or a fresh agent) imports
+    the bundle and gets the question, pre-registrations, challenges, gathered
+    sources, presentation, execution gate and evidence digests — enough to
+    resume, challenge, or dispatch without repeating the work.
+    """
+    bundle = json.loads(Path(args.file).read_text())
+    if not str(bundle.get("format", "")).startswith("investigate-bundle/"):
+        print(f"not an investigate bundle: {bundle.get('format')!r}", file=sys.stderr)
+        return 2
+    root = Path.cwd() / ".investigate"
+    if root.exists():
+        print("refused: .investigate already exists here", file=sys.stderr)
+        return 3
+    root.mkdir()
+    led = Ledger(root)
+    led.set_meta("question", bundle.get("question") or "untitled")
+    led.set_meta("created_at", utc_now())
+    led.set_meta("imported_from_digest",
+                 (bundle.get("manifest") or {}).get("digest", ""))
+    for g in bundle.get("gathered", []):
+        led.gather_add(g.get("kind", "imported"), g.get("ref", ""),
+                       g.get("note", ""))
+    for pr in bundle.get("preregistrations", []):
+        cur = led.db.execute(
+            "INSERT INTO prereg(doc,status,created_at,locked_at)"
+            " VALUES(?,?,?,?)",
+            (json.dumps(pr.get("doc", {})), pr.get("status", "draft"),
+             pr.get("created_at", utc_now()), pr.get("locked_at")))
+        led.db.commit()
+    for c in bundle.get("challenges", []):
+        led.challenge_submit(c.get("doc", {}))
+    if bundle.get("presentation"):
+        led.set_meta("presentation",
+                     json.dumps(bundle["presentation"], ensure_ascii=False))
+    for g in (bundle.get("execution_gate") or []):
+        gid = led.gate_add(g.get("text", ""), g.get("source", ""))
+        if g.get("resolved"):
+            led.gate_resolve(gid, g.get("resolution_note") or "")
+    # evidence digests carried over so verification still works
+    for ev in bundle.get("evidence", []):
+        led.entry_add("evidence", 0.0, notes=json.dumps(
+            {k: ev.get(k) for k in ("file", "sha", "type") if ev.get(k) is not None}
+            | {"imported": True, "data_embedded": bool(ev.get("data"))}))
+    _print_json({"record_type": "investigation_imported",
+                 "question": led.meta("question"),
+                 "preregs": len(bundle.get("preregistrations", [])),
+                 "challenges": len(bundle.get("challenges", [])),
+                 "gate_open": len(led.gate_open()),
+                 "note": "gate conditions refuse dispatch until resolved"})
+    return 0
+
+
 def cmd_present(args) -> int:
     """Author the structured presentation record for this investigation.
 
@@ -469,6 +580,7 @@ def cmd_export(args) -> int:
         "close": close_data if close_data else None,
         "evidence": evidence,
         "recorded_acquisition_minutes": spend,
+        "execution_gate": led.gate_all(),
         "skill": {
             "name": "investigate",
             "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
@@ -703,6 +815,22 @@ def main() -> int:
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
+    s = sub.add_parser("gate")
+    s.add_argument("--add", default=None, help="new condition text")
+    s.add_argument("--source", default=None, help="record this enforces (e.g. challenge:4)")
+    s.add_argument("--resolve", type=int, default=None, help="condition id to resolve")
+    s.add_argument("--note", default=None, help="how it was resolved")
+    s.set_defaults(func=cmd_gate)
+
+    s = sub.add_parser("ingest"); s.add_argument("file")
+    s.add_argument("--type", default="experimental_results")
+    s.add_argument("--provenance", default=None)
+    s.set_defaults(func=cmd_ingest)
+
+    s = sub.add_parser("import"); s.add_argument("file",
+        help="path to investigation_bundle.json")
+    s.set_defaults(func=cmd_import)
+
     s = sub.add_parser("present")
     s.add_argument("--file", required=True, help="path to presentation.json")
     s.set_defaults(func=cmd_present)

@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS hands(
 CREATE TABLE IF NOT EXISTS entries(
   id INTEGER PRIMARY KEY AUTOINCREMENT, decision TEXT, arm TEXT, kind TEXT NOT NULL,
   value REAL, notes TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS gate(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, source TEXT,
+  resolved INTEGER NOT NULL DEFAULT 0, resolution_note TEXT,
+  created_at TEXT NOT NULL, resolved_at TEXT);
 """
 
 ROOT_DIRNAME = ".investigate"
@@ -78,6 +82,30 @@ class Ledger:
         return row["value"] if row else None
 
     # -- gather ---------------------------------------------------------
+    def gate_add(self, text: str, source: str = "") -> int:
+        cur = self.db.execute(
+            "INSERT INTO gate(text,source,created_at) VALUES(?,?,?)",
+            (text, source, utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def gate_resolve(self, gid: int, note: str = "") -> bool:
+        cur = self.db.execute(
+            "UPDATE gate SET resolved=1, resolution_note=?, resolved_at=?"
+            " WHERE id=?",
+            (note, utc_now(), gid))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def gate_all(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT id, text, source, resolved, resolution_note, created_at,"
+            " resolved_at FROM gate ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+    def gate_open(self) -> list[dict]:
+        return [g for g in self.gate_all() if not g["resolved"]]
+
     def gather_add(self, kind: str, ref: str, note: str = "") -> int:
         cur = self.db.execute(
             "INSERT INTO gather(kind,ref,note,created_at) VALUES(?,?,?,?)",
