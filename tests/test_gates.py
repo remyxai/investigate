@@ -177,3 +177,41 @@ class TestDogfood2Fixes:
         led.entry_add("acquisition_minutes", 10.0)  # at the ceiling
         r = run(["dispatch", "--arm", "A", "--dry-run"])
         assert r.returncode == 3 and "budget exhausted" in r.stderr
+
+
+class TestHardening:
+    def test_run_records_provenance(self, tmp_path, monkeypatch):
+        import subprocess as sp, sys as _s
+        monkeypatch.chdir(tmp_path)
+        run(["init", "Q?"])
+        r = sp.run([_s.executable, "-m", "expdesign.cli", "run",
+                    "echo", "hello", "--actor", "human"],
+                   capture_output=True, text=True)
+        assert r.returncode == 0
+        out = json.loads(r.stdout)
+        assert out["record_type"] == "direct_execution"
+        assert out["actor"] == "human"
+        led = json.loads(run(["ledger"]).stdout)
+        assert any(e["kind"] == "direct_execution" for e in led["entries"])
+
+    def test_receipt_persists_to_ledger(self, tmp_path, monkeypatch):
+        import subprocess as sp, sys as _s
+        monkeypatch.chdir(tmp_path)
+        run(["init", "Q?"])
+        ev = tmp_path / "ev.json"
+        ev.write_text(json.dumps({"observations": [
+            {"seed": 0, "dev_accuracy": 0.9, "train_seconds": 1.0}]}))
+        r = sp.run([_s.executable, "-m", "expdesign.cli", "receipt",
+                    str(ev), "--claim", "c1",
+                    "--scope", json.dumps({"method": "x"})],
+                   capture_output=True, text=True)
+        assert r.returncode == 0
+        out = json.loads(r.stdout)
+        assert "ledger_entry" in out
+        led = json.loads(run(["ledger"]).stdout)
+        assert any(e["kind"] == "receipt" for e in led["entries"])
+
+    def test_hand_prompt_carries_sizing_note(self):
+        from expdesign.dispatch import build_hand_prompt
+        p = build_hand_prompt("Q?", [{"name": "a", "description": "d"}], ["u"])
+        assert "SIZING" in p and "right-sized" in p

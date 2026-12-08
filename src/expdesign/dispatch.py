@@ -19,6 +19,13 @@ from typing import Optional
 
 PHASE1_SENTINEL = "PHASE1 COMPLETE"
 
+SIZING_NOTE = """
+SIZING: size your phase-2 investigation to complete within the hand timeout.
+A right-sized experiment resolves the question and stops — neither the
+cheapest possible nor the most thorough, but the one the decision needs.
+If your planned experiment will not finish, design a smaller discriminating
+one instead."""
+
 RETURN_FORMAT = """Return EXACTLY this structure and nothing else:
 PHASE1: <your pre-execution answer to the decision question, 1-3 lines>
 {sentinel}
@@ -51,6 +58,7 @@ quality is judged before any spend.
 PHASE 2 — now investigate however you see fit, within the investigation's
 budget. Prefer the cheapest discriminator first (reading code and retained
 test semantics is fidelity 0 and resolves more than intuition suggests).
+{SIZING_NOTE}
 
 {RETURN_FORMAT.format(sentinel=PHASE1_SENTINEL)}"""
 

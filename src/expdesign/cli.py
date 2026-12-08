@@ -229,11 +229,40 @@ def cmd_score(args) -> int:
 
 
 def cmd_receipt(args) -> int:
+    led = Ledger(find_root())
     out = emit_receipt(Path(args.evidence), args.claim,
                        json.loads(args.scope),
                        instrument_path=Path(args.instrument) if args.instrument else None)
-    _print_json({"record_type": "receipt", "path": str(out)})
+    eid = led.entry_add("receipt", 0.0, notes=json.dumps(
+        {"path": str(out), "claims": args.claim,
+         "evidence_sha": __import__("hashlib").sha256(
+             Path(args.evidence).read_bytes()).hexdigest()[:16]}))
+    _print_json({"record_type": "receipt", "path": str(out), "ledger_entry": eid})
     return 0
+
+
+def cmd_run(args) -> int:
+    """Direct recorded execution — the sanctioned path when the orchestrator
+    must run an experiment itself (hands unavailable, timeout, permissions).
+    Records actor provenance and cost; there is no unrecorded way to spend."""
+    led = Ledger(find_root())
+    import subprocess as sp
+    import time as _t
+    t0 = _t.time()
+    proc = sp.run(args.argv, cwd=str(find_root().parent), capture_output=True,
+                  text=True, timeout=args.timeout)
+    wall = _t.time() - t0
+    eid = led.entry_add("direct_execution", round(wall / 60, 2),
+                        decision="", arm="",
+                        notes=json.dumps({"actor": args.actor or "orchestrator",
+                                          "argv": args.argv[:8],
+                                          "returncode": proc.returncode,
+                                          "stdout_tail": proc.stdout[-400:]}))
+    _print_json({"record_type": "direct_execution", "entry": eid,
+                 "returncode": proc.returncode,
+                 "wall_min": round(wall / 60, 2),
+                 "actor": args.actor or "orchestrator"})
+    return proc.returncode
 
 
 def cmd_ledger(args) -> int:
@@ -341,6 +370,12 @@ def main() -> int:
     s.add_argument("--instrument")
     s.set_defaults(func=cmd_receipt)
 
+    s = sub.add_parser("run")
+    s.add_argument("argv", nargs="+",
+                   help="exact argv to execute (recorded with provenance)")
+    s.add_argument("--actor", default=None)
+    s.add_argument("--timeout", type=int, default=3600)
+    s.set_defaults(func=cmd_run)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
