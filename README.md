@@ -27,7 +27,6 @@ A **decision brief** — not a transcript:
 ```
 DECISION   Adopt the smaller model; route edge cases.
 FINDINGS   ✓ 87% cost cut, all reliability checks passed
-           ✓ Routing: 40% cut, 3/3 edge cases passed
            ? Prompt compression: untested on edge cases
 EVIDENCE   Reproduction commands below.
 ```
@@ -38,24 +37,29 @@ EVIDENCE   Reproduction commands below.
 2. **Challenge** the baseline — is there a stronger simpler alternative?
 3. **Investigate** at the cheapest fidelity that resolves the question.
 4. **Close** only under a pre-committed outcome.
-5. **Export** a portable evidence bundle.
+5. **Share** a portable investigation record.
 
-Full method in [`skills/investigate/SKILL.md`](skills/investigate/SKILL.md)
-and seven method cards in [`skills/investigate/methods/`](skills/investigate/methods/).
-
-## Example
-
-[Agent economics](examples/agent-economics/DECISION_BRIEF.md) — cut
-investigation cost 87% at identical reliability.
+Full method in [`skills/investigate/SKILL.md`](skills/investigate/SKILL.md) and seven method cards in [`skills/investigate/methods/`](skills/investigate/methods/).
 
 ## Share what you learn
 
 ```bash
-investigate export
+investigate share
 ```
 
-Produces a portable bundle (question, experiments, evidence, digest).
-Send it to a colleague; their agent can continue the investigation.
+Produces three artifacts:
+
+| Artifact | What it is | Who it's for |
+|---|---|---|
+| `investigation.html` | Self-contained page with the bundle embedded — opens in any browser, no hosting | Humans |
+| GitHub gist | Secret gist with the bundle JSON | Coding agents |
+| `investigation_bundle.json` | Portable, digest-manifested record | File-based import |
+
+Every shared investigation carries the install instructions — a colleague who finds your result useful can install the skill in two commands and run their own.
+
+## Example
+
+[Agent economics](examples/agent-economics/DECISION_BRIEF.md) — cut investigation cost 87% at identical reliability.
 
 ## License
 
