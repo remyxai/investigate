@@ -3,6 +3,7 @@ state (dispatch refuses while open) and bundles reconstruct into working
 investigations."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -97,6 +98,46 @@ class TestGate:
         i = run("import", "investigation_bundle.json", cwd=investigation)
         assert i.returncode == 3
 
+    def test_import_refuses_tampered_bundle_without_partial_state(
+            self, investigation, tmp_path):
+        assert run("export", cwd=investigation).returncode == 0
+        bundle = json.loads(
+            (investigation / "investigation_bundle.json").read_text())
+        bundle["question"] = "tampered"
+        path = tmp_path / "tampered.json"
+        path.write_text(json.dumps(bundle))
+        dst = tmp_path / "tampered-import"
+        dst.mkdir()
+
+        imported = run("import", str(path), cwd=dst)
+        assert imported.returncode == 3
+        assert "manifest digest mismatch" in imported.stderr
+        assert not (dst / ".investigate").exists()
+
+    def test_import_refuses_unsafe_evidence_path_without_partial_state(
+            self, investigation, tmp_path):
+        payload = investigation / "results.json"
+        payload.write_text(json.dumps({"value": 1}))
+        assert run("ingest", "results.json", cwd=investigation).returncode == 0
+        assert run("export", cwd=investigation).returncode == 0
+        bundle = json.loads(
+            (investigation / "investigation_bundle.json").read_text())
+        bundle["evidence"][0]["file"] = "../escape.json"
+        unsigned = dict(bundle)
+        unsigned.pop("manifest")
+        bundle["manifest"]["digest"] = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True).encode()).hexdigest()
+        path = tmp_path / "unsafe.json"
+        path.write_text(json.dumps(bundle))
+        dst = tmp_path / "unsafe-import"
+        dst.mkdir()
+
+        imported = run("import", str(path), cwd=dst)
+        assert imported.returncode == 3
+        assert "unsafe evidence path" in imported.stderr
+        assert not (dst / ".investigate").exists()
+        assert not (tmp_path / "escape.json").exists()
+
     def test_import_carries_prereg_lock_and_challenges(self, investigation,
                                                        tmp_path):
         assert run("export", cwd=investigation).returncode == 0
@@ -107,6 +148,30 @@ class TestGate:
         out = run("ledger", cwd=dst)
         # prereg status survives the round-trip: still locked
         assert json.loads(out.stdout)["prereg_status"] == "locked"
+
+    def test_import_preserves_close_and_execution_entry_ids(
+            self, investigation, tmp_path):
+        executed = run("run", "--", sys.executable, "-c", "print('ok')",
+                       cwd=investigation)
+        assert executed.returncode == 0
+        closed = run("close", "--outcome", "reject", "--rationale",
+                     "probe rejected the addition", cwd=investigation)
+        assert closed.returncode == 0
+        assert run("export", cwd=investigation).returncode == 0
+        original = json.loads(
+            (investigation / "investigation_bundle.json").read_text())
+        execution_id = next(e["id"] for e in original["entries"]
+                            if e["kind"] == "direct_execution")
+
+        dst = tmp_path / "closed"
+        dst.mkdir()
+        assert run("import", str(investigation / "investigation_bundle.json"),
+                   cwd=dst).returncode == 0
+        assert run("export", cwd=dst).returncode == 0
+        continued = json.loads((dst / "investigation_bundle.json").read_text())
+        assert continued["close"] == original["close"]
+        assert any(e["id"] == execution_id and e["kind"] == "direct_execution"
+                   for e in continued["entries"])
 
     def test_ingest_records_evidence_with_digest(self, investigation):
         f = investigation / "results.json"
@@ -120,3 +185,109 @@ class TestGate:
             (investigation / "investigation_bundle.json").read_text())
         ev = [e for e in bundle["evidence"] if e.get("file") == "results.json"]
         assert ev and ev[0].get("embedded") and ev[0]["data"]["observations"]
+
+    def test_export_refuses_changed_evidence_until_reingested(self,
+                                                              investigation):
+        path = investigation / "results.json"
+        path.write_text(json.dumps({"version": 1}))
+        assert run("ingest", "results.json", cwd=investigation).returncode == 0
+        path.write_text(json.dumps({"version": 2}))
+
+        exported = run("export", cwd=investigation)
+        assert exported.returncode == 3
+        assert "evidence digest mismatch" in exported.stderr
+        assert "re-ingest" in exported.stderr
+
+    def test_import_materializes_embedded_evidence_for_reexport(
+            self, investigation, tmp_path):
+        payload = {"observations": [{"seed": 0, "value": 1.5}]}
+        (investigation / "results.json").write_text(json.dumps(payload))
+        assert run("ingest", "results.json", cwd=investigation).returncode == 0
+        assert run("export", cwd=investigation).returncode == 0
+
+        dst = tmp_path / "materialized"
+        dst.mkdir()
+        bundle_path = investigation / "investigation_bundle.json"
+        assert run("import", str(bundle_path), cwd=dst).returncode == 0
+        assert json.loads((dst / "results.json").read_text()) == payload
+
+        assert run("export", cwd=dst).returncode == 0
+        continued = json.loads((dst / "investigation_bundle.json").read_text())
+        evidence = [e for e in continued["evidence"]
+                    if e.get("file") == "results.json"]
+        assert len(evidence) == 1
+        assert evidence[0]["embedded"] is True
+        assert evidence[0]["data"] == payload
+        assert evidence[0]["sha"]
+
+    def test_same_basename_in_different_arms_stays_distinct(
+            self, investigation, tmp_path):
+        assert run("export", cwd=investigation).returncode == 0
+        bundle = json.loads(
+            (investigation / "investigation_bundle.json").read_text())
+        bundle["arms"] = [
+            {"name": "a", "path": "/old/a", "kind": "dir", "pinned": "",
+             "created_at": "2026-01-01T00:00:00+00:00"},
+            {"name": "b", "path": "/old/b", "kind": "dir", "pinned": "",
+             "created_at": "2026-01-01T00:00:00+00:00"},
+        ]
+        bundle["evidence"] = [
+            {"decision": "d", "arm": "a", "file": "results.json",
+             "sha": "source-a", "type": "experimental_results",
+             "embedded": True, "data": {"arm": "a"}},
+            {"decision": "d", "arm": "b", "file": "results.json",
+             "sha": "source-b", "type": "experimental_results",
+             "embedded": True, "data": {"arm": "b"}},
+        ]
+        bundle["entries"] = [
+            {"id": 1, "decision": "d", "arm": "a", "kind": "evidence",
+             "value": 0.0,
+             "notes": json.dumps({"file": "results.json", "sha": "source-a",
+                                   "type": "experimental_results"}),
+             "created_at": "2026-01-01T00:00:00+00:00"},
+            {"id": 2, "decision": "d", "arm": "b", "kind": "evidence",
+             "value": 0.0,
+             "notes": json.dumps({"file": "results.json", "sha": "source-b",
+                                   "type": "experimental_results"}),
+             "created_at": "2026-01-01T00:00:00+00:00"},
+        ]
+        unsigned = dict(bundle)
+        unsigned.pop("manifest")
+        bundle["manifest"]["digest"] = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True).encode()).hexdigest()
+        source = tmp_path / "two-arms.json"
+        source.write_text(json.dumps(bundle))
+
+        dst = tmp_path / "two-arms"
+        dst.mkdir()
+        assert run("import", str(source), cwd=dst).returncode == 0
+        assert json.loads((dst / "arms" / "a" / "results.json").read_text()) == {
+            "arm": "a"}
+        assert json.loads((dst / "arms" / "b" / "results.json").read_text()) == {
+            "arm": "b"}
+        assert run("export", cwd=dst).returncode == 0
+        continued = json.loads((dst / "investigation_bundle.json").read_text())
+        evidence = {(e["arm"], e["file"]): e["data"]
+                    for e in continued["evidence"]}
+        assert evidence == {("a", "results.json"): {"arm": "a"},
+                            ("b", "results.json"): {"arm": "b"}}
+
+    def test_reingest_supersedes_old_payload(self, investigation):
+        path = investigation / "results.json"
+        path.write_text(json.dumps({"version": 1}))
+        first = json.loads(run("ingest", "results.json",
+                               cwd=investigation).stdout)
+        path.write_text(json.dumps({"version": 2}))
+        second = json.loads(run("ingest", "results.json",
+                                cwd=investigation).stdout)
+        assert second["superseded_entries"] == 1
+
+        assert run("export", cwd=investigation).returncode == 0
+        bundle = json.loads(
+            (investigation / "investigation_bundle.json").read_text())
+        evidence = [e for e in bundle["evidence"]
+                    if e.get("file") == "results.json"]
+        assert len(evidence) == 1
+        assert evidence[0]["data"] == {"version": 2}
+        old = next(e for e in bundle["entries"] if e["id"] == first["entry"])
+        assert json.loads(old["notes"])["superseded_by"] == second["entry"]

@@ -72,6 +72,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,sans
 .finding .text{font-size:.88rem}
 .finding .text .num{font-family:var(--mono);font-weight:600}
 
+.decision-summary .headline{font-size:1rem;font-weight:700;margin-bottom:.15rem}
+.decision-summary .one-liner{font-size:.85rem;color:var(--text);margin-bottom:.55rem}
+.decision-summary .progress{display:flex;gap:.35rem;flex-wrap:wrap;margin-bottom:.65rem}
+.decision-summary .progress .badge{border:1px solid var(--border)}
+.decision-summary .recommendation{font-size:.85rem;padding:.5rem .65rem;background:var(--bg);border-radius:6px}
+.decision-summary .carried{font-size:.76rem;color:var(--muted);margin-top:.45rem}
+
 .diff{padding:.6rem;border-radius:6px;background:var(--bg);margin:.3rem 0;font-size:.8rem}
 .diff .from{color:var(--fail);text-decoration:line-through;text-decoration-thickness:1px}
 .diff .arrow{color:var(--muted);margin:0 .3rem}
@@ -379,6 +386,24 @@ function render(b) {
       </div>`).join('')
     : '<div class="item"><span class="detail">No evidence files ingested.</span></div>';
 
+  // Compact, agent-authored decision handoff. Like all presentation records,
+  // this is rendered verbatim rather than inferred from outcome prose.
+  const decisionSummary = pres.decision_summary;
+  const decisionSummaryHtml = decisionSummary
+    ? `<div class="card decision-summary"><h2>Decision summary</h2>
+        <div class="headline">${esc(decisionSummary.headline || '')}</div>
+        <div class="one-liner">${esc(decisionSummary.one_liner || '')}</div>
+        ${(decisionSummary.progress || []).length
+          ? `<div class="progress">${decisionSummary.progress.map(p =>
+              `<span class="badge ${p.status === 'done' ? 'pass' : 'neutral'}">${p.status === 'done' ? '✓' : '—'} ${esc(p.stage)}</span>`
+            ).join('')}</div>` : ''}
+        ${decisionSummary.recommendation
+          ? `<div class="recommendation"><strong>Recommendation:</strong> ${esc(decisionSummary.recommendation)}</div>` : ''}
+        ${decisionSummary.carried_forward
+          ? `<div class="carried"><strong>Carried forward:</strong> ${esc(decisionSummary.carried_forward)}</div>` : ''}
+      </div>`
+    : '';
+
   $('#app').innerHTML = `
     <div class="hero">
       <div class="tag">${lifecycleTag}</div>
@@ -398,6 +423,7 @@ function render(b) {
     </div>
 
     <div class="content">
+      ${decisionSummaryHtml}
       ${findingsHtml
       ? `<div class="card"><h2>Verdict rationale</h2>${findingsHtml}</div>`
       : ''}
@@ -461,6 +487,7 @@ function render(b) {
 
   window._bundle = b;
   window._srcUrl = new URLSearchParams(location.search).get('src') || '';
+  $('#app').classList.remove('loading');
 }
 
 function copyUrl() { navigator.clipboard.writeText(window._srcUrl).then(()=>alert('URL copied')); }
