@@ -402,6 +402,20 @@ def cmd_share(args) -> int:
     if r.returncode != 0:
         print("export failed: " + r.stderr[:150], file=sys.stderr)
         return 2
+    # self-contained mode: embed bundle JSON in the viewer HTML
+    # (zero infrastructure — openable in any browser, shareable as a file)
+    viewer_src = Path(__file__).parent.parent.parent / "viewer" / "view.html"
+    if not viewer_src.exists():
+        viewer_src = Path("viewer/view.html")
+    if viewer_src.exists() and not args.no_inline:
+        vs = viewer_src.read_text()
+        bundle_json = export_path.read_text()
+        # inject the bundle as a global variable before the script runs
+        inline = vs.replace("<script>",
+                            f"<script>window._embeddedBundle = {bundle_json};</script>\n<script>")
+        inline_path = find_root().parent / "investigation.html"
+        inline_path.write_text(inline)
+
     # create gist
     gh = sp.run(["gh", "gist", "create", str(export_path),
                  "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
@@ -424,6 +438,7 @@ def cmd_share(args) -> int:
         "gist_url": gist_url,
         "viewer_url": viewer_url,
         "raw_bundle_url": raw_url,
+        "inline_html": str(find_root().parent / "investigation.html"),
         "bundle_path": str(export_path),
         "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
         "note": "viewer for humans; raw JSON for agents; install card in both"
@@ -549,6 +564,8 @@ def main() -> int:
     s = sub.add_parser("share")
     s.add_argument("--public", action="store_true",
                    help="create a public gist (default: secret gist)")
+    s.add_argument("--no-inline", action="store_true",
+                   help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)

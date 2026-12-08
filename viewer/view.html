@@ -45,6 +45,9 @@ const esc = s => { const d = document.createElement('div'); d.textContent = s ??
 const fmt = iso => { try { return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) } catch { return iso } };
 
 async function loadBundle() {
+  // Prefer embedded bundle (self-contained share)
+  if (window._embeddedBundle) { render(window._embeddedBundle); return; }
+
   const params = new URLSearchParams(location.search);
   let src = params.get('src');
   let gist = params.get('gist');
