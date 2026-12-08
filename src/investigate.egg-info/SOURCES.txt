@@ -1,0 +1,17 @@
+README.md
+pyproject.toml
+src/investigate/__init__.py
+src/investigate/cli.py
+src/investigate/dispatch.py
+src/investigate/ledger.py
+src/investigate/prereg.py
+src/investigate/py.typed
+src/investigate/receipts.py
+src/investigate.egg-info/PKG-INFO
+src/investigate.egg-info/SOURCES.txt
+src/investigate.egg-info/dependency_links.txt
+src/investigate.egg-info/entry_points.txt
+src/investigate.egg-info/requires.txt
+src/investigate.egg-info/top_level.txt
+tests/test_dispatch.py
+tests/test_gates.py

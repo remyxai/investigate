@@ -1,4 +1,4 @@
-# expdesign
+# investigate
 
 Local-first experimental decision intelligence: turn engineering questions
 into pre-registered, budget-constrained experiments with adversarial
@@ -14,17 +14,17 @@ compliance isn't enough — teams, gated workflows, audit requirements.
 
 ```bash
 pip install -e ".[test]"
-expdesign init "Should we adopt X over Y?"
-expdesign gather --kind internal-code --ref src/ --note "the incumbent"
-expdesign decide --render-prompt        # -> author the pre-registration
-expdesign decide --submit prereg.json   # -> validate
-expdesign challenge --render-prompt     # -> independent challenge pass
-expdesign challenge --submit ch.json    # -> upheld or overturned
-expdesign decide --lock                 # -> nothing locks past its challenger
-expdesign arm add A --source <repo>
-expdesign dispatch --arm A --timeout 1500
-expdesign ledger
-expdesign close --outcome <registered-label>
+investigate init "Should we adopt X over Y?"
+investigate gather --kind internal-code --ref src/ --note "the incumbent"
+investigate decide --render-prompt        # -> author the pre-registration
+investigate decide --submit prereg.json   # -> validate
+investigate challenge --render-prompt     # -> independent challenge pass
+investigate challenge --submit ch.json    # -> upheld or overturned
+investigate decide --lock                 # -> nothing locks past its challenger
+investigate arm add A --source <repo>
+investigate dispatch --arm A --timeout 1500
+investigate ledger
+investigate close --outcome <registered-label>
 ```
 
 ## The discipline (enforced, not requested)
@@ -38,7 +38,7 @@ expdesign close --outcome <registered-label>
 - No spend past the budget ceiling without an audited amendment
 - Every dispatched hand answers from retained evidence BEFORE executing
   (the phase-1 gate), and both phases are recorded
-- Direct execution goes through `expdesign run --actor <name>` — there is
+- Direct execution goes through `investigate run --actor <name>` — there is
   no unrecorded way to spend
 
 ## When NOT to use the CLI

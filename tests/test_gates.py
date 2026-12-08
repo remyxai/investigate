@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from expdesign import prereg as P
+from investigate import prereg as P
 
 VALID = {
     "question": "Adopt X or keep Y?",
@@ -138,13 +138,13 @@ class TestOverrideProvenance:
 import subprocess as _sp
 import sys as _sys
 def run(argv):
-    return _sp.run([_sys.executable, "-m", "expdesign.cli", *argv],
+    return _sp.run([_sys.executable, "-m", "investigate.cli", *argv],
                    capture_output=True, text=True)
 
 
 class TestDogfood2Fixes:
     def test_timeout_recorded_not_lost(self):
-        from expdesign import dispatch as D
+        from investigate import dispatch as D
         import subprocess
         # a command that times out instantly with timeout=1
         text, wall = D.run_agent("x", cwd=__import__("pathlib").Path("/tmp"),
@@ -153,7 +153,7 @@ class TestDogfood2Fixes:
 
     def test_budget_gate_refuses_at_ceiling(self, tmp_path, monkeypatch):
         import json as j
-        from expdesign.ledger import Ledger
+        from investigate.ledger import Ledger
         monkeypatch.chdir(tmp_path)
         run(["init", "Q?"])
         doc = {"question": "Q?", "alternatives": [{"name": "X", "description": "p"}],
@@ -173,7 +173,7 @@ class TestDogfood2Fixes:
         run(["challenge", "--submit", "c.json"])
         run(["decide", "--lock"])
         run(["arm", "A"])
-        led = Ledger(tmp_path / ".expdesign")
+        led = Ledger(tmp_path / ".investigate")
         led.entry_add("acquisition_minutes", 10.0)  # at the ceiling
         r = run(["dispatch", "--arm", "A", "--dry-run"])
         assert r.returncode == 3 and "budget exhausted" in r.stderr
@@ -184,7 +184,7 @@ class TestHardening:
         import subprocess as sp, sys as _s
         monkeypatch.chdir(tmp_path)
         run(["init", "Q?"])
-        r = sp.run([_s.executable, "-m", "expdesign.cli", "run",
+        r = sp.run([_s.executable, "-m", "investigate.cli", "run",
                     "echo", "hello", "--actor", "human"],
                    capture_output=True, text=True)
         assert r.returncode == 0
@@ -201,7 +201,7 @@ class TestHardening:
         ev = tmp_path / "ev.json"
         ev.write_text(json.dumps({"observations": [
             {"seed": 0, "dev_accuracy": 0.9, "train_seconds": 1.0}]}))
-        r = sp.run([_s.executable, "-m", "expdesign.cli", "receipt",
+        r = sp.run([_s.executable, "-m", "investigate.cli", "receipt",
                     str(ev), "--claim", "c1",
                     "--scope", json.dumps({"method": "x"})],
                    capture_output=True, text=True)
@@ -212,6 +212,6 @@ class TestHardening:
         assert any(e["kind"] == "receipt" for e in led["entries"])
 
     def test_hand_prompt_carries_sizing_note(self):
-        from expdesign.dispatch import build_hand_prompt
+        from investigate.dispatch import build_hand_prompt
         p = build_hand_prompt("Q?", [{"name": "a", "description": "d"}], ["u"])
         assert "SIZING" in p and "right-sized" in p

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from expdesign import dispatch as D
+from investigate import dispatch as D
 
 GOOD_RETURN = """PHASE1: From retained evidence alone, the incumbent already meets the bar.
 PHASE1 COMPLETE
@@ -56,7 +56,7 @@ class TestParseHand:
 
 def run(argv):
     return subprocess.run(
-        [sys.executable, "-m", "expdesign.cli", *argv],
+        [sys.executable, "-m", "investigate.cli", *argv],
         capture_output=True, text=True)
 
 
@@ -121,7 +121,7 @@ class TestCLIGates:
                         GOOD_RETURN.replace("'", "'\\''") + "'\n")
         stub.chmod(0o755)
         env = dict(os.environ, EXPDESIGN_AGENT_CMD=str(stub))
-        r = subprocess.run([sys.executable, "-m", "expdesign.cli", "dispatch",
+        r = subprocess.run([sys.executable, "-m", "investigate.cli", "dispatch",
                             "--arm", "A"], capture_output=True, text=True, env=env)
         assert r.returncode == 0, r.stderr
         out = json.loads(r.stdout)

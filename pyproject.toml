@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "expdesign"
+name = "investigate"
 version = "0.1.0"
 description = "Local-first experimental decision intelligence: turn engineering questions into pre-registered, budget-constrained experiments with adversarial baselines and auditable receipts."
 requires-python = ">=3.9"
@@ -14,10 +14,10 @@ dependencies = []
 test = ["pytest>=7"]
 
 [project.scripts]
-expdesign = "expdesign.cli:main"
+investigate = "investigate.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-expdesign = ["py.typed"]
+investigate = ["py.typed"]

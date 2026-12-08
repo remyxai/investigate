@@ -28,7 +28,7 @@ def _print_json(obj) -> None:
 # --- subcommands ---------------------------------------------------------
 
 def cmd_init(args) -> int:
-    root = Path.cwd() / ".expdesign"
+    root = Path.cwd() / ".investigate"
     root.mkdir(exist_ok=False)
     led = Ledger(root)
     led.set_meta("question", args.question)

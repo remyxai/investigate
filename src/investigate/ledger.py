@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS entries(
   value REAL, notes TEXT, created_at TEXT NOT NULL);
 """
 
-ROOT_DIRNAME = ".expdesign"
+ROOT_DIRNAME = ".investigate"
 
 
 def utc_now() -> str:
@@ -55,7 +55,7 @@ def find_root(start: Optional[Path] = None) -> Path:
         if cand.is_dir():
             return cand
         if p.parent == p:
-            raise SystemExit("not inside an investigation: no .expdesign/ found (run `expdesign init`)")
+            raise SystemExit("not inside an investigation: no .investigate/ found (run `expdesign init`)")
         p = p.parent
 
 
