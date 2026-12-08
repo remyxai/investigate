@@ -366,7 +366,7 @@ def cmd_close(args) -> int:
 # --- entrypoint ----------------------------------------------------------
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="expdesign",
+    ap = argparse.ArgumentParser(prog="investigate",
                                  description=__doc__)
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="command", required=True)
