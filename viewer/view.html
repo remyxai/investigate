@@ -348,9 +348,9 @@ function render(b) {
   const ladderStatus = Object.fromEntries((pres.ladder_status||[]).map(s => [s.fidelity, s]));
   const ladder = (prereg.experiment_ladder||[]).map(l => {
     const st = ladderStatus[l.fidelity] || {};
-    const mark = st.state === 'done' ? '✓' : st.blocked_by ? '☐' : '○';
+    const mark = st.state === 'done' ? '✓' : st.state === 'not-required' ? '—' : st.blocked_by ? '☐' : '○';
     const markColor = st.state === 'done' ? 'var(--pass)' : st.blocked_by ? 'var(--warn)' : 'var(--accent)';
-    return `<div class="finding"><span class="mark" style="color:${markColor};font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)} ${mark}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span>${st.blocked_by ? `<br><span style="color:var(--warn);font-size:.75rem">blocked by: ${esc(st.blocked_by)}</span>` : ''}</span></div>`;
+    return `<div class="finding"><span class="mark" style="color:${markColor};font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)} ${mark}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span>${st.blocked_by ? `<br><span style="color:var(--warn);font-size:.75rem">blocked by: ${esc(st.blocked_by)}</span>` : ''}${st.note ? `<br><span style="color:var(--muted);font-size:.75rem">${esc(st.note)}</span>` : ''}</span></div>`;
   }).join('');
 
   const handHtml = hands.map(h => {
