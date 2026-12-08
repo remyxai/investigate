@@ -308,6 +308,71 @@ def cmd_verify(args) -> int:
     return 0 if not problems else 1
 
 
+def cmd_export(args) -> int:
+    """Export the investigation as a portable, digest-manifested bundle.
+
+    The bundle is a single JSON document containing the question, all
+    pre-registration versions, challenges, hands (with phase-1/phase-2
+    answers), ledger entries, and gather sources — plus a manifest of
+    content digests for integrity verification. A future cloud store or
+    another developer ingests this; the format is the contract.
+    """
+    led = Ledger(find_root())
+    import hashlib
+    root = find_root()
+
+    preregs = []
+    for r in led.db.execute("SELECT * FROM prereg ORDER BY id").fetchall():
+        preregs.append({"id": r["id"], "status": r["status"],
+                        "doc": json.loads(r["doc"]),
+                        "created_at": r["created_at"],
+                        "locked_at": r["locked_at"]})
+
+    challenges = []
+    for r in led.db.execute("SELECT * FROM challenges ORDER BY id").fetchall():
+        challenges.append({"id": r["id"], "doc": json.loads(r["doc"]),
+                           "created_at": r["created_at"]})
+
+    hands = []
+    for r in led.db.execute("SELECT * FROM hands ORDER BY id").fetchall():
+        hands.append({"id": r["id"], "decision": r["decision"],
+                      "arm": r["arm"], "prompt": r["prompt"][:200] + "..." if len(r["prompt"]) > 200 else r["prompt"],
+                      "raw": (r["raw"] or "")[:500],
+                      "parsed": json.loads(r["parsed"]) if r["parsed"] else None,
+                      "wall_seconds": r["wall_seconds"],
+                      "created_at": r["created_at"]})
+
+    bundle = {
+        "format": "investigate-bundle/v1",
+        "exported_at": utc_now(),
+        "question": led.meta("question"),
+        "preregistrations": preregs,
+        "challenges": challenges,
+        "arms": led.arms(),
+        "hands": hands,
+        "entries": led.entries(),
+        "gathered": led.gather_all(),
+    }
+
+    # digest manifest for integrity
+    canonical = json.dumps(bundle, sort_keys=True)
+    bundle["manifest"] = {
+        "digest": hashlib.sha256(canonical.encode()).hexdigest(),
+        "prereg_count": len(preregs),
+        "challenge_count": len(challenges),
+        "hand_count": len(hands),
+        "entry_count": len(bundle["entries"]),
+    }
+
+    out = Path(args.out) if args.out else root.parent / "investigation_bundle.json"
+    out.write_text(json.dumps(bundle, indent=1, sort_keys=True))
+    _print_json({"record_type": "export", "path": str(out),
+                 "digest": bundle["manifest"]["digest"][:16],
+                 "preregs": len(preregs), "challenges": len(challenges),
+                 "hands": len(hands)})
+    return 0
+
+
 def cmd_ledger(args) -> int:
     led = Ledger(find_root())
     pr = led.prereg_latest()
@@ -420,6 +485,9 @@ def main() -> int:
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
+    s = sub.add_parser("export")
+    s.add_argument("--out", default=None, help="output path (default: investigation_bundle.json)")
+    s.set_defaults(func=cmd_export)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
