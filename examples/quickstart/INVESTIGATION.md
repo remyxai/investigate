@@ -21,8 +21,8 @@ investigate challenge --render-prompt > challenge_prompt.txt
 # ... answer it (independently!) ...
 investigate challenge --submit challenge.json
 investigate decide --lock
-investigate arm add with-cache
-investigate arm add without-cache
+investigate arm with-cache
+investigate arm without-cache
 investigate dispatch --arm with-cache --timeout 600
 investigate dispatch --arm without-cache --timeout 600
 investigate ledger

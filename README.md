@@ -1,6 +1,6 @@
 # investigate
 
-**Turn engineering questions into experiments.`
+**Turn engineering questions into experiments.**
 
 ```bash
 # in your coding agent:
