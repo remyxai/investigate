@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -403,7 +404,7 @@ def cmd_share(args) -> int:
         return 2
     # create gist
     gh = sp.run(["gh", "gist", "create", str(export_path),
-                 "--desc", f"Investigation: {led.meta('question','')[:60]}",
+                 "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
                  "--filename", "investigation_bundle.json"] +
                 (["--public"] if args.public else []),
                capture_output=True, text=True,
