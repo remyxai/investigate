@@ -327,7 +327,7 @@ function render(b) {
 
   $('#app').innerHTML = `
     <div class="hero">
-      <div class="tag">Investigation</div>
+      <div class="tag">${close?.outcome ? 'Investigation' : 'Design review complete'}</div>
       <h1>${esc(b.question || 'Untitled')}</h1>
       <div class="meta">
         ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
@@ -343,12 +343,22 @@ function render(b) {
     </div>
 
     <div class="content">
-      ${findings.length || close.rationale
+      ${findings.length || close?.rationale
       ? `<div class="card"><h2>Key findings</h2>${findingsHtml}</div>`
-      : `<div class="card"><h2>Investigation plan</h2>
-          <div class="finding"><span class="mark" style="color:var(--accent)">◎</span><span class="text">Design locked after ${challenges.length} challenge round${challenges.length !== 1 ? 's' : ''} (${challenges.filter(c=>c.doc?.verdict==='overturned').length} overturned)</span></div>
-          <div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text">Awaiting execution — ${(prereg.experiment_ladder||[]).length} experiment rungs planned</span></div>
-          ${(prereg.experiment_ladder||[]).slice(0,3).map(l => `<div class="finding"><span class="mark" style="color:var(--accent);font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)}</span><span class="text">${esc(l.description.slice(0,80))}…</span></div>`).join('')}
+      : `<div class="card"><h2>What the design review uncovered</h2>
+          ${challenges.filter(c=>c.doc?.verdict==='overturned').map((c,i) => {
+            const d = c.doc || {};
+            const r = d.reasoning || '';
+            // Extract the key tension from the reasoning
+            let title = '';
+            if (/elementwise|clip|winsor/i.test(r)) title = 'A simpler approach was overlooked';
+            else if (/horizon|short.run|invert/i.test(r)) title = 'Short experiments can select misleading configurations';
+            else if (/routing|unrouted|total/i.test(r)) title = 'Some outcomes could produce unjustified conclusions';
+            else if (/single.seed|one.seed/i.test(r)) title = 'Single-seed results were given too much authority';
+            else title = 'Design weakness identified';
+            return `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(title)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(r.slice(0,120))}…</span></span></div>`;
+          }).join('')}
+          ${(prereg.experiment_ladder||[]).length ? `<div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>Next experiment:</strong> ${esc((prereg.experiment_ladder||[])[0]?.description.slice(0,100) || 'planned')}…</span></div>` : ''}
         </div>`}
       ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
       ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
@@ -361,7 +371,27 @@ function render(b) {
         <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
       </div>` : ''}
 
-      ${gathered.some(g => /investigation|rode|merit|readiness|bundle/i.test(g.ref||'')) ? `<div class="card"><h2>Reused knowledge</h2>${gathered.filter(g => /investigation|rode|merit|readiness|bundle/i.test(g.ref||'')).map(g => `<div class="item"><span class="badge pass">reuse</span> <span class="label" style="font-size:.8rem">${esc((g.ref||'').split('/').pop())}</span><div class="detail">${esc((g.note||'').slice(0,100))}</div></div>`).join('')}</div>` : ''}
+      ${(() => {
+      const insights = [];
+      for (const g of gathered) {
+        const ref = (g.ref||'').toLowerCase();
+        const note = (g.note||'');
+        if (ref.includes('rode_merit')) {
+          insights.push({learned: 'Short-run optimizer rankings can invert at full budget', applied: 'Tuning refinement set at evaluation horizon'});
+          insights.push({learned: 'Closest architectural relative is not the strongest comparator', applied: 'Comparator set expanded beyond closest relative'});
+          insights.push({learned: 'Existing experimental harness and sweep protocol', applied: 'Reused measurement environment'});
+        } else if (ref.includes('root_investigation') && ref.includes('readiness')) {
+          insights.push({learned: 'Filing playbook and upstream conventions', applied: 'Sequencing and timing of upstream PR'});
+        } else if (ref.includes('portfolio') || ref.includes('triage')) {
+          insights.push({learned: 'Portfolio prioritization and validation lessons', applied: 'Activation-witness requirements retained'});
+        }
+      }
+      if (!insights.length) return '';
+      const seen = new Set();
+      return `<div class="card"><h2>Knowledge reused</h2>${insights.filter(i => !seen.has(i.learned) && seen.add(i.learned)).map(i =>
+        `<div class="item"><span class="label" style="font-size:.85rem">${esc(i.learned)}</span><div class="detail">→ ${esc(i.applied)}</div></div>`
+      ).join('')}</div>`;
+    })()}
 
       <details><summary>How we investigated</summary>
         <div class="card"><h2>Alternatives</h2>${alts}</div>
@@ -373,9 +403,8 @@ function render(b) {
       </details>
 
       <div class="actions">
-        ${window._embeddedBundle ? '' : `<button onclick="copyUrl()" class="primary">Copy bundle URL</button>`}
+        ${window._embeddedBundle ? '' : `<button onclick="downloadEvidence()" class="primary">${close?.outcome ? 'Download bundle' : 'Download investigation'}</button>`}
         ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
-        <button onclick="downloadEvidence()">Download evidence</button>
       </div>
     </div>
   `;
