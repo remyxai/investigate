@@ -289,7 +289,7 @@ function render(b) {
     return `<div class="item">
       <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
       <span class="label" style="font-size:.8rem">Round ${esc(d._round || c.id)}</span>
-      <div class="detail">${esc((d.reasoning||'').slice(0,200))}…</div>
+      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
     </div>`;
   }).join('');
 
@@ -322,7 +322,7 @@ function render(b) {
           <div class="detail">sha:${esc(e.sha||'?')} · ${e.embedded?'embedded':'not embedded'}</div>
         </div>
         ${renderEvidenceData(e)}
-      </div>`).join(('')
+      </div>`).join('')
     : '<div class="item"><span class="detail">No evidence files ingested.</span></div>';
 
   $('#app').innerHTML = `
@@ -343,7 +343,13 @@ function render(b) {
     </div>
 
     <div class="content">
-      <div class="card"><h2>Key findings</h2>${findingsHtml}</div>
+      ${findings.length || close.rationale
+      ? `<div class="card"><h2>Key findings</h2>${findingsHtml}</div>`
+      : `<div class="card"><h2>Investigation plan</h2>
+          <div class="finding"><span class="mark" style="color:var(--accent)">◎</span><span class="text">Design locked after ${challenges.length} challenge round${challenges.length !== 1 ? 's' : ''} (${challenges.filter(c=>c.doc?.verdict==='overturned').length} overturned)</span></div>
+          <div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text">Awaiting execution — ${(prereg.experiment_ladder||[]).length} experiment rungs planned</span></div>
+          ${(prereg.experiment_ladder||[]).slice(0,3).map(l => `<div class="finding"><span class="mark" style="color:var(--accent);font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)}</span><span class="text">${esc(l.description.slice(0,80))}…</span></div>`).join('')}
+        </div>`}
       ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
       ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
 
@@ -367,6 +373,7 @@ function render(b) {
       <div class="actions">
         ${window._embeddedBundle ? '' : `<button onclick="copyUrl()" class="primary">Copy bundle URL</button>`}
         ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
+        <button onclick="downloadEvidence()">Download evidence</button>
       </div>
     </div>
   `;
