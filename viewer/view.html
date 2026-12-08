@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Investigation</title>
+<style>
+:root{--bg:#fafafa;--card:#fff;--text:#1a1a2e;--muted:#666;--accent:#4338ca;--pass:#059669;--fail:#dc2626;--unknown:#d97706;--border:#e5e7eb}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.6;padding:2rem 1rem;max-width:720px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem;margin-bottom:1rem}
+h1{font-size:1.4rem;font-weight:600;margin-bottom:.25rem}
+h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:.5rem}
+.badge{display:inline-block;padding:.15rem .6rem;border-radius:99px;font-size:.7rem;font-weight:600;margin-right:.3rem}
+.badge.pass{background:#d1fae5;color:var(--pass)}
+.badge.fail{background:#fee2e2;color:var(--fail)}
+.badge.unknown{background:#fef3c7;color:var(--unknown)}
+.badge.locked{background:#e0e7ff;color:var(--accent)}
+.badge.overturned{background:#fce7f3;color:#be185d}
+.badge.upheld{background:#d1fae5;color:var(--pass)}
+.meta{font-size:.8rem;color:var(--muted);margin-bottom:1rem}
+.item{padding:.5rem 0;border-bottom:1px solid var(--border)}
+.item:last-child{border-bottom:none}
+.item .label{font-weight:500}
+.item .detail{font-size:.85rem;color:var(--muted);margin-left:1rem}
+.install{background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #c7d2fe;border-radius:12px;padding:1.25rem;margin-bottom:1rem}
+.install h2{color:var(--accent)}
+.install code{display:block;background:#1a1a2e;color:#a5b4fc;padding:.5rem .75rem;border-radius:6px;font-size:.8rem;font-family:'SF Mono',Monaco,monospace;margin:.35rem 0;white-space:pre-wrap;word-break:break-all}
+.install p{font-size:.85rem;color:#4338ca;margin-bottom:.5rem}
+.actions{display:flex;gap:.75rem;flex-wrap:wrap;margin-top:.5rem}
+.actions a,.actions button{display:inline-block;padding:.5rem 1rem;border-radius:8px;font-size:.85rem;font-weight:500;text-decoration:none;cursor:pointer;border:1px solid var(--border);background:var(--card);color:var(--text);transition:all .15s}
+.actions a:hover,.actions button:hover{border-color:var(--accent);color:var(--accent)}
+.actions .primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.loading{text-align:center;padding:3rem;color:var(--muted)}
+.error{text-align:center;padding:3rem;color:var(--fail)}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div id="app" class="loading">Loading investigation…</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; };
+const fmt = iso => { try { return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) } catch { return iso } };
+
+async function loadBundle() {
+  const params = new URLSearchParams(location.search);
+  let src = params.get('src');
+  let gist = params.get('gist');
+
+  if (gist) src = `https://api.github.com/gists/${gist}`;
+  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=<bundle-url> or ?gist=<gist-id> to view an investigation.</div>'; return; }
+
+  try {
+    let data;
+    if (gist) {
+      const r = await fetch(src);
+      const g = await r.json();
+      const file = Object.values(g.files)[0];
+      data = JSON.parse(file.content);
+    } else {
+      const r = await fetch(src);
+      data = await r.json();
+    }
+    render(data);
+  } catch(e) {
+    $('#app').innerHTML = `<div class="error">Could not load bundle: ${esc(e.message)}</div>`;
+  }
+}
+
+function render(b) {
+  const prereg = b.preregistrations?.[b.preregistrations.length-1]?.doc || {};
+  const challenges = b.challenges || [];
+  const hands = b.hands || [];
+  const gathered = b.gathered || [];
+  const skill = b.skill || {};
+  const manifest = b.manifest || {};
+
+  const alts = (prereg.alternatives||[]).map(a=>`<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`).join('');
+  const baseline = prereg.adversarial_baseline ? `<div class="item"><span class="label">${esc(prereg.adversarial_baseline.name)}</span><div class="detail">${esc(prereg.adversarial_baseline.description)}</div></div>` : '';
+  const unknowns = (prereg.critical_unknowns||[]).map(u=>`<div class="item"><span class="detail">? ${esc(u)}</div></div>`).join('');
+  const ladder = (prereg.experiment_ladder||[]).map(l=>`<div class="item"><span class="label">F${esc(l.fidelity)}</span><div class="detail">${esc(l.description)} (${esc(l.est_cost)})</div></div>`).join('');
+  const outcomes = ((prereg.stopping_rule||{}).outcomes||[]).map(o=>`<div class="item"><span class="label badge ${o.label==='inconclusive'?'unknown':''}">${esc(o.label)}</span><div class="detail">${esc(o.decision)}</div></div>`).join('');
+  const chalHtml = challenges.map(c=>{
+    const d=c.doc||{};
+    return `<div class="item"><span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span> <span class="label">Round ${esc(d._round||c.id)}</span><div class="detail">${esc((d.reasoning||'').slice(0,200))}${(d.reasoning||'').length>200?'…':''}</div></div>`;
+  }).join('');
+  const handHtml = hands.map(h=>{
+    const p=h.parsed||{};
+    return `<div class="item"><span class="label">${esc(h.arm)}</span> — ${p.parse_ok?`<span class="badge ${p.phase2?.includes('GO')?'pass':p.phase2?.includes('NO')?'fail':'unknown'}">${esc((p.phase2||'').slice(0,80))}…</span>`:'<span class="badge unknown">unparseable</span>'}<div class="detail">${esc((p.evidence||'').slice(0,120))}</div></div>`;
+  }).join('');
+  const gatheredHtml = gathered.map(g=>`<div class="item"><span class="badge">${esc(g.kind)}</span> <span class="label">${esc(g.ref)}</span><div class="detail">${esc((g.note||'').slice(0,100))}</div></div>`).join('');
+
+  $('#app').innerHTML = `
+    <div class="card">
+      <h1>${esc(b.question||'Untitled investigation')}</h1>
+      <div class="meta">
+        ${manifest.digest?`digest <code>${esc(manifest.digest.slice(0,16))}</code> · `:''}
+        ${b.exported_at?esc(fmt(b.exported_at)):''} ·
+        ${manifest.prereg_count||0} preregs ·
+        ${manifest.challenge_count||0} challenges ·
+        ${manifest.hand_count||0} hands
+      </div>
+      ${prereg.alternatives?`<h2>Alternatives</h2>${alts}`:''}
+      ${baseline?`<h2>Adversarial baseline</h2>${baseline}`:''}
+      ${unknowns?`<h2>Critical unknowns</h2>${unknowns}`:''}
+      ${ladder?`<h2>Experiment ladder</h2>${ladder}`:''}
+    </div>
+
+    ${challenges.length?`<div class="card"><h2>Challenge history</h2>${chalHtml}</div>`:''}
+    ${hands.length?`<div class="card"><h2>Hands</h2>${handHtml}</div>`:''}
+    ${gathered.length?`<div class="card"><h2>Sources gathered</h2>${gatheredHtml}</div>`:''}
+    ${outcomes?`<div class="card"><h2>Stopping rule</h2>${outcomes}</div>`:''}
+
+    ${skill.name?`<div class="install">
+      <h2>Continue investigating like this</h2>
+      <p>This investigation used the <strong>${esc(skill.name)}</strong> skill — pre-registered decisions, adversarial baselines, budget-gated experiments.</p>
+      <code>${esc(skill.install)}</code>
+      <p>Then: <code style="display:inline;background:none;color:#4338ca;padding:0">${esc(skill.invoke)}</code></p>
+      <p style="margin-top:.5rem;font-size:.75rem">${esc(skill.method_cards||'')} method cards · CLI: <code style="display:inline;background:none;color:#4338ca;padding:0">${esc(skill.cli)}</code></p>
+    </div>`:''}
+
+    <div class="actions">
+      ${b.manifest?.digest?`<button onclick="copyJson()" class="primary">Copy bundle JSON URL</button>`:''}
+      <button onclick="copyInstall()">Copy install commands</button>
+      <a href="${esc(location.href)}" target="_blank">Permalink</a>
+    </div>
+  `;
+
+  window._bundle = b;
+  window._srcUrl = new URLSearchParams(location.search).get('src') || '';
+}
+
+function copyJson() {
+  navigator.clipboard.writeText(window._srcUrl).then(()=>alert('Bundle URL copied'));
+}
+function copyInstall() {
+  const s = window._bundle?.skill;
+  if (!s) return alert('No skill metadata in this bundle');
+  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke).then(()=>alert('Install commands copied'));
+}
+
+loadBundle();
+</script>
+</body>
+</html>

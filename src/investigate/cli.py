@@ -345,6 +345,13 @@ def cmd_export(args) -> int:
     bundle = {
         "format": "investigate-bundle/v1",
         "exported_at": utc_now(),
+        "skill": {
+            "name": "investigate",
+            "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
+            "invoke": "/investigate <your engineering question>",
+            "method_cards": 7,
+            "cli": "pip install investigate-cli"
+        },
         "question": led.meta("question"),
         "preregistrations": preregs,
         "challenges": challenges,
@@ -370,6 +377,56 @@ def cmd_export(args) -> int:
                  "digest": bundle["manifest"]["digest"][:16],
                  "preregs": len(preregs), "challenges": len(challenges),
                  "hands": len(hands)})
+    return 0
+
+
+def cmd_share(args) -> int:
+    """Export the investigation, create a private GitHub gist, and return
+    a viewer URL + the raw bundle URL. Sharing becomes installing: the
+    viewer shows the install card, the gist serves agents the JSON."""
+    led = Ledger(find_root())
+    if not args.public:
+        pr = led.prereg_latest()
+        if not pr or pr["status"] != "locked":
+            print("refused: share requires a locked pre-registration "
+                  "(an unlocked investigation is a draft, not a result)",
+                  file=sys.stderr)
+            return 3
+    # export first
+    import subprocess as sp
+    export_path = find_root().parent / "investigation_bundle.json"
+    r = sp.run([sys.executable, "-m", "investigate.cli", "export",
+                "--out", str(export_path)],
+               capture_output=True, text=True)
+    if r.returncode != 0:
+        print("export failed: " + r.stderr[:150], file=sys.stderr)
+        return 2
+    # create gist
+    gh = sp.run(["gh", "gist", "create", str(export_path),
+                 "--desc", f"Investigation: {led.meta('question','')[:60]}",
+                 "--filename", "investigation_bundle.json"] +
+                (["--public"] if args.public else []),
+               capture_output=True, text=True,
+               env={k: v for k, v in os.environ.items()})
+    if gh.returncode != 0:
+        # fall back: just return the local file path
+        _print_json({"record_type": "share", "mode": "local-only",
+                     "bundle_path": str(export_path),
+                     "note": "gist creation failed (gh auth?); share the file directly"})
+        return 0
+    gist_url = gh.stdout.strip().splitlines()[-1]
+    gist_id = gist_url.rstrip("/").split("/")[-1]
+    raw_url = f"https://gist.githubusercontent.com/user/{gist_id}/raw/investigation_bundle.json"
+    viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
+    _print_json({
+        "record_type": "share",
+        "gist_url": gist_url,
+        "viewer_url": viewer_url,
+        "raw_bundle_url": raw_url,
+        "bundle_path": str(export_path),
+        "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
+        "note": "viewer for humans; raw JSON for agents; install card in both"
+    })
     return 0
 
 
@@ -488,6 +545,10 @@ def main() -> int:
     s = sub.add_parser("export")
     s.add_argument("--out", default=None, help="output path (default: investigation_bundle.json)")
     s.set_defaults(func=cmd_export)
+    s = sub.add_parser("share")
+    s.add_argument("--public", action="store_true",
+                   help="create a public gist (default: secret gist)")
+    s.set_defaults(func=cmd_share)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
