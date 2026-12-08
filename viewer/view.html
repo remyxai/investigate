@@ -286,10 +286,16 @@ function render(b) {
   }
   const chalHtml = challenges.map(c => {
     const d = c.doc || {};
+    const r = d.reasoning || '';
+    let title = 'Design review finding';
+    if (/elementwise|clip|winsor/i.test(r)) title = 'Could a simpler change eliminate the need?';
+    else if (/horizon|short.run|invert/i.test(r)) title = 'Are we learning the wrong lesson?';
+    else if (/routing|unrouted|total/i.test(r)) title = 'What happens in the untested branches?';
+    else if (/single.seed|one.seed/i.test(r)) title = 'Is one data point enough to conclude?';
     return `<div class="item">
       <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
-      <span class="label" style="font-size:.8rem">Round ${esc(d._round || c.id)}</span>
-      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
+      <span class="label" style="font-size:.8rem">${esc(title)}</span>
+      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show reasoning</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(r)}</div></details></div>
     </div>`;
   }).join('');
 
