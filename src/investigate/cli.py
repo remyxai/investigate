@@ -211,6 +211,29 @@ def cmd_dispatch(args) -> int:
                           decision=did, arm=target, notes=f"self-reported, hand {hid}")
         except ValueError:
             pass
+
+    # Auto-ingest experimental result files from the arm directory
+    import hashlib as _hl
+    arm_path = Path(arms[target]["path"])
+    for pat in ("results*.json", "sweep_results*.json", "evidence*.json",
+                "output*.json", "experiment*.json"):
+        for rf in arm_path.glob(pat):
+            try:
+                rdoc = json.loads(rf.read_text())
+                if not isinstance(rdoc, dict):
+                    continue
+                sha = _hl.sha256(rf.read_bytes()).hexdigest()[:16]
+                eid = led.entry_add("evidence", 0.0, decision=did, arm=target,
+                    notes=json.dumps({
+                        "file": rf.name, "sha": sha,
+                        "type": "experimental_results",
+                        "size": len(rdoc.get("observations", rdoc.get("results", [])))
+                            if isinstance(rdoc, dict) else 0,
+                    }))
+                print(f"  evidence ingested: {rf.name} (sha {sha}, entry {eid})",
+                      file=sys.stderr)
+            except (json.JSONDecodeError, OSError):
+                pass
     _print_json({"record_type": "hand_recorded", "hand_id": hid, "decision": did,
                  "arm": target, "parse_ok": parsed.get("parse_ok"),
                  "phase1": parsed.get("phase1"), "phase2": parsed.get("phase2"),
@@ -343,9 +366,31 @@ def cmd_export(args) -> int:
                       "wall_seconds": r["wall_seconds"],
                       "created_at": r["created_at"]})
 
+    # Extract close data (rationale, limitations) from the close entry
+    close_data = {}
+    for e in led.entries():
+        if e["kind"] == "close":
+            try:
+                close_data = json.loads(e.get("notes") or "{}")
+            except json.JSONDecodeError:
+                pass
+
+    # Extract evidence entries
+    evidence = []
+    for e in led.entries():
+        if e["kind"] == "evidence":
+            try:
+                evidence.append({"decision": e.get("decision",""),
+                                "arm": e.get("arm",""),
+                                **json.loads(e.get("notes") or "{}")})
+            except json.JSONDecodeError:
+                pass
+
     bundle = {
         "format": "investigate-bundle/v1",
         "exported_at": utc_now(),
+        "close": close_data if close_data else None,
+        "evidence": evidence,
         "skill": {
             "name": "investigate",
             "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
@@ -494,8 +539,12 @@ def cmd_close(args) -> int:
               "closing under an unregistered outcome is how scope creeps in",
               file=sys.stderr)
         return 3
-    led.entry_add("close", 0.0, notes=json.dumps(
-        {"outcome": args.outcome, "decision": match.get("decision")}))
+    close_data = {"outcome": args.outcome, "decision": match.get("decision")}
+    if getattr(args, 'rationale', None):
+        close_data["rationale"] = args.rationale
+    if getattr(args, 'limitations', None):
+        close_data["limitations"] = args.limitations
+    led.entry_add("close", 0.0, notes=json.dumps(close_data))
     _print_json({"record_type": "closed", "outcome": args.outcome,
                  "pre_committed_decision": match.get("decision")})
     return 0
@@ -570,6 +619,10 @@ def main() -> int:
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
+    s.add_argument("--rationale", default=None,
+                   help="why this outcome (recorded with the close)")
+    s.add_argument("--limitations", default=None,
+                   help="caveats and unresolved questions")
     s.set_defaults(func=cmd_close)
 
     args = ap.parse_args()

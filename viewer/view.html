@@ -10,7 +10,7 @@
   --accent:#4338ca;--accent-soft:#eef2ff;
   --pass:#059669;--pass-bg:#ecfdf5;
   --fail:#dc2626;--fail-bg:#fef2f2;
-  --unknown:#d97706;--unknown-bg:#fffbeb;
+  --warn:#d97706;--warn-bg:#fffbeb;
   --border:#e5e7eb;--border-focus:#c7d2fe;
   --radius:10px;
   --mono:'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;
@@ -21,139 +21,100 @@
     --accent:#818cf8;--accent-soft:#1e1b4b;
     --pass:#34d399;--pass-bg:#052e16;
     --fail:#f87171;--fail-bg:#450a0a;
-    --unknown:#fbbf24;--unknown-bg:#451a03;
+    --warn:#fbbf24;--warn-bg:#451a03;
     --border:#272b36;--border-focus:#3730a3;
   }
 }
 *{margin:0;padding:0;box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{
-  font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,sans-serif;
+body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,sans-serif;
   background:var(--bg);color:var(--text);line-height:1.65;
-  padding:0;max-width:680px;margin:0 auto;
-  -webkit-font-smoothing:antialiased;
-}
+  max-width:680px;margin:0 auto;-webkit-font-smoothing:antialiased}
 
-/* Hero: question + recommendation front and center */
-.hero{
-  background:var(--card);border-bottom:1px solid var(--border);
-  padding:2.5rem 1.5rem 2rem;text-align:left;
-}
-.hero .tag{
-  display:inline-block;font-size:.65rem;font-weight:700;text-transform:uppercase;
+.hero{background:var(--card);border-bottom:1px solid var(--border);padding:2.25rem 1.5rem 1.75rem}
+.hero .tag{display:inline-block;font-size:.65rem;font-weight:700;text-transform:uppercase;
   letter-spacing:.1em;color:var(--accent);background:var(--accent-soft);
-  padding:.2rem .6rem;border-radius:4px;margin-bottom:.75rem;
-}
-.hero h1{
-  font-size:1.35rem;font-weight:700;line-height:1.35;
-  margin-bottom:1rem;letter-spacing:-.01em;
-}
-.hero .meta{
-  font-size:.75rem;color:var(--muted);
-  display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;
-}
-.hero .meta code{font-family:var(--mono);font-size:.7rem;background:var(--bg);padding:.1rem .3rem;border-radius:3px}
+  padding:.2rem .6rem;border-radius:4px;margin-bottom:.7rem}
+.hero h1{font-size:1.3rem;font-weight:700;line-height:1.35;margin-bottom:.8rem;letter-spacing:-.01em}
+.hero .meta{font-size:.72rem;color:var(--muted);display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.hero .meta code{font-family:var(--mono);font-size:.68rem;background:var(--bg);padding:.1rem .3rem;border-radius:3px}
 
-/* Verdict strip */
-.verdict{
-  display:flex;align-items:center;gap:.6rem;
-  padding:.8rem 1.5rem;background:var(--card);
-  border-bottom:1px solid var(--border);font-weight:600;font-size:.9rem;
-}
-.verdict .icon{font-size:1.1rem}
+.verdict{display:flex;align-items:center;gap:.6rem;padding:.75rem 1.5rem;
+  background:var(--card);border-bottom:1px solid var(--border);font-weight:600;font-size:.88rem}
+.verdict.v-adopt{color:var(--pass)} .verdict.v-reject{color:var(--fail)}
+.verdict.v-conditional{color:var(--warn)} .verdict.v-open{color:var(--muted)}
+.verdict .icon{font-size:1rem}
 
-/* Content cards */
-.content{padding:1.25rem 1.5rem 1.5rem}
-.card{
-  background:var(--card);border:1px solid var(--border);
-  border-radius:var(--radius);padding:1.1rem 1.25rem;margin-bottom:.9rem;
-}
-.card h2{
-  font-size:.7rem;font-weight:700;text-transform:uppercase;
-  letter-spacing:.09em;color:var(--muted);margin-bottom:.6rem;
-  display:flex;align-items:center;gap:.4rem;
-}
-.card h2 .count{
-  background:var(--bg);border-radius:99px;padding:.05rem .4rem;
-  font-size:.65rem;color:var(--muted);
-}
+.content{padding:1.1rem 1.5rem 1.5rem}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  padding:1rem 1.2rem;margin-bottom:.85rem}
+.card h2{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.09em;
+  color:var(--muted);margin-bottom:.5rem;display:flex;align-items:center;gap:.4rem}
+.card h2 .count{background:var(--bg);border-radius:99px;padding:.05rem .4rem;font-size:.62rem;color:var(--muted)}
 
-/* Badges */
-.badge{
-  display:inline-flex;align-items:center;padding:.15rem .55rem;
-  border-radius:99px;font-size:.68rem;font-weight:600;white-space:nowrap;
-}
+.badge{display:inline-flex;align-items:center;padding:.15rem .55rem;border-radius:99px;
+  font-size:.68rem;font-weight:600;white-space:nowrap}
 .badge.pass{background:var(--pass-bg);color:var(--pass)}
 .badge.fail{background:var(--fail-bg);color:var(--fail)}
-.badge.unknown{background:var(--unknown-bg);color:var(--unknown)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
 .badge.neutral{background:var(--bg);color:var(--muted)}
 .badge.overturned{background:var(--fail-bg);color:#e11d48}
 .badge.upheld{background:var(--pass-bg);color:var(--pass)}
-.badge.locked{background:var(--accent-soft);color:var(--accent)}
 
-/* Items in cards */
 .item{padding:.4rem 0;border-bottom:1px solid var(--border)}
 .item:last-child{border-bottom:none}
 .item .label{font-weight:550;font-size:.85rem}
 .item .detail{font-size:.8rem;color:var(--muted);margin:.1rem 0 0 .25rem}
 
-/* Ladder steps */
-.ladder-step{display:flex;gap:.75rem;padding:.4rem 0;align-items:baseline}
-.ladder-step .fid{
-  font-family:var(--mono);font-size:.7rem;font-weight:700;color:var(--accent);
-  min-width:1.5rem;text-align:right;
-}
-.ladder-step .desc{font-size:.85rem}
-.ladder-step .cost{font-size:.7rem;color:var(--muted);margin-left:.4rem}
+.finding{display:flex;align-items:baseline;gap:.5rem;padding:.35rem 0;border-bottom:1px solid var(--border)}
+.finding:last-child{border-bottom:none}
+.finding .mark{font-weight:700;min-width:1rem;text-align:center}
+.finding .mark.pass{color:var(--pass)} .finding .mark.fail{color:var(--fail)} .finding .mark.warn{color:var(--warn)}
+.finding .text{font-size:.88rem}
+.finding .text .num{font-family:var(--mono);font-weight:600}
 
-/* Install card */
-.install{
-  background:linear-gradient(135deg,var(--accent-soft),var(--card));
-  border:1.5px solid var(--border-focus);border-radius:var(--radius);
-  padding:1.25rem;margin-bottom:.9rem;
-}
-.install h2{color:var(--accent);font-size:.7rem;font-weight:700;
-  text-transform:uppercase;letter-spacing:.09em;margin-bottom:.5rem}
-.install p{font-size:.82rem;color:var(--text);margin-bottom:.5rem}
-.install code{
-  display:block;background:var(--text);color:var(--accent-soft);
-  padding:.55rem .8rem;border-radius:6px;font-size:.76rem;
-  font-family:var(--mono);margin:.35rem 0;white-space:pre-wrap;
-  word-break:break-all;
-}
-.install .invoke-hint{
-  font-size:.8rem;color:var(--accent);margin-top:.35rem;
-}
-.install .invoke-hint code{
-  display:inline;background:var(--text);color:var(--accent-soft);
-  padding:.15rem .4rem;border-radius:4px;font-size:.76rem;
-}
-.install .meta-line{font-size:.7rem;color:var(--muted);margin-top:.4rem}
+.diff{padding:.6rem;border-radius:6px;background:var(--bg);margin:.3rem 0;font-size:.8rem}
+.diff .from{color:var(--fail);text-decoration:line-through;text-decoration-thickness:1px}
+.diff .arrow{color:var(--muted);margin:0 .3rem}
+.diff .to{color:var(--pass);font-weight:550}
+.diff .why{font-size:.75rem;color:var(--muted);margin-top:.25rem}
 
-/* Actions */
+details{margin-bottom:.85rem}
+details summary{
+  cursor:pointer;font-size:.8rem;font-weight:600;color:var(--accent);
+  padding:.6rem 1rem;background:var(--card);border:1px solid var(--border);
+  border-radius:var(--radius);list-style:none;display:flex;align-items:center;gap:.4rem;
+  user-select:none;
+}
+details summary::before{content:'▸';transition:transform .15s;font-size:.7rem}
+details[open] summary::before{transform:rotate(90deg)}
+details .card{margin-top:.5rem}
+
+.install{background:linear-gradient(135deg,var(--accent-soft),var(--card));
+  border:1.5px solid var(--border-focus);border-radius:var(--radius);padding:1.15rem;margin-bottom:.85rem}
+.install h2{color:var(--accent);font-size:.68rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.09em;margin-bottom:.4rem}
+.install p{font-size:.82rem;color:var(--text);margin-bottom:.4rem}
+.install code{display:block;background:var(--text);color:var(--accent-soft);padding:.5rem .75rem;
+  border-radius:6px;font-size:.76rem;font-family:var(--mono);margin:.3rem 0;
+  white-space:pre-wrap;word-break:break-all}
+.install .meta-line{font-size:.68rem;color:var(--muted);margin-top:.35rem}
+
 .actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.25rem}
-.actions button{
-  padding:.45rem .9rem;border-radius:7px;font-size:.8rem;font-weight:550;
-  cursor:pointer;border:1px solid var(--border);background:var(--card);
-  color:var(--text);transition:border-color .15s,color .15s;
-  font-family:inherit;
-}
+.actions button{padding:.45rem .9rem;border-radius:7px;font-size:.8rem;font-weight:550;
+  cursor:pointer;border:1px solid var(--border);background:var(--card);color:var(--text);
+  transition:border-color .15s;font-family:inherit}
 .actions button:hover{border-color:var(--accent);color:var(--accent)}
 .actions .primary{background:var(--accent);color:#fff;border-color:var(--accent)}
 .actions .primary:hover{opacity:.9;color:#fff}
 
-/* States */
-.loading,.error{
-  text-align:center;padding:4rem 1rem;color:var(--muted);font-size:.9rem;
-}
+.loading,.error{text-align:center;padding:4rem 1rem;color:var(--muted);font-size:.9rem}
 .error{color:var(--fail)}
 
-/* Responsive */
 @media(max-width:480px){
-  .hero{padding:1.75rem 1rem 1.5rem}
-  .hero h1{font-size:1.1rem}
-  .content{padding:1rem}
-  .card{padding:.9rem 1rem}
+  .hero{padding:1.5rem 1rem 1.25rem}
+  .hero h1{font-size:1.05rem}
+  .content{padding:.9rem 1rem}
+  .card{padding:.85rem 1rem}
 }
 </style>
 </head>
@@ -165,117 +126,131 @@ const $ = s => document.querySelector(s);
 const esc = s => { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; };
 const fmt = iso => { try { return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) } catch { return iso } };
 
+function verdictClass(outcome) {
+  if (!outcome) return 'v-open';
+  if (/adopt|advance|ship|win/i.test(outcome) && !/conditional/i.test(outcome)) return 'v-adopt';
+  if (/reject|stop|no.go|abandon|not/i.test(outcome)) return 'v-reject';
+  if (/conditional|inconclusive/i.test(outcome)) return 'v-conditional';
+  return 'v-open';
+}
+function verdictIcon(outcome) {
+  if (!outcome) return '○';
+  if (/adopt|advance|ship/i.test(outcome) && !/conditional/i.test(outcome)) return '●';
+  if (/reject|stop|no.go|abandon|not/i.test(outcome)) return '✕';
+  return '◇';
+}
+
 async function loadBundle() {
   if (window._embeddedBundle) { render(window._embeddedBundle); return; }
   const params = new URLSearchParams(location.search);
-  let src = params.get('src');
-  let gist = params.get('gist');
+  let src = params.get('src'), gist = params.get('gist');
   if (gist) src = `https://api.github.com/gists/${gist}`;
-  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=&lt;bundle-url&gt; or ?gist=&lt;gist-id&gt; to view an investigation.</div>'; return; }
+  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=&lt;url&gt; or ?gist=&lt;id&gt;</div>'; return; }
   try {
     let data;
     if (gist) {
-      const r = await fetch(src);
-      const g = await r.json();
+      const g = await (await fetch(src)).json();
       data = JSON.parse(Object.values(g.files)[0].content);
     } else {
-      const r = await fetch(src);
-      data = await r.json();
+      data = await (await fetch(src)).json();
     }
     render(data);
-  } catch(e) {
-    $('#app').innerHTML = `<div class="error">Could not load bundle: ${esc(e.message)}</div>`;
-  }
+  } catch(e) { $('#app').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
 }
 
 function render(b) {
   const preregs = b.preregistrations || [];
   const prereg = preregs[preregs.length-1]?.doc || {};
+  const prevPrereg = preregs.length > 1 ? preregs[preregs.length-2]?.doc : null;
   const challenges = b.challenges || [];
   const hands = b.hands || [];
   const gathered = b.gathered || [];
-  const entries = b.entries || [];
   const skill = b.skill || {};
   const manifest = b.manifest || {};
+  const close = b.close || {};
+  const evidence = b.evidence || [];
 
-  // Find the close entry for the outcome
-  const close = entries.find(e => e.kind === 'close');
-  const closeOutcome = close ? (JSON.parse(close.notes||'{}').outcome || null) : null;
-  const outcomeRow = closeOutcome ?
-    ((prereg.stopping_rule||{}).outcomes||[]).find(o => o.label === closeOutcome) : null;
+  const outcome = close.outcome || null;
+  const outcomeRow = outcome ? ((prereg.stopping_rule||{}).outcomes||[]).find(o=>o.label===outcome) : null;
+  const vText = outcome ? close.decision || outcomeRow?.decision || outcome : 'In progress';
+  const vClass = verdictClass(outcome);
+  const vIcon = verdictIcon(outcome);
 
-  // Verdict icon
-  const vIcon = closeOutcome === 'inconclusive' ? '◇' :
-    closeOutcome ? '●' : '○';
-  const vText = closeOutcome ? outcomeRow?.decision || closeOutcome :
-    'Investigation in progress';
+  // Findings from evidence entries or hand results
+  const findings = [];
+  for (const h of hands) {
+    const p = h.parsed || {};
+    if (p.phase2) {
+      // Extract sentences with numbers as findings
+      const sentences = p.phase2.split(/[.;]/).filter(s => /\d/.test(s) && s.trim().length > 10);
+      for (const s of sentences.slice(0, 5)) {
+        const isNeg = /no advantage|not enough|worse|fail/i.test(s);
+        const isCond = /conditional|only|narrow|requires/i.test(s);
+        findings.push({mark: isNeg ? 'fail' : isCond ? 'warn' : 'pass', text: s.trim()});
+      }
+    }
+  }
+  // From close rationale
+  if (close.rationale) {
+    findings.push({mark: 'pass', text: close.rationale.slice(0, 200)});
+  }
+  const findingsHtml = findings.length
+    ? findings.map(f => `<div class="finding"><span class="mark ${f.mark}">${f.mark==='pass'?'✓':f.mark==='fail'?'✕':'?'}</span><span class="text">${esc(f.text)}</span></div>`).join('')
+    : '<div class="item"><span class="detail" style="color:var(--warn)">Measurements not captured in this export. See investigation directory.</span></div>';
 
-  const alts = (prereg.alternatives||[]).map(a =>
-    `<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`
-  ).join('');
+  // Limitations
+  const limitsHtml = close.limitations
+    ? close.limitations.split(/[.;\n]/).filter(s=>s.trim().length>5).map(s=>
+        `<div class="finding"><span class="mark warn">!</span><span class="text">${esc(s.trim())}</span></div>`).join('')
+    : (outcome && /conditional|inconclusive/i.test(outcome)
+      ? '<div class="item"><span class="detail">Conditions and limitations not recorded.</span></div>' : '');
 
-  const baseline = prereg.adversarial_baseline ?
-    `<div class="item">
-      <span class="label">${esc(prereg.adversarial_baseline.name)}</span>
-      <span class="badge neutral" style="margin-left:.4rem">baseline</span>
-      <div class="detail">${esc(prereg.adversarial_baseline.description)}</div>
-      ${(prereg.adversarial_baseline.rejected_candidates||[]).map(r =>
-        `<div class="detail" style="margin-top:.2rem;color:var(--muted)">✗ ${esc(r.name)}: ${esc(r.why_rejected)}</div>`
-      ).join('')}
-    </div>` : '';
-
-  const unknowns = (prereg.critical_unknowns||[]).map(u =>
-    `<div class="item"><span class="detail" style="color:var(--unknown)">? ${esc(u)}</span></div>`
-  ).join('');
-
-  const ladder = (prereg.experiment_ladder||[]).map(l =>
-    `<div class="ladder-step">
-      <span class="fid">F${esc(l.fidelity)}</span>
-      <span class="desc">${esc(l.description)}</span>
-      <span class="cost">${esc(l.est_cost)}</span>
-    </div>`
-  ).join('');
-
-  const outcomes = ((prereg.stopping_rule||{}).outcomes||[]).map(o => {
-    const active = o.label === closeOutcome;
-    return `<div class="item">
-      <span class="badge ${active?'pass':'neutral'}">${esc(o.label)}</span>
-      ${active?'<span style="font-size:.7rem;color:var(--pass);margin-left:.3rem">← closed</span>':''}
-      <div class="detail">${esc(o.decision)}</div>
-    </div>`;
-  }).join('');
-
+  // Challenge before/after
+  let chalDiff = '';
+  if (prevPrereg && preregs.length > 1) {
+    const oldB = prevPrereg.adversarial_baseline || {};
+    const newB = prereg.adversarial_baseline || {};
+    if (oldB.name && newB.name && oldB.name !== newB.name) {
+      chalDiff = `<div class="diff">
+        <span class="from">${esc(oldB.name)}</span><span class="arrow">→</span><span class="to">${esc(newB.name)}</span>
+        <div class="why">Revised after challenge: ${esc((challenges[0]?.doc?.reasoning || 'baseline improved').slice(0,150))}…</div>
+      </div>`;
+    }
+  }
   const chalHtml = challenges.map(c => {
     const d = c.doc || {};
-    const v = d.verdict === 'upheld' ? 'upheld' : 'overturned';
     return `<div class="item">
-      <span class="badge ${v}">${esc(d.verdict||'?')}</span>
+      <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
       <span class="label" style="font-size:.8rem">Round ${esc(d._round || c.id)}</span>
-      <div class="detail">${esc((d.reasoning||'').slice(0,220))}${(d.reasoning||'').length>220?'…':''}</div>
+      <div class="detail">${esc((d.reasoning||'').slice(0,200))}…</div>
     </div>`;
   }).join('');
+
+  const alts = (prereg.alternatives||[]).map(a =>
+    `<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`).join('');
+
+  const ladder = (prereg.experiment_ladder||[]).map(l =>
+    `<div class="finding"><span class="mark" style="color:var(--accent);font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span></span></div>`).join('');
 
   const handHtml = hands.map(h => {
     const p = h.parsed || {};
-    const badge = !p.parse_ok ? '<span class="badge unknown">unparseable</span>' :
-      p.phase2?.match(/GO|advance|adopt/i) ? '<span class="badge pass">GO</span>' :
-      p.phase2?.match(/NO|stop|reject/i) ? '<span class="badge fail">NO-GO</span>' :
-      '<span class="badge unknown">mixed</span>';
+    const badge = !p.parse_ok ? '<span class="badge neutral">—</span>' :
+      /\bno.?go\b|reject|stop/i.test(p.phase2||'') ? '<span class="badge fail">NO-GO</span>' :
+      /\bgo\b|advance|adopt/i.test(p.phase2||'') ? '<span class="badge pass">GO</span>' :
+      '<span class="badge warn">mixed</span>';
     return `<div class="item">
-      <span class="label" style="font-size:.85rem">${esc(h.arm)}</span>
-      <span style="margin-left:.4rem">${badge}</span>
-      ${p.phase2 ? `<div class="detail">${esc(p.phase2.slice(0,120))}…</div>` : ''}
+      <span class="label" style="font-size:.85rem">${esc(h.arm)}</span><span style="margin-left:.4rem">${badge}</span>
+      ${p.phase2 ? `<div class="detail">${esc(p.phase2.slice(0,140))}…</div>` : ''}
       ${p.executions ? `<div class="detail">${esc(p.executions)} exec · ${esc(p.cost_minutes||'?')} min</div>` : ''}
     </div>`;
   }).join('');
 
   const gatheredHtml = gathered.map(g =>
-    `<div class="item">
-      <span class="badge neutral">${esc(g.kind)}</span>
-      <span class="label" style="font-size:.8rem">${esc(g.ref)}</span>
-      ${g.note ? `<div class="detail">${esc(g.note.slice(0,100))}</div>` : ''}
-    </div>`
-  ).join('');
+    `<div class="item"><span class="badge neutral">${esc(g.kind)}</span> <span class="label" style="font-size:.8rem">${esc(g.ref)}</span></div>`).join('');
+
+  const evidenceHtml = evidence.length
+    ? evidence.map(e => `<div class="item"><span class="badge pass">evidence</span> <span class="label" style="font-size:.8rem">${esc(e.file||'')}</span><div class="detail">sha:${esc(e.sha||'?')} · ${esc(e.size||'?')} results</div></div>`).join('')
+    : '<div class="item"><span class="detail">No evidence files ingested.</span></div>';
 
   $('#app').innerHTML = `
     <div class="hero">
@@ -283,39 +258,42 @@ function render(b) {
       <h1>${esc(b.question || 'Untitled')}</h1>
       <div class="meta">
         ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
-        ${b.exported_at ? `<span>·</span><span>${esc(fmt(b.exported_at))}</span>` : ''}
         <span>·</span><span>${manifest.prereg_count || preregs.length} preregs</span>
         <span>·</span><span>${manifest.challenge_count || challenges.length} challenges</span>
-        <span>·</span><span>${manifest.hand_count || hands.length} hands</span>
+        <span>·</span><span>${evidence.length} evidence</span>
       </div>
     </div>
 
-    <div class="verdict">
+    <div class="verdict ${vClass}">
       <span class="icon">${vIcon}</span>
       <span>${esc(vText)}</span>
     </div>
 
     <div class="content">
+      <div class="card"><h2>Key findings</h2>${findingsHtml}</div>
+      ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
+      ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
+
       ${skill.name ? `<div class="install">
-        <h2>Continue investigating like this</h2>
-        <p>This investigation used the <strong>${esc(skill.name)}</strong> skill.</p>
+        <h2>Continue this investigation</h2>
+        <p>Import this bundle and pick up the open questions:</p>
         <code>${esc(skill.install)}</code>
-        <p class="invoke-hint">Then: <code>${esc(skill.invoke)}</code></p>
-        <p class="meta-line">${esc(skill.method_cards || '')} method cards · CLI: ${esc(skill.cli || '')}</p>
+        <p>Then: <code style="display:inline;background:var(--text);color:var(--accent-soft);padding:.15rem .4rem;border-radius:4px;font-size:.76rem">/investigate continue from ${esc(manifest.digest?.slice(0,8) || 'this bundle')}</code></p>
+        <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
       </div>` : ''}
 
-      ${alts ? `<div class="card"><h2>Alternatives</h2>${alts}</div>` : ''}
-      ${baseline ? `<div class="card"><h2>Adversarial baseline</h2>${baseline}</div>` : ''}
-      ${unknowns ? `<div class="card"><h2>Critical unknowns</h2>${unknowns}</div>` : ''}
-      ${ladder ? `<div class="card"><h2>Experiment ladder</h2>${ladder}</div>` : ''}
-      ${chalHtml ? `<div class="card"><h2>Challenge history <span class="count">${challenges.length}</span></h2>${chalHtml}</div>` : ''}
-      ${handHtml ? `<div class="card"><h2>Hands <span class="count">${hands.length}</span></h2>${handHtml}</div>` : ''}
-      ${gatheredHtml ? `<div class="card"><h2>Sources <span class="count">${gathered.length}</span></h2>${gatheredHtml}</div>` : ''}
-      ${outcomes ? `<div class="card"><h2>Stopping rule</h2>${outcomes}</div>` : ''}
+      <details><summary>How we investigated</summary>
+        <div class="card"><h2>Alternatives</h2>${alts}</div>
+        ${chalDiff ? `<div class="card"><h2>Baseline revision</h2>${chalDiff}</div>` : ''}
+        ${chalHtml ? `<div class="card"><h2>Challenge history</h2>${chalHtml}</div>` : ''}
+        ${ladder ? `<div class="card"><h2>Experiment ladder</h2>${ladder}</div>` : ''}
+        ${handHtml ? `<div class="card"><h2>Hands</h2>${handHtml}</div>` : ''}
+        ${gatheredHtml ? `<div class="card"><h2>Sources</h2>${gatheredHtml}</div>` : ''}
+      </details>
 
       <div class="actions">
         ${window._embeddedBundle ? '' : `<button onclick="copyUrl()" class="primary">Copy bundle URL</button>`}
-        ${skill.install ? '<button onclick="copyInstall()">Copy install commands</button>' : ''}
+        ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
       </div>
     </div>
   `;
@@ -324,14 +302,11 @@ function render(b) {
   window._srcUrl = new URLSearchParams(location.search).get('src') || '';
 }
 
-function copyUrl() {
-  navigator.clipboard.writeText(window._srcUrl).then(() => alert('Bundle URL copied'));
-}
+function copyUrl() { navigator.clipboard.writeText(window._srcUrl).then(()=>alert('URL copied')); }
 function copyInstall() {
   const s = window._bundle?.skill;
   if (!s) return;
-  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke)
-    .then(() => alert('Install commands copied'));
+  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke).then(()=>alert('Copied'));
 }
 
 loadBundle();
