@@ -3,12 +3,12 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "remyx-investigate"
+name = "investigate-cli"
 version = "0.1.0"
-description = "Turn engineering questions into experiments: pre-registered, budget-constrained investigations with adversarial baselines, from Remyx."
+description = "Turn engineering questions into experiments."
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "Remyx", email = "contact@remyx.ai" }]
+authors = [{ name = "investigate contributors" }]
 keywords = ["experimentation", "engineering-decisions", "coding-agents", "pre-registration"]
 dependencies = []
 

@@ -1,6 +1,6 @@
 # Example: Should you cache your agent's tool-call results?
 
-A complete walkthrough: `expdesign init` → gather → decide → challenge →
+A complete walkthrough: `investigate init` → gather → decide → challenge →
 lock → arm → dispatch → close. Reproducible on any machine with Python
 3.9+ and a coding-agent CLI. Budget: 15 min, zero dependencies.
 
@@ -12,21 +12,21 @@ dominated by repeated identical tool calls. Should you add a result cache?"
 ## Quick walkthrough
 
 ```bash
-expdesign init "Should we add a tool-call result cache to our agent?"
-expdesign gather --kind internal-code --ref src/agent/ --note "current call patterns"
-expdesign decide --render-prompt > decide_prompt.txt
+investigate init "Should we add a tool-call result cache to our agent?"
+investigate gather --kind internal-code --ref src/agent/ --note "current call patterns"
+investigate decide --render-prompt > decide_prompt.txt
 # ... author prereg.json answering the prompt ...
-expdesign decide --submit prereg.json
-expdesign challenge --render-prompt > challenge_prompt.txt
+investigate decide --submit prereg.json
+investigate challenge --render-prompt > challenge_prompt.txt
 # ... answer it (independently!) ...
-expdesign challenge --submit challenge.json
-expdesign decide --lock
-expdesign arm add with-cache
-expdesign arm add without-cache
-expdesign dispatch --arm with-cache --timeout 600
-expdesign dispatch --arm without-cache --timeout 600
-expdesign ledger
-expdesign close --outcome <registered-label>
+investigate challenge --submit challenge.json
+investigate decide --lock
+investigate arm add with-cache
+investigate arm add without-cache
+investigate dispatch --arm with-cache --timeout 600
+investigate dispatch --arm without-cache --timeout 600
+investigate ledger
+investigate close --outcome <registered-label>
 ```
 
 ## What the pre-registration must contain

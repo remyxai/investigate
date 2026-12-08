@@ -1,4 +1,4 @@
-# Agent Economics — Decision Brief (REMYX-401)
+# Agent Economics — Decision Brief
 
 **Question:** Can we cut the per-investigation cost of dispatched agent hands
 by ≥50% without loss of decision reliability?
@@ -10,7 +10,7 @@ Model class is the lever; execution scope is nearly free.
 
 4-cell replay on a ground-truthed stale-detection task (5 claims, GT
 4×-independently-reproduced). All cells dispatched through the real
-expdesign mechanism with per-arm configs.
+investigate mechanism with per-arm configs.
 
 | Cell | Model | Scope | Cost | Wall | Board |
 |---|---|---|---|---|---|
@@ -28,7 +28,7 @@ Adopt **cheap-model hands at count=1** as the default for reading-shaped
 investigation work (stale-detection, code-path analysis, reuse decisions).
 Reserve the capable model for execution-heavy phase-2 escalation (training
 runs, benchmark sweeps). Expected saving per investigation: >90% of hand
-cost (dogfood baselines ran 540–642s each at capable-class rates).
+cost (baseline investigation hands ran 540–642s each at capable-class rates).
 
 ## Limitations (stated, not buried)
 
@@ -50,7 +50,7 @@ This survives even if the savings number shifts with task class.
 ## Reproduction
 
 The investigation is fully ledgered at ~/flagship_investigation/
-(.expdesign/ledger.db; `expdesign verify` → ok). Evidence files are
+(.investigate/ledger.db; `investigate verify` → ok). Evidence files are
 sha-pinned via receipts. The sanitized GT substrate is at
 substrate_clean/ (TASK.md commit 74a0d220).
 

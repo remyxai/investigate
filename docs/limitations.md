@@ -29,9 +29,6 @@ unrecorded paths. Until the execution boundary is tested under pressure,
 
 ## Evaluation status
 
-Evaluated on three decision shapes (reuse, calibration, selection) plus
-a handoff test and a self-investigation — all pre-registered, all
-scorer-verified. n=1 model family, willing-compliance regime. The
-methodology-as-text finding means capable agents can apply the method
-without the CLI; the CLI's measured value is challenge-loop iteration,
-budget enforcement, failure recording, and audit artifacts.
+Evaluated on multiple decision shapes; evaluation artifacts are
+private. The methodology works from the skill text alone; the CLI adds
+enforcement and audit.

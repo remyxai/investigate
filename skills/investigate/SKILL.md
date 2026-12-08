@@ -14,12 +14,12 @@ headless runs) execute; you design, gate, score, and decide.
 1. **Gather context, internal-first**: read the actual code and workflows (the
    incumbent in its properly tuned form), then internal history (past attempts,
    killed ideas), then external research (papers, competing tools). Record each
-   source with `expdesign gather`.
-2. **Pre-register** (`expdesign decide`): alternatives, the adversarial baseline,
+   source with `investigate gather`.
+2. **Pre-register** (`investigate decide`): alternatives, the adversarial baseline,
    critical unknowns, an experiment ladder starting at fidelity 0 (analytical
    reading — it resolves more than intuition suggests), a budget, and a stopping
    rule that includes an explicit "inconclusive" row routing somewhere real.
-3. **Challenge the baseline** (`expdesign challenge`): a separate pass whose only
+3. **Challenge the baseline** (`investigate challenge`): a separate pass whose only
    job is "is this really the strongest simpler alternative?" — especially
    compositions of pieces already present (they exist in no paper). An overturned
    challenge requires a new pre-registration, not an argument.
