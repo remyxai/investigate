@@ -1,3 +1,4 @@
+README.md
 pyproject.toml
 src/expdesign/__init__.py
 src/expdesign/cli.py

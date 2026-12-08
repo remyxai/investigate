@@ -265,6 +265,49 @@ def cmd_run(args) -> int:
     return proc.returncode
 
 
+def cmd_verify(args) -> int:
+    """Ledger integrity: receipt entries resolve to real artifacts whose
+    digests match; hands reference existing arms; closes cite registered
+    outcomes. Reports what's missing, altered, or inconsistent."""
+    led = Ledger(find_root())
+    root = find_root()
+    problems = []
+    import hashlib
+    from pathlib import Path as _P
+    for e in led.entries():
+        if e["kind"] == "receipt":
+            try:
+                meta = json.loads(e["notes"] or "{}")
+                rp = _P(meta.get("path", ""))
+                if not rp.exists():
+                    problems.append(f"receipt entry {e['id']}: artifact missing at {rp}")
+                    continue
+                content = rp.read_text()
+                if meta.get("evidence_sha") and meta["evidence_sha"] not in content:
+                    problems.append(f"receipt entry {e['id']}: digest mismatch (artifact altered?)")
+            except (json.JSONDecodeError, OSError) as ex:
+                problems.append(f"receipt entry {e['id']}: unparseable ({ex})")
+        if e["kind"] == "close":
+            try:
+                meta = json.loads(e["notes"] or "{}")
+                pr = led.prereg_latest()
+                if pr:
+                    doc = json.loads(pr["doc"])
+                    labels = [o.get("label") for o in
+                              doc.get("stopping_rule", {}).get("outcomes", [])]
+                    if meta.get("outcome") not in labels:
+                        problems.append(f"close cites unregistered outcome: {meta.get('outcome')}")
+            except (json.JSONDecodeError, KeyError):
+                problems.append(f"close entry {e['id']}: unparseable")
+    arm_names = {a["name"] for a in led.arms()}
+    for h in led.db.execute("SELECT arm, decision FROM hands").fetchall():
+        if h["arm"] not in arm_names:
+            problems.append(f"hand references unknown arm: {h['arm']}")
+    _print_json({"record_type": "verify", "ok": len(problems) == 0,
+                 "problems": problems, "checks": ["receipt_digests", "close_outcomes", "arm_refs"]})
+    return 0 if not problems else 1
+
+
 def cmd_ledger(args) -> int:
     led = Ledger(find_root())
     pr = led.prereg_latest()
@@ -376,6 +419,7 @@ def main() -> int:
     s.add_argument("--actor", default=None)
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
+    s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)

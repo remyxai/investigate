@@ -1,0 +1,30 @@
+{
+  "question": "Should we add a tool-call result cache to our agent?",
+  "alternatives": [
+    {"name": "result-cache", "description": "cache tool-call results keyed by (tool, args)"},
+    {"name": "no-cache", "description": "current behavior: every call executes"}
+  ],
+  "adversarial_baseline": {
+    "name": "request-deduplication",
+    "description": "deduplicate only concurrent identical calls (in-flight), no result persistence",
+    "why_strongest": "captures the easy win (parallel duplicates) with zero staleness risk and no eviction policy to tune — a composition of existing request-layer pieces",
+    "rejected_candidates": [
+      {"name": "no-cache-as-is", "why_rejected": "the null option is not a baseline; the question is whether caching beats the simplest mitigation"}
+    ]
+  },
+  "critical_unknowns": [
+    "fraction of tool calls that are exact duplicates (not just similar)",
+    "staleness cost: how often does a re-called tool's answer change",
+    "latency improvement vs cache-lookup overhead"
+  ],
+  "experiment_ladder": [
+    {"fidelity": 0, "description": "read agent logs; count exact-duplicate rate and inter-arrival times", "est_cost": "~10 min"},
+    {"fidelity": 1, "description": "replay a representative trace with and without dedup/cache; measure p50/p99 latency", "est_cost": "~30 min"}
+  ],
+  "budget": {"max_acquisition_minutes": 45, "max_wall_hours": 1},
+  "stopping_rule": {"outcomes": [
+    {"label": "cache-wins", "decision": "implement result cache with TTL"},
+    {"label": "dedup-suffices", "decision": "implement request deduplication only"},
+    {"label": "inconclusive", "decision": "instrument duplicate rate in production; re-ask with data in 30 days"}
+  ]}
+}
