@@ -8,7 +8,7 @@ targeted experiments, and preserve what it learns.
 
 Use it when reading the code or generating a solution isn't enough to know
 what actually works. Every investigation leaves behind knowledge that future
-developers and agents can build on, rather than having to rediscover.
+developers and agents can build on rather than having to rediscover.
 
 ```bash
 /investigate Can we reduce CI runtime without losing regression coverage?
@@ -19,13 +19,13 @@ developers and agents can build on, rather than having to rediscover.
 ```
 
 Instead of another plausible answer, you get a tested recommendation,
-supporting evidence, unresolved questions — and an investigation that another
+supporting evidence, unresolved questions, and an investigation that another
 developer or agent can continue.
 
 ![Investigation viewer](docs/viewer-screenshot-crop.png)
 
 Every investigation produces an inspectable record of what was tested, what
-was learned, what remains uncertain, and why a decision was made — open the
+was learned, what remains uncertain, and why a decision was made. Open the
 [interactive example](https://remyxai.github.io/investigate/example-investigation.html)
 (no install needed) or read the
 [complete example](examples/warmup-decision/).
@@ -60,7 +60,7 @@ question worth answering carefully.
 
 ## Explore an existing investigation (zero API cost)
 
-See the mechanics before spending anything — import the bundled synthetic
+See the mechanics before spending anything , import the bundled synthetic
 example and inspect it with the CLI:
 
 ```bash
@@ -73,7 +73,7 @@ investigate share                       # local HTML viewer; nothing uploads
 open investigation.html                 # in your browser
 ```
 
-No Claude Code or LLM account is needed to explore this — the example is
+No Claude Code or LLM account is needed to explore this , the example is
 synthetic; the workflow, bindings, and supersession machinery are the real
 thing.
 
@@ -93,9 +93,9 @@ Reusable investigation
 Better-informed next decision
 ```
 
-The methodology layer that makes the decisions trustworthy — pre-registration,
+The methodology layer that makes the decisions trustworthy , pre-registration,
 an adversarial baseline challenge, budget ceilings, and pre-committed stopping
-rules — is described in
+rules, is described in
 [`skills/investigate/SKILL.md`](skills/investigate/SKILL.md) and the method
 cards in [`skills/investigate/methods/`](skills/investigate/methods/).
 
@@ -112,13 +112,13 @@ investigate revise --evidence results.json  # correction brief: what is affected
 `HANDOFF.md` is generated from the ledger, never authoritative state of its
 own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
-ledger flags stale presentations and records supersession — the flagging is
+ledger flags stale presentations and records supersession. The flagging is
 explicit, the revision is yours to make, and corrected knowledge never
 silently overwrites history. Budget ceilings govern recorded execution and
 acquisition, not every possible side activity of an agent.
 
 ```bash
-investigate share                 # local artifacts only; nothing is uploaded
+investigate share                 # local artifacts only; nothing uploads
 investigate share --publish-gist  # additionally upload a gist (unlisted,
                                   # not access-controlled)
 ```
@@ -134,7 +134,7 @@ investigate share --publish-gist  # additionally upload a gist (unlisted,
 | Revisits findings manually | Tracks evidence corrections and superseded decisions |
 
 These are differences in workflow design, not claims that Investigate
-consistently outperforms ordinary agents — see the research notes below.
+consistently outperforms ordinary agents; see the research notes below.
 
 ## Built through experimentation
 
@@ -142,9 +142,9 @@ We use Investigate to investigate its own design. Our experiments have
 explored reducing agent execution costs, avoiding unnecessary experiments,
 transferring findings across agent sessions, and maintaining knowledge as
 evidence changes. We are actively comparing Investigate against strong
-conventional workflows — well-maintained Markdown and native coding-agent
-capabilities included — and are interested in where structured investigation
-provides measurable value, and where simpler approaches are sufficient.
+conventional workflows, well-maintained Markdown and native coding-agent
+capabilities included, and are interested in where structured investigation
+provides measurable value and where simpler approaches are sufficient.
 
 Investigate is in public alpha. See [known limitations](docs/limitations.md)
 and [security considerations](SECURITY.md).
@@ -152,6 +152,6 @@ and [security considerations](SECURITY.md).
 ## Contributing, security, license
 
 The most useful first contribution: **open an issue describing a difficult
-engineering decision you're working through** — whether Investigate would
+engineering decision you're working through**. Whether Investigate would
 help with it teaches us more than a PR. Security issues: see
 [SECURITY.md](SECURITY.md). MIT license.
