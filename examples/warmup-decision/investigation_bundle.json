@@ -1,0 +1,231 @@
+{
+ "arms": [],
+ "challenges": [
+  {
+   "created_at": "2026-12-10T18:45:17+00:00",
+   "doc": {
+    "_prereg_ref": "preregistration:1",
+    "_provenance": {
+     "actor": "agent",
+     "recorded_at": "2026-12-10T18:45:17+00:00"
+    },
+    "_review_binding": {
+     "id": 1,
+     "sha256": "655bace4929b704a92a833e5ba9527d940b2af66deb065d3ab9cdd71f7012261"
+    },
+    "_round": 1,
+    "composition_question": "tuned fixed beta is out of scope; the incumbent must be the specified 0.95",
+    "reasoning": "the specified incumbent, parity-matched, is the strongest simpler alternative",
+    "strongest_alternative": "fixed beta 0.95, parity-matched",
+    "verdict": "upheld"
+   },
+   "id": 1
+  }
+ ],
+ "close": {
+  "decision": "keep fixed beta",
+  "limitations": "probe fidelity only; production-horizon behavior unmeasured",
+  "outcome": "reject",
+  "prereg_ref": "preregistration:1",
+  "rationale": "paired parity-matched medians are near-zero in every cell; no case for changing the default"
+ },
+ "entries": [
+  {
+   "arm": "",
+   "created_at": "2026-12-10T18:45:17+00:00",
+   "decision": "",
+   "id": 1,
+   "kind": "evidence",
+   "notes": "{\"file\": \"warmup_probe.json\", \"sha\": \"36d2e1f6f875ad24\", \"type\": \"probe\", \"provenance\": \"direct\", \"keys\": [\"probe\", \"config\", \"median_deltas_warmup_minus_fixed\"]}",
+   "value": 0.0
+  },
+  {
+   "arm": "",
+   "created_at": "2026-12-10T18:45:17+00:00",
+   "decision": "",
+   "id": 2,
+   "kind": "presentation",
+   "notes": "authored presentation: 1 challenges, 0 reused, 1 discoveries",
+   "value": 0.0
+  },
+  {
+   "arm": "",
+   "created_at": "2026-12-10T18:45:17+00:00",
+   "decision": "",
+   "id": 3,
+   "kind": "close",
+   "notes": "{\"outcome\": \"reject\", \"decision\": \"keep fixed beta\", \"prereg_ref\": \"preregistration:1\", \"rationale\": \"paired parity-matched medians are near-zero in every cell; no case for changing the default\", \"limitations\": \"probe fidelity only; production-horizon behavior unmeasured\"}",
+   "value": 0.0
+  }
+ ],
+ "evidence": [
+  {
+   "arm": "",
+   "data": {
+    "config": {
+     "T": 600,
+     "Tw": 300,
+     "draws": 100,
+     "fixed_beta": 0.95,
+     "pairing": "paired"
+    },
+    "median_deltas_warmup_minus_fixed": {
+     "iid_cauchy": 0.00325,
+     "iid_sparse": -0.0054,
+     "persistent": -0.00093
+    },
+    "probe": "beta-warmup direction recovery (synthetic, deterministic)"
+   },
+   "decision": "",
+   "embedded": true,
+   "file": "warmup_probe.json",
+   "keys": [
+    "probe",
+    "config",
+    "median_deltas_warmup_minus_fixed"
+   ],
+   "provenance": "direct",
+   "sha": "36d2e1f6f875ad24",
+   "type": "probe"
+  }
+ ],
+ "execution_gate": [],
+ "exported_at": "2026-12-10T18:45:17+00:00",
+ "format": "investigate-bundle/v1",
+ "gathered": [],
+ "hands": [],
+ "manifest": {
+  "challenge_count": 1,
+  "digest": "0f1f4d7b89346aab004e2fbcfaadd7d7778cdcf0d13c0ed269e23c198db47441",
+  "entry_count": 3,
+  "hand_count": 0,
+  "prereg_count": 1
+ },
+ "preregistrations": [
+  {
+   "created_at": "2026-12-10T18:45:17+00:00",
+   "doc": {
+    "_provenance": {
+     "actor": "agent",
+     "recorded_at": "2026-12-10T18:45:17+00:00"
+    },
+    "adversarial_baseline": {
+     "description": "the incumbent exactly as specified",
+     "name": "fixed beta 0.95, parity-matched, paired draws",
+     "rejected_candidates": [
+      {
+       "name": "fixed beta 0.99",
+       "why_rejected": "not the specified incumbent"
+      }
+     ],
+     "why_strongest": "any warmup benefit must survive a properly configured, parity-matched incumbent"
+    },
+    "alternatives": [
+     {
+      "description": "ramp beta 0.50 to 0.95",
+      "name": "beta-ramp warmup"
+     },
+     {
+      "description": "incumbent",
+      "name": "fixed beta 0.95"
+     }
+    ],
+    "budget": {
+     "max_acquisition_minutes": 60,
+     "max_wall_hours": 4
+    },
+    "critical_unknowns": [
+     "contamination-type dependence",
+     "horizon sensitivity"
+    ],
+    "experiment_ladder": [
+     {
+      "description": "momentum dynamics reading",
+      "est_cost": "5m",
+      "fidelity": 0
+     },
+     {
+      "description": "deterministic direction-recovery probe",
+      "est_cost": "10m",
+      "fidelity": 1
+     },
+     {
+      "description": "training comparison",
+      "est_cost": "8h",
+      "fidelity": 2
+     }
+    ],
+    "question": "Does momentum beta-ramp warmup improve contaminated direction recovery over fixed beta=0.95?",
+    "stopping_rule": {
+     "outcomes": [
+      {
+       "decision": "enable warmup by default",
+       "label": "adopt"
+      },
+      {
+       "decision": "enable only where it wins",
+       "label": "adopt-conditional"
+      },
+      {
+       "decision": "keep fixed beta",
+       "label": "reject"
+      },
+      {
+       "decision": "keep fixed beta; revisit after higher-fidelity measurement",
+       "label": "inconclusive"
+      }
+     ]
+    }
+   },
+   "id": 1,
+   "locked_at": "2026-12-10T18:45:17+00:00",
+   "status": "locked"
+  }
+ ],
+ "presentation": {
+  "_evidence_binding": {
+   "evidence:1": "36d2e1f6f875ad24"
+  },
+  "_prereg_ref": "preregistration:1",
+  "challenges": [
+   {
+    "finding": "The incumbent must run exactly as specified (beta=0.95, matched horizon, paired draws).",
+    "kind": "design_decision",
+    "ref": "challenge:1",
+    "resolution": "Adopted as the adversarial baseline in the locked design.",
+    "sources": [
+     "preregistration:1",
+     "challenge:1"
+    ],
+    "title": "Incumbent parity"
+   }
+  ],
+  "decision_summary": {
+   "carried_forward": "Verify comparator parity before reading comparisons.",
+   "headline": "No case for a default change",
+   "one_liner": "Warmup is near-neutral across contamination cells.",
+   "recommendation": "Keep fixed beta=0.95."
+  },
+  "discoveries": [
+   {
+    "finding": "Paired parity-matched medians (warmup minus fixed): iid_sparse -0.0054, iid_cauchy +0.00325, persistent -0.00093. No cell shows a consequential benefit.",
+    "implication": "Keep fixed beta=0.95; revisit only with production-horizon measurements.",
+    "kind": "factual_finding",
+    "sources": [
+     "evidence:warmup_probe.json"
+    ],
+    "title": "Warmup is near-neutral; no case for a default change"
+   }
+  ],
+  "reused_knowledge": []
+ },
+ "question": "Does momentum beta-ramp warmup improve contaminated direction recovery over fixed beta=0.95?",
+ "recorded_acquisition_minutes": 0,
+ "skill": {
+  "cli": "pip install investigate-cli",
+  "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
+  "invoke": "/investigate <your engineering question>",
+  "method_cards": 7,
+  "name": "investigate"
+ }
+}

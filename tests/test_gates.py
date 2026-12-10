@@ -121,18 +121,12 @@ class TestOverrideProvenance:
             raise AssertionError("human-filed challenge rejected")
         assert P.lock_check(VALID, ch, "locked") is None
 
-    def test_manual_runner_pinning_validated(self):
+    def test_manual_runner_field_is_ignored(self):
+        """The optional runner contract was removed (unimplemented promise);
+        extra fields are tolerated and never validated as if enforced."""
         doc = json.loads(json.dumps(VALID))
-        doc["runner"] = {"command": ["python3", "acquire.py", "--seeds", "0"],
-                         "cohort": "sst2[0:4000]@seed13", "notes": "pinned by human"}
-        P.validate_prereg(doc)  # accepted
-        doc["runner"] = {"cohort": "x"}  # command missing
-        try:
-            P.validate_prereg(doc)
-        except P.PreregError as e:
-            assert "runner" in str(e)
-        else:
-            raise AssertionError("runner without command not caught")
+        doc["runner"] = {"cohort": "x"}  # no command; previously rejected
+        P.validate_prereg(doc)  # accepted; no enforcement is promised
 
 
 import subprocess as _sp

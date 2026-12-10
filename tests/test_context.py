@@ -654,3 +654,30 @@ class TestCompactRevision:
         assert led2.meta("presentation") == meta_before
         assert [e for e in led2.entries()
                 if e["kind"] == "presentation"] == presentations_before
+
+
+class TestShareBoundary:
+    """The self-contained viewer embedding must contain hostile payloads."""
+
+    def test_share_embeds_hostile_payload_safely_and_locally(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "evil.json").write_text(json.dumps({
+            "note": "</script><script>alert(1)</script>"}))
+        assert run("ingest", "evil.json", "--type", "probe",
+                   cwd=tmp_path).returncode == 0
+        assert run("close", "--outcome", "reject", cwd=tmp_path).returncode == 0
+        shared = run("share", cwd=tmp_path)
+        assert shared.returncode == 0, shared.stderr
+        mode = json.loads(shared.stdout)
+        # local by default: no upload is attempted at all
+        assert mode["mode"] == "local"
+        html = (tmp_path / "investigation.html").read_text()
+        hostile = "</script><script>alert(1)"
+        assert hostile not in html, "payload broke out of the script element"
+        start = html.index("JSON.parse(") + len("JSON.parse(")
+        end = html.index(");</script>", start)
+        embedded = json.loads(json.loads(html[start:end]))
+        bundle = json.loads(
+            (tmp_path / "investigation_bundle.json").read_text())
+        assert embedded == bundle
+        assert hostile.replace("<", "\\u003c") in html[start:end]

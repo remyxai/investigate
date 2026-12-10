@@ -9,16 +9,15 @@
 
 ## Install
 
-**Skill only** (recommended):
+**CLI + skill** (recommended — context, refs, and handoff generation need the CLI):
 ```bash
+pipx install git+https://github.com/remyxai/investigate.git
 git clone https://github.com/remyxai/investigate ~/investigate
 cp -r ~/investigate/skills/investigate ~/.claude/skills/
 ```
 
-**Full toolkit** (CLI + skill):
-```bash
-pip install investigate-cli
-```
+**Skill only** (the method without the tooling — `investigate context`,
+`--ref`, and HANDOFF generation will not be available):
 
 ## What you get
 
@@ -61,22 +60,31 @@ commands, stdout, absolute paths, and credentials are omitted.
 ## Share what you learn
 
 ```bash
-investigate share
+investigate share                 # local artifacts only; nothing is uploaded
+investigate share --publish-gist  # additionally upload a secret gist
 ```
 
-Produces three artifacts:
+Produces:
 
 | Artifact | What it is | Who it's for |
 |---|---|---|
 | `investigation.html` | Self-contained page with the bundle embedded — opens in any browser, no hosting | Humans |
-| GitHub gist | Secret gist with the bundle JSON | Coding agents |
 | `investigation_bundle.json` | Portable, digest-manifested record | File-based import |
+| GitHub gist (opt-in) | The bundle JSON for coding agents | `--publish-gist` only |
 
 Every shared investigation carries the install instructions — a colleague who finds your result useful can install the skill in two commands and run their own.
 
 ## Example
 
-[Agent economics](examples/agent-economics/DECISION_BRIEF.md) — cut investigation cost 87% at identical reliability.
+[Warmup release decision](examples/warmup-decision/README.md) — a complete
+self-contained investigation (bundle you can import, generated handoff,
+deterministic regeneration script).
+
+The sample figures above are illustrative. In our own controlled worker-cost
+experiments, routing investigations through the method cut measured agent
+expenditure on a decision task substantially (e.g., 87% on the agent-economics
+case) — those are specific experimental results under recorded conditions, not
+a general guarantee; see the method cards for the setups.
 
 ## License
 
