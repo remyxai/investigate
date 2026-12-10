@@ -469,14 +469,19 @@ def _revision_brief(led, ingested: dict) -> dict:
                                               digest and info["digest"] != digest):
                 changed_refs.add(str(ref))
                 changed_refs.add(info["ref"])
-                # walk the supersession chain so filename citations (which
-                # canonicalize to the NEW active id) still match
+                # walk the FULL supersession chain (cycle-safe) so filename
+                # citations — which canonicalize to the newest active id —
+                # still match after any number of intervening corrections
                 if info["ref"].startswith("evidence:"):
-                    row = led.entry_get(int(info["ref"].split(":", 1)[1]))
-                    successor = (_doc_notes(row) or {}).get("superseded_by") \
-                        if row else None
-                    if successor:
-                        changed_refs.add(f"evidence:{successor}")
+                    cursor = info["ref"]
+                    seen = set()
+                    while cursor and cursor not in seen:
+                        seen.add(cursor)
+                        changed_refs.add(cursor)
+                        row = led.entry_get(int(cursor.split(":", 1)[1]))
+                        successor = (_doc_notes(row) or {}).get("superseded_by") \
+                            if row else None
+                        cursor = f"evidence:{successor}" if successor else None
     affected = []
     if isinstance(presentation, dict):
         for section in ("discoveries", "reused_knowledge", "challenges"):
@@ -500,7 +505,7 @@ def _revision_brief(led, ingested: dict) -> dict:
     close = records["close"]
     return {
         "record_type": "revision_brief",
-        "re_ingested": ingested,
+        "re_ingested": {**ingested, "superseded_entries": len(ingested["superseded_entries"])},
         "affected_presentation_items": affected,
         "current_state": {
             "lifecycle": C.build_context(led)["lifecycle"],
@@ -509,9 +514,10 @@ def _revision_brief(led, ingested: dict) -> dict:
         },
         "unresolved": "The stored presentation cites superseded evidence; "
                       "revise the decision and re-author the presentation.",
+        "expected_revision": {"file": ingested["file"], "sha": ingested["sha"]},
         "apply_usage": ("investigate revise --apply --outcome <pre-committed label> "
                         "--rationale TEXT [--limitations TEXT] "
-                        "--presentation FILE"),
+                        "--presentation FILE --revision-sha " + ingested["sha"]),
     }
 
 
@@ -547,6 +553,29 @@ def cmd_revise(args) -> int:
             print(f"outcome '{args.outcome}' is not a pre-committed row "
                   f"({[o.get('label') for o in rule]})", file=sys.stderr)
             return 3
+        # Bind the apply to the evidence revision the brief described: the
+        # newest ACTIVE evidence entry must still carry that digest. A newer
+        # correction landing between brief and apply refuses here.
+        if not args.revision_sha:
+            print("revise --apply requires --revision-sha from the revision "
+                  "brief (binds the apply to the reviewed evidence state)",
+                  file=sys.stderr)
+            return 3
+        latest_evidence = None
+        for entry in reversed(led.entries()):
+            if entry["kind"] != "evidence":
+                continue
+            meta = _doc_notes(entry)
+            if meta and not meta.get("superseded_by"):
+                latest_evidence = meta
+                break
+        if not latest_evidence or latest_evidence.get("sha") != args.revision_sha:
+            actual = (latest_evidence or {}).get("sha")
+            print(f"revision binding mismatch: the active evidence digest is "
+                  f"{actual!r}, not {args.revision_sha!r}. A newer correction "
+                  "may have arrived; re-run 'revise --evidence' for a fresh "
+                  "brief.", file=sys.stderr)
+            return 3
         pres_path = Path(args.presentation) if args.presentation else None
         if not pres_path or not pres_path.is_file():
             print("revise --apply requires --presentation FILE with the "
@@ -561,39 +590,38 @@ def cmd_revise(args) -> int:
         if not isinstance(doc, dict):
             print("presentation must be a JSON object", file=sys.stderr)
             return 3
-        # All inputs validated; apply through the existing lifecycle commands.
+        errors = _validate_presentation(doc)
+        if errors:
+            print("presentation invalid:", file=sys.stderr)
+            for e in errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 3
+        # All inputs validated; apply atomically: close + presentation meta +
+        # presentation entry commit in a single transaction with rollback.
         close_data = {"outcome": args.outcome, "decision": match.get("decision"),
                       "prereg_ref": f"preregistration:{pr['id']}"}
         if args.rationale:
             close_data["rationale"] = args.rationale
         if args.limitations:
             close_data["limitations"] = args.limitations
-        cid = led.close_add(close_data)
         doc["_prereg_ref"] = f"preregistration:{pr['id']}"
-        records = C.current_records(led)
-        if records["close"]:
-            doc["_close_ref"] = f"close:{records['close']['id']}"
-        evidence_binding = {}
-        for section in ("discoveries", "reused_knowledge", "challenges"):
-            for item in doc.get(section, []) or []:
-                if not isinstance(item, dict):
-                    continue
-                cited = list(item.get("sources") or [])
-                if item.get("source"):
-                    cited.append(item["source"])
-                for source in cited:
-                    info = C.classify_source(led, str(source))
-                    if info["status"] in ("active", "historical") and info["digest"]:
-                        evidence_binding[info["ref"]] = info["digest"]
+        evidence_binding = _evidence_bindings(led, doc)
         if evidence_binding:
             doc["_evidence_binding"] = evidence_binding
-        led.set_meta("presentation", json.dumps(doc, ensure_ascii=False))
-        led.entry_add(kind="presentation", value=0.0, decision="", arm="",
-                      notes=f"revised presentation: {len(doc.get('challenges', []))} "
-                            f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
-                            f"{len(doc.get('discoveries', []))} discoveries")
+        try:
+            cid = led.revise_apply(
+                close_data,
+                doc,
+                f"revised presentation: {len(doc.get('challenges', []))} "
+                f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
+                f"{len(doc.get('discoveries', []))} discoveries")
+        except Exception as e:
+            print(f"revision rolled back (no partial state applied): {e}",
+                  file=sys.stderr)
+            return 3
         _print_json({"record_type": "revision_applied", "close": cid,
                      "close_ref": f"close:{cid}",
+                     "revision_sha": args.revision_sha,
                      "evidence_bound": sorted(evidence_binding)})
         return 0
     print("revise needs --evidence FILE | (--apply --outcome L --presentation F)",
@@ -608,9 +636,13 @@ def cmd_ingest(args) -> int:
     recorded, and claims cite what is embedded.
     """
     led = Ledger(find_root())
+    ingested = _ingest_evidence(led, Path(args.file), args.type,
+                                args.provenance or "")
     _print_json({"record_type": "evidence_ingested",
-                 **_ingest_evidence(led, Path(args.file), args.type,
-                                    args.provenance or "")})
+                 "entry": ingested["entry"], "file": ingested["file"],
+                 "sha": ingested["sha"],
+                 "superseded_entries": len(ingested["superseded_entries"]),
+                 "superseded_entry_ids": ingested["superseded_entries"]})
     return 0
 
 
@@ -821,6 +853,61 @@ def cmd_import(args) -> int:
     return 0
 
 
+def _validate_presentation(doc: dict) -> list:
+    """Shared structural validation for present and revise --apply.
+
+    Every claim must say what it is and where it comes from — the summary
+    layer corrupts knowledge precisely when items float free of their sources.
+    """
+    errors = []
+    valid_kinds = {"factual_finding", "methodological_observation",
+                   "design_decision", "design_gap", "erratum"}
+
+    def _check(item, where, *, require_ref=False):
+        if not item.get("kind") or item["kind"] not in valid_kinds:
+            errors.append(f"{where}.kind must be one of {sorted(valid_kinds)}")
+        if not item.get("sources"):
+            errors.append(f"{where}.sources must reference at least one "
+                          f"record (e.g. 'challenge:2', 'gathered:3')")
+        if require_ref and not item.get("ref"):
+            errors.append(f"{where}.ref must name the ledger record "
+                          f"(e.g. 'challenge:2') — position is not identity")
+
+    for i, c in enumerate(doc.get("challenges", []) or []):
+        if not c.get("title"):
+            errors.append(f"challenges[{i}].title missing")
+        _check(c, f"challenges[{i}]", require_ref=True)
+        if not (c.get("finding") and c.get("resolution")):
+            errors.append(f"challenges[{i}] needs finding+resolution")
+    for i, d in enumerate(doc.get("discoveries", []) or []):
+        if not (d.get("title") and d.get("finding")):
+            errors.append(f"discoveries[{i}] needs title+finding")
+        _check(d, f"discoveries[{i}]")
+    for i, r in enumerate(doc.get("reused_knowledge", []) or []):
+        if not (r.get("learned") and r.get("applied")):
+            errors.append(f"reused_knowledge[{i}] needs learned+applied")
+        if not r.get("source"):
+            errors.append(f"reused_knowledge[{i}].source missing")
+    return errors
+
+
+def _evidence_bindings(led, doc: dict) -> dict:
+    """Record the digests of every evidence ref the presentation cites."""
+    evidence_binding = {}
+    for section in ("discoveries", "reused_knowledge", "challenges"):
+        for item in doc.get(section, []) or []:
+            if not isinstance(item, dict):
+                continue
+            cited = list(item.get("sources") or [])
+            if item.get("source"):
+                cited.append(item["source"])
+            for source in cited:
+                info = C.classify_source(led, str(source))
+                if info["status"] in ("active", "historical") and info["digest"]:
+                    evidence_binding[info["ref"]] = info["digest"]
+    return evidence_binding
+
+
 def cmd_present(args) -> int:
     """Author the structured presentation record for this investigation.
 
@@ -844,50 +931,10 @@ def cmd_present(args) -> int:
     records = C.current_records(led)
     if records["close"]:
         doc["_close_ref"] = f"close:{records['close']['id']}"
-    evidence_binding = {}
-    for section in ("discoveries", "reused_knowledge", "challenges"):
-        for item in doc.get(section, []) or []:
-            if not isinstance(item, dict):
-                continue
-            cited = list(item.get("sources") or [])
-            if item.get("source"):
-                cited.append(item["source"])
-            for source in cited:
-                info = C.classify_source(led, str(source))
-                if info["status"] in ("active", "historical") and info["digest"]:
-                    evidence_binding[info["ref"]] = info["digest"]
+    evidence_binding = _evidence_bindings(led, doc)
     if evidence_binding:
         doc["_evidence_binding"] = evidence_binding
-    errors = []
-    # Every claim must say what it is and where it comes from — the summary
-    # layer corrupts knowledge precisely when items float free of their
-    # sources. refs must point at real ledger records where they name one.
-    valid_kinds = {"factual_finding", "methodological_observation",
-                   "design_decision", "design_gap", "erratum"}
-    def _check(item, where, *, require_ref=False):
-        if not item.get("kind") or item["kind"] not in valid_kinds:
-            errors.append(f"{where}.kind must be one of {sorted(valid_kinds)}")
-        if not item.get("sources"):
-            errors.append(f"{where}.sources must reference at least one "
-                          f"record (e.g. 'challenge:2', 'gathered:3')")
-        if require_ref and not item.get("ref"):
-            errors.append(f"{where}.ref must name the ledger record "
-                          f"(e.g. 'challenge:2') — position is not identity")
-    for i, c in enumerate(doc.get("challenges", [])):
-        if not c.get("title"):
-            errors.append(f"challenges[{i}].title missing")
-        _check(c, f"challenges[{i}]", require_ref=True)
-        if not (c.get("finding") and c.get("resolution")):
-            errors.append(f"challenges[{i}] needs finding+resolution")
-    for i, d in enumerate(doc.get("discoveries", [])):
-        if not (d.get("title") and d.get("finding")):
-            errors.append(f"discoveries[{i}] needs title+finding")
-        _check(d, f"discoveries[{i}]")
-    for i, r in enumerate(doc.get("reused_knowledge", [])):
-        if not (r.get("learned") and r.get("applied")):
-            errors.append(f"reused_knowledge[{i}] needs learned+applied")
-        if not r.get("source"):
-            errors.append(f"reused_knowledge[{i}].source missing")
+    errors = _validate_presentation(doc)
     if errors:
         print("presentation invalid:")
         for e in errors:
@@ -1301,6 +1348,9 @@ def main() -> int:
     s.add_argument("--limitations", default=None)
     s.add_argument("--presentation", default=None,
                    help="re-authored presentation JSON file")
+    s.add_argument("--revision-sha", default=None, dest="revision_sha",
+                   help="evidence digest from the revision brief; binds the "
+                        "apply to the reviewed evidence state")
     s.set_defaults(func=cmd_revise)
 
     s = sub.add_parser("import"); s.add_argument("file",

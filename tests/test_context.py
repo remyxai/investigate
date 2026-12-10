@@ -504,6 +504,17 @@ class TestIntegrityBindings:
         assert "file not present" in markdown
 
 
+def brief_sha(tmp_path) -> str:
+    """The expected_revision sha from the most recent evidence entry."""
+    led = Ledger(tmp_path / ".investigate")
+    for entry in reversed(led.entries()):
+        if entry["kind"] == "evidence":
+            meta = json.loads(entry["notes"])
+            if not meta.get("superseded_by"):
+                return json.dumps(meta["sha"])
+    raise AssertionError("no active evidence")
+
+
 class TestCompactRevision:
     """`investigate revise`: bookkeeping automated, scientific gates preserved."""
 
@@ -546,10 +557,35 @@ class TestCompactRevision:
         bad = run("revise", "--apply", "--outcome", "nope",
                   "--presentation", "p2.json", cwd=tmp_path)
         assert bad.returncode == 3 and "not a pre-committed row" in bad.stderr
-        # missing presentation: refused BEFORE the close mutates anything
+        # missing revision binding: refused
+        unbound = run("revise", "--apply", "--outcome", "reject",
+                      "--presentation", "p2.json", cwd=tmp_path)
+        assert unbound.returncode == 3 and "revision-sha" in unbound.stderr
+        # missing presentation: refused BEFORE any mutation
+        sha = json.loads(brief_sha(tmp_path))
         missing = run("revise", "--apply", "--outcome", "reject",
-                      cwd=tmp_path)
+                      "--revision-sha", sha, cwd=tmp_path)
         assert missing.returncode == 3 and "presentation" in missing.stderr
+        assert context(tmp_path)["current_decision"]["ref"] == \
+            before["current_decision"]["ref"]
+        # malformed presentation (fails shared structural validation): refused
+        (tmp_path / "p_bad.json").write_text(json.dumps({
+            "discoveries": [{"title": "No sources or kind", "finding": "x"}],
+        }))
+        bad = run("revise", "--apply", "--outcome", "reject",
+                  "--revision-sha", sha, "--presentation", "p_bad.json",
+                  cwd=tmp_path)
+        assert bad.returncode == 3 and "presentation invalid" in bad.stderr
+        assert context(tmp_path)["current_decision"]["ref"] == \
+            before["current_decision"]["ref"]
+
+        # a second correction arriving after the brief: the stale sha refuses
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 3}))
+        run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        stale = run("revise", "--apply", "--outcome", "reject",
+                    "--revision-sha", sha, "--presentation", "p2.json",
+                    cwd=tmp_path)
+        assert stale.returncode == 3 and "binding mismatch" in stale.stderr
         assert context(tmp_path)["current_decision"]["ref"] == \
             before["current_decision"]["ref"]
 
@@ -563,9 +599,11 @@ class TestCompactRevision:
                 "finding": "X corrected", "sources": ["evidence:probe.json"],
             }],
         }))
+        sha = json.loads(brief_sha(tmp_path))
         applied = run("revise", "--apply", "--outcome", "reject",
                       "--rationale", "corrected numbers",
-                      "--presentation", "p2.json", cwd=tmp_path)
+                      "--presentation", "p2.json",
+                      "--revision-sha", sha, cwd=tmp_path)
         assert applied.returncode == 0, applied.stderr
         projected = context(tmp_path)
         assert projected["investigation"]["presentation_binding"] == "explicit"
@@ -577,3 +615,42 @@ class TestCompactRevision:
         # supersession history preserved
         assert json.loads(run("context", "--ref", "close:3",
                               cwd=tmp_path).stdout)["record"]["outcome"] == "reject"
+
+    def test_two_corrections_chain_still_matches_brief(self, tmp_path):
+        """Two successive corrections before reconciliation: the brief's
+        affected-item matching must traverse the whole supersession chain."""
+        self._established(tmp_path)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 3}))
+        second = run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        payload = json.loads(second.stdout)
+        assert payload["re_ingested"]["superseded_entries"] == 1
+        affected = payload["affected_presentation_items"]
+        assert affected and affected[0]["title"] == "Probe finding"
+
+    def test_revise_apply_rolls_back_atomically(self, tmp_path):
+        """A failure after the close insert leaves NO partial revision."""
+        from investigate.ledger import Ledger
+        self._established(tmp_path)
+        led = Ledger(tmp_path / ".investigate")
+        closes_before = [e for e in led.entries() if e["kind"] == "close"]
+        meta_before = led.meta("presentation")
+        presentations_before = [e for e in led.entries()
+                                if e["kind"] == "presentation"]
+        # unserializable presentation content fails mid-transaction, after
+        # the close row insert
+        try:
+            led.revise_apply(
+                {"outcome": "reject", "decision": "x",
+                 "prereg_ref": "preregistration:1"},
+                {"discoveries": [], "bad": object()},
+                "notes")
+            raise AssertionError("expected failure")
+        except TypeError:
+            pass
+        led2 = Ledger(tmp_path / ".investigate")
+        assert [e for e in led2.entries() if e["kind"] == "close"] == closes_before
+        assert led2.meta("presentation") == meta_before
+        assert [e for e in led2.entries()
+                if e["kind"] == "presentation"] == presentations_before
