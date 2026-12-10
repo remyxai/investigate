@@ -882,7 +882,10 @@ def cmd_share(args) -> int:
         return 2
     # self-contained mode: embed bundle JSON in the viewer HTML
     # (zero infrastructure — openable in any browser, shareable as a file)
-    viewer_src = Path(__file__).parent.parent.parent / "viewer" / "view.html"
+    # packaged copy first (wheel installs), repo checkout second
+    packaged = Path(__file__).parent / "viewer" / "view.html"
+    viewer_src = packaged if packaged.exists() else (
+        Path(__file__).parent.parent.parent / "viewer" / "view.html")
     if not viewer_src.exists():
         viewer_src = Path("viewer/view.html")
     if viewer_src.exists() and not args.no_inline:

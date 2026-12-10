@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -29,9 +30,44 @@ jobs:
         run: |
           pip install build
           python -m build --wheel -o dist/
-      - name: Clean-wheel smoke
+      - name: Clean-wheel smoke (lifecycle + projection + portability + viewer)
         run: |
+          set -e
           python -m venv /tmp/clean
           /tmp/clean/bin/pip install dist/*.whl
           /tmp/clean/bin/investigate --version
-          /tmp/clean/bin/investigate --help
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          /tmp/clean/bin/investigate init "Smoke question?"
+          cat > p.json <<'EOF'
+          {"question":"Smoke question?","alternatives":[{"name":"a","description":"d"},{"name":"b","description":"i"}],"adversarial_baseline":{"name":"b","description":"i","why_strongest":"tuned","rejected_candidates":[{"name":"w","why_rejected":"weak"}]},"critical_unknowns":["u"],"experiment_ladder":[{"fidelity":0,"description":"read","est_cost":"5m"},{"fidelity":1,"description":"probe","est_cost":"15m"}],"budget":{"max_acquisition_minutes":30,"max_wall_hours":1},"stopping_rule":{"outcomes":[{"label":"adopt","decision":"a"},{"label":"reject","decision":"b"},{"label":"inconclusive","decision":"route"}]}}
+          EOF
+          /tmp/clean/bin/investigate decide --submit p.json
+          BINDING=$(/tmp/clean/bin/investigate challenge --render-prompt | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["review_binding"]))')
+          python3 - "$BINDING" <<'EOF'
+          import json,sys
+          doc={"verdict":"upheld","reasoning":"no stronger composition","_review_binding":json.loads(sys.argv[1])}
+          open("c.json","w").write(json.dumps(doc))
+          EOF
+          /tmp/clean/bin/investigate challenge --submit c.json
+          /tmp/clean/bin/investigate decide --lock
+          echo '{"cell":"smoke"}' > e.json
+          /tmp/clean/bin/investigate ingest e.json --type probe --provenance direct
+          /tmp/clean/bin/investigate close --outcome inconclusive --rationale smoke
+          /tmp/clean/bin/investigate context --format markdown > HANDOFF.md
+          test -s HANDOFF.md
+          grep -q "investigate-context/v1" HANDOFF.md
+          /tmp/clean/bin/investigate context --ref close:1 | grep -q investigate-ref
+          /tmp/clean/bin/investigate export
+          test -s investigation_bundle.json
+          mkdir -p restored && cd restored
+          /tmp/clean/bin/investigate import ../investigation_bundle.json
+          /tmp/clean/bin/investigate context > c2.json
+          python3 -c 'import json;d=json.load(open("c2.json"));assert d["lifecycle"]["state"]=="closed"'
+          /tmp/clean/bin/python - <<'EOF'
+          import investigate, pathlib, sys
+          pkg = pathlib.Path(investigate.__file__).parent
+          viewers = list(pkg.rglob("*.html")) + list(pkg.rglob("viewer*"))
+          assert viewers, "no viewer asset found in wheel"
+          print("viewer assets:", [v.name for v in viewers][:3])
+          EOF
+          echo SMOKE_OK
