@@ -52,13 +52,32 @@ jobs:
           /tmp/clean/bin/investigate decide --lock
           echo '{"cell":"smoke"}' > e.json
           /tmp/clean/bin/investigate ingest e.json --type probe --provenance direct
-          /tmp/clean/bin/investigate close --outcome inconclusive --rationale smoke
+          /tmp/clean/bin/investigate close --outcome inconclusive --rationale smoke > close_out.json
+          CLOSE_ID=$(python3 -c 'import json;print(json.load(open("close_out.json"))["id"])')
           /tmp/clean/bin/investigate context --format markdown > HANDOFF.md
           test -s HANDOFF.md
           grep -q "investigate-context/v1" HANDOFF.md
-          /tmp/clean/bin/investigate context --ref close:1 | grep -q investigate-ref
+          /tmp/clean/bin/investigate context --ref "close:$CLOSE_ID" | python3 -c '
+          import json,sys
+          r=json.load(sys.stdin)
+          assert r.get("record"), f"unresolved close ref: {r}"
+          assert r["record"]["outcome"]=="inconclusive", r["record"]
+          print("close ref resolves:", r["record"]["outcome"])'
           /tmp/clean/bin/investigate export
           test -s investigation_bundle.json
+          /tmp/clean/bin/investigate share > share_out.json || true
+          python3 - <<'EOF'
+          import json, pathlib
+          html = pathlib.Path("investigation.html").read_text()
+          start = html.index("JSON.parse(") + len("JSON.parse(")
+          end = html.index(");</script>", start)
+          embedded = json.loads(json.loads(html[start:end]))
+          bundle = json.loads(pathlib.Path("investigation_bundle.json").read_text())
+          assert embedded["format"] == bundle["format"], "embedded bundle not recoverable"
+          assert embedded["question"] == bundle["question"]
+          assert "</script><script>" not in html.split("</head>")[0], "script breakout"
+          print("viewer generation + embedded-bundle recovery OK")
+          EOF
           mkdir -p restored && cd restored
           /tmp/clean/bin/investigate import ../investigation_bundle.json
           /tmp/clean/bin/investigate context > c2.json
