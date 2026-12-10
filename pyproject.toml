@@ -25,4 +25,4 @@ investigate = "investigate.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-investigate = ["py.typed"]
+investigate = ["py.typed", "viewer/view.html"]

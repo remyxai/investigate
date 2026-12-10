@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install
+        run: pip install -e ".[test]"
+      - name: Tests
+        run: python -m pytest -q
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Build wheel
+        run: |
+          pip install build
+          python -m build --wheel -o dist/
+      - name: Clean-wheel smoke (lifecycle + projection + portability + viewer)
+        run: |
+          set -e
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          /tmp/clean/bin/investigate --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          /tmp/clean/bin/investigate init "Smoke question?"
+          cat > p.json <<'EOF'
+          {"question":"Smoke question?","alternatives":[{"name":"a","description":"d"},{"name":"b","description":"i"}],"adversarial_baseline":{"name":"b","description":"i","why_strongest":"tuned","rejected_candidates":[{"name":"w","why_rejected":"weak"}]},"critical_unknowns":["u"],"experiment_ladder":[{"fidelity":0,"description":"read","est_cost":"5m"},{"fidelity":1,"description":"probe","est_cost":"15m"}],"budget":{"max_acquisition_minutes":30,"max_wall_hours":1},"stopping_rule":{"outcomes":[{"label":"adopt","decision":"a"},{"label":"reject","decision":"b"},{"label":"inconclusive","decision":"route"}]}}
+          EOF
+          /tmp/clean/bin/investigate decide --submit p.json
+          BINDING=$(/tmp/clean/bin/investigate challenge --render-prompt | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["review_binding"]))')
+          python3 - "$BINDING" <<'EOF'
+          import json,sys
+          doc={"verdict":"upheld","reasoning":"no stronger composition","_review_binding":json.loads(sys.argv[1])}
+          open("c.json","w").write(json.dumps(doc))
+          EOF
+          /tmp/clean/bin/investigate challenge --submit c.json
+          /tmp/clean/bin/investigate decide --lock
+          echo '{"cell":"smoke","note":"</script><script>alert(1)</script> hostile payload"}' > e.json
+          /tmp/clean/bin/investigate ingest e.json --type probe --provenance direct
+          /tmp/clean/bin/investigate close --outcome inconclusive --rationale smoke > close_out.json
+          CLOSE_ID=$(python3 -c 'import json;print(json.load(open("close_out.json"))["id"])')
+          /tmp/clean/bin/investigate context --format markdown > HANDOFF.md
+          test -s HANDOFF.md
+          grep -q "investigate-context/v1" HANDOFF.md
+          /tmp/clean/bin/investigate context --ref "close:$CLOSE_ID" | python3 -c '
+          import json,sys
+          r=json.load(sys.stdin)
+          assert r.get("record"), f"unresolved close ref: {r}"
+          assert r["record"]["outcome"]=="inconclusive", r["record"]
+          print("close ref resolves:", r["record"]["outcome"])'
+          /tmp/clean/bin/investigate export
+          test -s investigation_bundle.json
+          # stub gist creation: a fake gh earlier in PATH makes share's remote
+          # step fail deterministically; the viewer test can never publish.
+          mkdir -p /tmp/stubbin
+          printf '#!/bin/sh\nexit 1\n' > /tmp/stubbin/gh && chmod +x /tmp/stubbin/gh
+          PATH="/tmp/stubbin:$PATH" /tmp/clean/bin/investigate share > share_out.json || true
+          python3 - <<'EOF'
+          import json, pathlib
+          html = pathlib.Path("investigation.html").read_text()
+          start = html.index("JSON.parse(") + len("JSON.parse(")
+          end = html.index(");</script>", start)
+          embedded = json.loads(json.loads(html[start:end]))
+          bundle = json.loads(pathlib.Path("investigation_bundle.json").read_text())
+          assert embedded == bundle, "embedded bundle differs from exported bundle"
+          hostile = "</script><script>alert(1)"
+          assert hostile not in html, "hostile payload broke out of the script element"
+          escaped = hostile.replace("<", "\\u003c")
+          assert escaped in html[start:end], "hostile payload missing from embedded literal"
+          mode = json.loads(pathlib.Path("share_out.json").read_text())
+          assert mode.get("mode") == "local-only", f"unexpected share mode: {mode}"
+          print("viewer generation + full-bundle recovery + hostile-payload containment OK")
+          EOF
+          mkdir -p restored && cd restored
+          /tmp/clean/bin/investigate import ../investigation_bundle.json
+          /tmp/clean/bin/investigate context > c2.json
+          python3 -c 'import json;d=json.load(open("c2.json"));assert d["lifecycle"]["state"]=="closed"'
+          /tmp/clean/bin/python - <<'EOF'
+          import investigate, pathlib, sys
+          pkg = pathlib.Path(investigate.__file__).parent
+          viewers = list(pkg.rglob("*.html")) + list(pkg.rglob("viewer*"))
+          assert viewers, "no viewer asset found in wheel"
+          print("viewer assets:", [v.name for v in viewers][:3])
+          EOF
+          echo SMOKE_OK

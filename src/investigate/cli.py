@@ -882,15 +882,24 @@ def cmd_share(args) -> int:
         return 2
     # self-contained mode: embed bundle JSON in the viewer HTML
     # (zero infrastructure — openable in any browser, shareable as a file)
-    viewer_src = Path(__file__).parent.parent.parent / "viewer" / "view.html"
+    # packaged copy first (wheel installs), repo checkout second
+    packaged = Path(__file__).parent / "viewer" / "view.html"
+    viewer_src = packaged if packaged.exists() else (
+        Path(__file__).parent.parent.parent / "viewer" / "view.html")
     if not viewer_src.exists():
         viewer_src = Path("viewer/view.html")
     if viewer_src.exists() and not args.no_inline:
         vs = viewer_src.read_text()
         bundle_json = export_path.read_text()
-        # inject the bundle as a global variable before the script runs
-        inline = vs.replace("<script>",
-                            f"<script>window._embeddedBundle = {bundle_json};</script>\n<script>")
+        # inject the bundle as a global variable before the script runs.
+        # The bundle is untrusted text: it goes in as a JSON-escaped string
+        # literal with every '<' escaped to <, so no '</script>'
+        # sequence can break out of the element, and JSON.parse restores it.
+        import json as _json
+        js_literal = _json.dumps(bundle_json).replace("<", "\\u003c")
+        inline = vs.replace(
+            "<script>",
+            f'<script>window._embeddedBundle = JSON.parse({js_literal});</script>\n<script>')
         inline_path = find_root().parent / "investigation.html"
         inline_path.write_text(inline)
 

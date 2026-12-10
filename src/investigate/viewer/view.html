@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Investigation</title>
+<style>
+:root{
+  --bg:#f8f9fb;--card:#fff;--text:#111827;--muted:#6b7280;
+  --accent:#4338ca;--accent-soft:#eef2ff;
+  --pass:#059669;--pass-bg:#ecfdf5;
+  --fail:#dc2626;--fail-bg:#fef2f2;
+  --warn:#d97706;--warn-bg:#fffbeb;
+  --border:#e5e7eb;--border-focus:#c7d2fe;
+  --radius:10px;
+  --mono:'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --bg:#0f1117;--card:#1a1d27;--text:#f3f4f6;--muted:#9ca3af;
+    --accent:#818cf8;--accent-soft:#1e1b4b;
+    --pass:#34d399;--pass-bg:#052e16;
+    --fail:#f87171;--fail-bg:#450a0a;
+    --warn:#fbbf24;--warn-bg:#451a03;
+    --border:#272b36;--border-focus:#3730a3;
+  }
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,sans-serif;
+  background:var(--bg);color:var(--text);line-height:1.65;
+  max-width:680px;margin:0 auto;-webkit-font-smoothing:antialiased}
+
+.hero{background:var(--card);border-bottom:1px solid var(--border);padding:2.25rem 1.5rem 1.75rem}
+.hero .tag{display:inline-block;font-size:.65rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.1em;color:var(--accent);background:var(--accent-soft);
+  padding:.2rem .6rem;border-radius:4px;margin-bottom:.7rem}
+.hero h1{font-size:1.3rem;font-weight:700;line-height:1.35;margin-bottom:.8rem;letter-spacing:-.01em}
+.hero .meta{font-size:.72rem;color:var(--muted);display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.hero .meta code{font-family:var(--mono);font-size:.68rem;background:var(--bg);padding:.1rem .3rem;border-radius:3px}
+
+.verdict{display:flex;align-items:center;gap:.6rem;padding:.75rem 1.5rem;
+  background:var(--card);border-bottom:1px solid var(--border);font-weight:600;font-size:.88rem}
+.verdict.v-adopt{color:var(--pass)} .verdict.v-reject{color:var(--fail)}
+.verdict.v-conditional{color:var(--warn)} .verdict.v-open{color:var(--muted)}
+.verdict .icon{font-size:1rem}
+
+.content{padding:1.1rem 1.5rem 1.5rem}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  padding:1rem 1.2rem;margin-bottom:.85rem}
+.card h2{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.09em;
+  color:var(--muted);margin-bottom:.5rem;display:flex;align-items:center;gap:.4rem}
+.card h2 .count{background:var(--bg);border-radius:99px;padding:.05rem .4rem;font-size:.62rem;color:var(--muted)}
+
+.badge{display:inline-flex;align-items:center;padding:.15rem .55rem;border-radius:99px;
+  font-size:.68rem;font-weight:600;white-space:nowrap}
+.badge.pass{background:var(--pass-bg);color:var(--pass)}
+.badge.fail{background:var(--fail-bg);color:var(--fail)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.neutral{background:var(--bg);color:var(--muted)}
+.badge.overturned{background:var(--fail-bg);color:#e11d48}
+.badge.upheld{background:var(--pass-bg);color:var(--pass)}
+
+.item{padding:.4rem 0;border-bottom:1px solid var(--border)}
+.item:last-child{border-bottom:none}
+.item .label{font-weight:550;font-size:.85rem}
+.item .detail{font-size:.8rem;color:var(--muted);margin:.1rem 0 0 .25rem}
+
+.finding{display:flex;align-items:baseline;gap:.5rem;padding:.35rem 0;border-bottom:1px solid var(--border)}
+.finding:last-child{border-bottom:none}
+.finding .mark{font-weight:700;min-width:1rem;text-align:center}
+.finding .mark.pass{color:var(--pass)} .finding .mark.fail{color:var(--fail)} .finding .mark.warn{color:var(--warn)}
+.finding .text{font-size:.88rem}
+.finding .text .num{font-family:var(--mono);font-weight:600}
+
+.decision-summary .headline{font-size:1rem;font-weight:700;margin-bottom:.15rem}
+.decision-summary .one-liner{font-size:.85rem;color:var(--text);margin-bottom:.55rem}
+.decision-summary .progress{display:flex;gap:.35rem;flex-wrap:wrap;margin-bottom:.65rem}
+.decision-summary .progress .badge{border:1px solid var(--border)}
+.decision-summary .recommendation{font-size:.85rem;padding:.5rem .65rem;background:var(--bg);border-radius:6px}
+.decision-summary .carried{font-size:.76rem;color:var(--muted);margin-top:.45rem}
+
+.diff{padding:.6rem;border-radius:6px;background:var(--bg);margin:.3rem 0;font-size:.8rem}
+.diff .from{color:var(--fail);text-decoration:line-through;text-decoration-thickness:1px}
+.diff .arrow{color:var(--muted);margin:0 .3rem}
+.diff .to{color:var(--pass);font-weight:550}
+.diff .why{font-size:.75rem;color:var(--muted);margin-top:.25rem}
+
+details{margin-bottom:.85rem}
+details summary{
+  cursor:pointer;font-size:.8rem;font-weight:600;color:var(--accent);
+  padding:.6rem 1rem;background:var(--card);border:1px solid var(--border);
+  border-radius:var(--radius);list-style:none;display:flex;align-items:center;gap:.4rem;
+  user-select:none;
+}
+details summary::before{content:'▸';transition:transform .15s;font-size:.7rem}
+details[open] summary::before{transform:rotate(90deg)}
+details .card{margin-top:.5rem}
+
+.install{background:linear-gradient(135deg,var(--accent-soft),var(--card));
+  border:1.5px solid var(--border-focus);border-radius:var(--radius);padding:1.15rem;margin-bottom:.85rem}
+.install h2{color:var(--accent);font-size:.68rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.09em;margin-bottom:.4rem}
+.install p{font-size:.82rem;color:var(--text);margin-bottom:.4rem}
+.install code{display:block;background:var(--text);color:var(--accent-soft);padding:.5rem .75rem;
+  border-radius:6px;font-size:.76rem;font-family:var(--mono);margin:.3rem 0;
+  white-space:pre-wrap;word-break:break-all}
+.install .meta-line{font-size:.68rem;color:var(--muted);margin-top:.35rem}
+
+.actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.25rem}
+.actions button{padding:.45rem .9rem;border-radius:7px;font-size:.8rem;font-weight:550;
+  cursor:pointer;border:1px solid var(--border);background:var(--card);color:var(--text);
+  transition:border-color .15s;font-family:inherit}
+.actions button:hover{border-color:var(--accent);color:var(--accent)}
+.actions .primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.actions .primary:hover{opacity:.9;color:#fff}
+
+.loading,.error{text-align:center;padding:4rem 1rem;color:var(--muted);font-size:.9rem}
+.error{color:var(--fail)}
+
+@media(max-width:480px){
+  .hero{padding:1.5rem 1rem 1.25rem}
+  .hero h1{font-size:1.05rem}
+  .content{padding:.9rem 1rem}
+  .card{padding:.85rem 1rem}
+}
+</style>
+</head>
+<body>
+<div id="app" class="loading">Loading investigation…</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; };
+const fmt = iso => { try { return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) } catch { return iso } };
+
+function verdictClass(outcome) {
+  if (!outcome) return 'v-open';
+  if (/adopt|advance|ship|win/i.test(outcome) && !/conditional/i.test(outcome)) return 'v-adopt';
+  if (/reject|stop|no.go|abandon|not/i.test(outcome)) return 'v-reject';
+  if (/conditional|inconclusive/i.test(outcome)) return 'v-conditional';
+  return 'v-open';
+}
+function verdictIcon(outcome) {
+  if (!outcome) return '○';
+  if (/adopt|advance|ship/i.test(outcome) && !/conditional/i.test(outcome)) return '●';
+  if (/reject|stop|no.go|abandon|not/i.test(outcome)) return '✕';
+  return '◇';
+}
+
+async function loadBundle() {
+  if (window._embeddedBundle) { render(window._embeddedBundle); return; }
+  const params = new URLSearchParams(location.search);
+  let src = params.get('src'), gist = params.get('gist');
+  if (gist) src = `https://api.github.com/gists/${gist}`;
+  if (!src) { $('#app').innerHTML = '<div class="error">Add ?src=&lt;url&gt; or ?gist=&lt;id&gt;</div>'; return; }
+  try {
+    let data;
+    if (gist) {
+      const g = await (await fetch(src)).json();
+      data = JSON.parse(Object.values(g.files)[0].content);
+    } else {
+      data = await (await fetch(src)).json();
+    }
+    render(data);
+  } catch(e) { $('#app').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+
+function renderEvidenceData(ev) {
+  if (!ev.data) return '';
+  return renderValue(ev.data, 0);
+}
+
+function renderValue(val, depth) {
+  if (depth > 2) return '<span class="detail">…</span>';
+  if (typeof val === 'number') {
+    const fmt = Math.abs(val) < 0.01 && val !== 0 ? val.toExponential(3) :
+      Math.abs(val) > 1000 ? val.toFixed(0) : val.toFixed(4);
+    return '<span class="num">' + fmt + '</span>';
+  }
+  if (typeof val === 'string') return esc(val.slice(0, 40));
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '<span class="detail">[]</span>';
+    if (typeof val[0] === 'object') return renderTable(val);
+    return val.slice(0, 5).map(v => renderValue(v, depth + 1)).join(', ') +
+      (val.length > 5 ? ', …' + (val.length - 5) + ' more' : '');
+  }
+  if (typeof val === 'object' && val !== null) {
+    let html = '';
+    for (const [k, v] of Object.entries(val)) {
+      if (typeof v === 'number') {
+        html += '<div class="finding"><span class="text">' + esc(k) + ': ' + renderValue(v, depth + 1) + '</span></div>';
+      } else if (Array.isArray(v) && v.length > 0 && typeof v[0] === 'object') {
+        html += '<div style="margin:.4rem 0"><span style="font-weight:600;font-size:.78rem;color:var(--accent)">' + esc(k) + ' (' + v.length + ')</span>' + renderTable(v) + '</div>';
+      } else if (typeof v === 'object' && v !== null) {
+        html += '<details style="margin:.3rem 0"><summary style="font-size:.78rem;padding:.3rem .5rem">' + esc(k) + '</summary><div style="padding:.3rem .5rem">' + renderValue(v, depth + 1) + '</div></details>';
+      } else {
+        html += '<div class="finding"><span class="text">' + esc(k) + ': ' + renderValue(v, depth + 1) + '</span></div>';
+      }
+    }
+    return html;
+  }
+  return esc(String(val));
+}
+
+function renderTable(arr) {
+  if (!arr.length || typeof arr[0] !== 'object') return '';
+  const cols = [...new Set(arr.flatMap(o => Object.keys(o)))].slice(0, 8);
+  let html = '<div style="overflow-x:auto"><table style="font-size:.7rem;border-collapse:collapse;width:100%;margin:.25rem 0">';
+  html += '<tr>' + cols.map(c => '<th style="text-align:left;padding:.2rem .35rem;border:1px solid var(--border);color:var(--muted);white-space:nowrap">' + esc(c) + '</th>').join('') + '</tr>';
+  for (const row of arr.slice(0, 10)) {
+    html += '<tr>' + cols.map(c => {
+      const v = row[c];
+      let cell;
+      if (typeof v === 'number') cell = Math.abs(v) < 0.01 && v !== 0 ? v.toExponential(2) : Math.abs(v) > 1000 ? Math.round(v).toString() : v.toFixed(4);
+      else cell = esc(String(v ?? '').slice(0, 32));
+      return '<td style="padding:.12rem .35rem;border:1px solid var(--border);font-family:var(--mono);white-space:nowrap">' + cell + '</td>';
+    }).join('') + '</tr>';
+  }
+  if (arr.length > 10) html += '<tr><td colspan="' + cols.length + '" style="padding:.15rem;text-align:center;color:var(--muted)">… ' + (arr.length - 10) + ' more rows</td></tr>';
+  html += '</table></div>';
+  return html;
+}
+
+function downloadEvidence() {
+  const b = window._bundle;
+  if (!b) return;
+  const blob = new Blob([JSON.stringify(b, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'investigation_bundle.json';
+  a.click();
+}
+
+function render(b) {
+  const preregs = b.preregistrations || [];
+  const prereg = preregs[preregs.length-1]?.doc || {};
+  const prevPrereg = preregs.length > 1 ? preregs[preregs.length-2]?.doc : null;
+  const challenges = b.challenges || [];
+  const hands = b.hands || [];
+  const gathered = b.gathered || [];
+  const skill = b.skill || {};
+  const manifest = b.manifest || {};
+  const close = b.close || {};
+  const evidence = b.evidence || [];
+
+  const outcome = close.outcome || null;
+  const outcomeRow = outcome ? ((prereg.stopping_rule||{}).outcomes||[]).find(o=>o.label===outcome) : null;
+  const vText = outcome ? close.decision || outcomeRow?.decision || outcome : 'In progress';
+  const vClass = verdictClass(outcome);
+  const vIcon = verdictIcon(outcome);
+
+  // Findings: agent-authored presentation records first (sourced, grounded);
+  // close rationale is authored at close time. No prose keyword extraction —
+  // the summary layer renders what the investigation recorded, nothing else.
+  const findings = [];
+  if (close.rationale) {
+    findings.push({mark: 'warn', text: close.rationale, source: 'close record'});
+  }
+  const findingsHtml = findings.length
+    ? findings.map(f => `<div class="finding"><span class="mark ${f.mark}">${f.mark==='pass'?'✓':f.mark==='fail'?'✕':'?'}</span><span class="text">${esc(f.text)}</span></div>`).join('')
+    : '';
+
+  // Limitations
+  const limitsHtml = close.limitations
+    ? close.limitations.split(/[.;\n]/).filter(s=>s.trim().length>5).map(s=>
+        `<div class="finding"><span class="mark warn">!</span><span class="text">${esc(s.trim())}</span></div>`).join('')
+    : (outcome && /conditional|inconclusive/i.test(outcome)
+      ? '<div class="item"><span class="detail">Conditions and limitations not recorded.</span></div>' : '');
+
+  // Challenge before/after
+  let chalDiff = '';
+  if (prevPrereg && preregs.length > 1) {
+    const oldB = prevPrereg.adversarial_baseline || {};
+    const newB = prereg.adversarial_baseline || {};
+    if (oldB.name && newB.name && oldB.name !== newB.name) {
+      chalDiff = `<div class="diff">
+        <span class="from">${esc(oldB.name)}</span><span class="arrow">→</span><span class="to">${esc(newB.name)}</span>
+        <div class="why">Revised after challenge: ${esc((challenges[0]?.doc?.reasoning || 'baseline improved').slice(0,150))}…</div>
+      </div>`;
+    }
+  }
+
+  // Resolve a source reference ("challenge:2", "preregistration:3",
+  // "gathered:3", "evidence:file.json") to the record it names. Presentation
+  // items cite records; position is never identity.
+  const byId = (arr) => Object.fromEntries((arr||[]).map(r => [String(r.id), r]));
+  const chalById = byId(challenges), preregById = byId(b.preregistrations),
+        gatherById = byId(b.gathered);
+  function sourceSnippet(ref) {
+    const [kind, key] = ref.split(':');
+    let text = null;
+    if (kind === 'challenge') {
+      const c = chalById[key]; if (c) text = `verdict: ${c.doc?.verdict}\n\n${(c.doc?.reasoning||'').slice(0,600)}`;
+    } else if (kind === 'preregistration') {
+      const p = preregById[key]; if (p) text = `status: ${p.status}\n\n${JSON.stringify(p.doc?.adversarial_baseline||{}, null, 1).slice(0,600)}`;
+    } else if (kind === 'gathered') {
+      const g = gatherById[key]; if (g) text = `${g.kind}: ${g.ref}\n\n${(g.note||'').slice(0,600)}`;
+    } else if (kind === 'evidence') {
+      const e = (b.evidence||[]).find(x => (x.file||'').includes(key));
+      if (e) text = `sha:${e.sha||'?'} · ${e.embedded?'embedded':'not embedded'}\n\n${JSON.stringify(e.data||{}, null, 1).slice(0,600)}`;
+    }
+    return text;
+  }
+  const sourcesHtml = (refs) => (refs||[]).length
+    ? `<div class="detail" style="margin-top:.15rem"><details><summary style="font-size:.7rem;color:var(--muted);cursor:pointer;padding:0;background:none;border:none">sources: ${refs.map(esc).join(', ')}</summary>${refs.map(r => {
+        const snip = sourceSnippet(r);
+        return snip
+          ? `<div style="margin:.25rem 0;padding:.35rem .5rem;background:var(--bg);border-radius:6px;font-size:.72rem;white-space:pre-wrap"><strong style="color:var(--accent)">${esc(r)}</strong>\n${esc(snip)}</div>`
+          : `<div style="font-size:.72rem;color:var(--muted);padding:.15rem 0">${esc(r)} — record not in bundle</div>`;
+      }).join('')}</details></div>` : '';
+
+  const pres = b.presentation || {};
+  const presChalByRef = Object.fromEntries((pres.challenges||[]).map(c => [c.ref, c]));
+  const chalHtml = challenges.map(c => {
+    const d = c.doc || {};
+    const p = presChalByRef[`challenge:${c.id}`] || {};
+    const title = p.title || `Round ${d._round || c.id}`;
+    return `<div class="item">
+      <span class="badge ${d.verdict==='upheld'?'upheld':'overturned'}">${esc(d.verdict||'?')}</span>
+      ${p.kind ? `<span class="badge neutral">${esc(p.kind)}</span>` : ''}
+      <span class="label" style="font-size:.8rem">${esc(title)}</span>
+      ${p.finding ? `<div class="detail" style="color:var(--text)">${esc(p.finding)}</div>` : ''}
+      ${p.implication ? `<div class="detail"><em>Implication:</em> ${esc(p.implication)}</div>` : ''}
+      ${p.resolution ? `<div class="detail"><em>Resolution:</em> ${esc(p.resolution)}</div>` : ''}
+      ${sourcesHtml(p.sources)}
+      <div class="detail"><details style="margin:.2rem 0"><summary style="font-size:.75rem;color:var(--accent);cursor:pointer">Show full challenge record</summary><div style="padding:.3rem .5rem;font-size:.8rem;color:var(--text)">${esc(d.reasoning||'')}</div></details></div>
+    </div>`;
+  }).join('');
+
+  // Lifecycle from ledger state, not challenge counts: closed > locked(+errata
+  // gate) > locked > drafted
+  const latestPreregStatus = (b.preregistrations||[]).slice(-1)[0]?.status;
+  const openGate = (b.execution_gate || []).filter(g => !g.resolved);
+  const lifecycle = close.outcome ? 'closed'
+    : latestPreregStatus === 'locked' ? (openGate.length ? 'locked-gated' : 'locked')
+    : 'in-design';
+  const lifecycleTag = {
+    'closed': 'Investigation closed',
+    'locked-gated': 'Design locked · execution gated on errata',
+    'locked': 'Design locked · awaiting execution',
+    'in-design': 'In design',
+  }[lifecycle];
+
+  // Recorded spend vs ceiling — absent entries mean nothing recorded, never
+  // zero spent; the presentation layer carries that distinction.
+  const ceiling = Number(prereg?.budget?.max_acquisition_minutes || 0);
+  const recorded = Number(b.recorded_acquisition_minutes || 0);
+  const costLine = ceiling
+    ? `<span>·</span><span>recorded ${recorded}/${ceiling} acq-min</span>` : '';
+
+  const alts = (prereg.alternatives||[]).map(a =>
+    `<div class="item"><span class="label">${esc(a.name)}</span><div class="detail">${esc(a.description)}</div></div>`).join('');
+
+  const ladderStatus = Object.fromEntries((pres.ladder_status||[]).map(s => [s.fidelity, s]));
+  const ladder = (prereg.experiment_ladder||[]).map(l => {
+    const st = ladderStatus[l.fidelity] || {};
+    const mark = st.state === 'done' ? '✓' : st.state === 'not-required' ? '—' : st.blocked_by ? '☐' : '○';
+    const markColor = st.state === 'done' ? 'var(--pass)' : st.blocked_by ? 'var(--warn)' : 'var(--accent)';
+    return `<div class="finding"><span class="mark" style="color:${markColor};font-family:var(--mono);font-size:.75rem">F${esc(l.fidelity)} ${mark}</span><span class="text">${esc(l.description)} <span style="color:var(--muted);font-size:.75rem">(${esc(l.est_cost)})</span>${st.blocked_by ? `<br><span style="color:var(--warn);font-size:.75rem">blocked by: ${esc(st.blocked_by)}</span>` : ''}${st.note ? `<br><span style="color:var(--muted);font-size:.75rem">${esc(st.note)}</span>` : ''}</span></div>`;
+  }).join('');
+
+  const handHtml = hands.map(h => {
+    const p = h.parsed || {};
+    const badge = !p.parse_ok ? '<span class="badge neutral">—</span>' :
+      /\bno.?go\b|reject|stop/i.test(p.phase2||'') ? '<span class="badge fail">NO-GO</span>' :
+      /\bgo\b|advance|adopt/i.test(p.phase2||'') ? '<span class="badge pass">GO</span>' :
+      '<span class="badge warn">mixed</span>';
+    return `<div class="item">
+      <span class="label" style="font-size:.85rem">${esc(h.arm)}</span><span style="margin-left:.4rem">${badge}</span>
+      ${p.phase2 ? `<div class="detail">${esc(p.phase2.slice(0,140))}…</div>` : ''}
+      ${p.executions ? `<div class="detail">${esc(p.executions)} exec · ${esc(p.cost_minutes||'?')} min</div>` : ''}
+    </div>`;
+  }).join('');
+
+  const gatheredHtml = gathered.map(g =>
+    `<div class="item"><span class="badge neutral">${esc(g.kind)}</span> <span class="label" style="font-size:.8rem">${esc(g.ref)}</span></div>`).join('');
+
+  const evidenceHtml = evidence.length
+    ? evidence.map(e => `<div style="margin-bottom:.5rem">
+        <div class="item"><span class="badge pass">evidence</span>
+          <span class="label" style="font-size:.8rem">${esc(e.file||'')}</span>
+          <div class="detail">sha:${esc(e.sha||'?')} · ${e.embedded?'embedded':'not embedded'}</div>
+        </div>
+        ${renderEvidenceData(e)}
+      </div>`).join('')
+    : '<div class="item"><span class="detail">No evidence files ingested.</span></div>';
+
+  // Compact, agent-authored decision handoff. Like all presentation records,
+  // this is rendered verbatim rather than inferred from outcome prose.
+  const decisionSummary = pres.decision_summary;
+  const decisionSummaryHtml = decisionSummary
+    ? `<div class="card decision-summary"><h2>Decision summary</h2>
+        <div class="headline">${esc(decisionSummary.headline || '')}</div>
+        <div class="one-liner">${esc(decisionSummary.one_liner || '')}</div>
+        ${(decisionSummary.progress || []).length
+          ? `<div class="progress">${decisionSummary.progress.map(p =>
+              `<span class="badge ${p.status === 'done' ? 'pass' : 'neutral'}">${p.status === 'done' ? '✓' : '—'} ${esc(p.stage)}</span>`
+            ).join('')}</div>` : ''}
+        ${decisionSummary.recommendation
+          ? `<div class="recommendation"><strong>Recommendation:</strong> ${esc(decisionSummary.recommendation)}</div>` : ''}
+        ${decisionSummary.carried_forward
+          ? `<div class="carried"><strong>Carried forward:</strong> ${esc(decisionSummary.carried_forward)}</div>` : ''}
+      </div>`
+    : '';
+
+  $('#app').innerHTML = `
+    <div class="hero">
+      <div class="tag">${lifecycleTag}</div>
+      <h1>${esc(b.question || 'Untitled')}</h1>
+      <div class="meta">
+        ${manifest.digest ? `<span>digest <code>${esc(manifest.digest.slice(0,12))}</code></span>` : ''}
+        <span>·</span><span>${manifest.prereg_count || preregs.length} preregs</span>
+        <span>·</span><span>${manifest.challenge_count || challenges.length} challenges</span>
+        <span>·</span><span>${evidence.length} evidence</span>
+        ${costLine}
+      </div>
+    </div>
+
+    <div class="verdict ${vClass}">
+      <span class="icon">${vIcon}</span>
+      <span>${esc(vText)}</span>
+    </div>
+
+    <div class="content">
+      ${decisionSummaryHtml}
+      ${findingsHtml
+      ? `<div class="card"><h2>Verdict rationale</h2>${findingsHtml}</div>`
+      : ''}
+      ${(pres.discoveries || []).length
+      ? `<div class="card"><h2>${close.outcome ? 'Key findings' : 'What the design review uncovered'}</h2>
+          ${pres.discoveries.map(d =>
+            `<div class="finding"><span class="mark" style="color:var(--warn)">!</span><span class="text"><strong>${esc(d.title)}</strong><br><span style="color:var(--text);font-size:.82rem">${esc(d.finding||'')}</span>${d.implication ? `<br><span style="color:var(--muted);font-size:.8rem"><em>So:</em> ${esc(d.implication)}</span>` : ''}</span></div>
+            <div style="margin:-.2rem 0 .1rem 1.5rem">${sourcesHtml(d.sources)}</div>`
+          ).join('')}
+        </div>`
+      : (findingsHtml ? '' : `<div class="card"><h2>Investigation plan</h2>
+          <div class="finding"><span class="mark" style="color:var(--accent)">◎</span><span class="text">Pre-registered · awaiting execution</span></div>
+        </div>`)}
+      ${limitsHtml ? `<div class="card"><h2>Conditions & limitations</h2>${limitsHtml}</div>` : ''}
+      ${evidence.length ? `<div class="card"><h2>Evidence files</h2>${evidenceHtml}</div>` : ''}
+
+      
+
+      ${((pres.reused_knowledge || []).length)
+        ? `<div class="card"><h2>Knowledge reused</h2>${pres.reused_knowledge.map(r =>
+      `<div class="item"><span class="label" style="font-size:.85rem">${esc(r.learned)}</span><div class="detail">→ ${esc(r.applied)} <span style="opacity:.6">(from ${esc(r.source || '')})</span></div>${r.data && r.data.rows ? renderTable(r.data.rows.map(row => Object.fromEntries(r.data.columns.map((c, i) => [c, row[i]])))) : ''}${sourcesHtml(r.refs)}</div>`
+    ).join('')}</div>` : ''}
+
+      ${(b.execution_gate || []).length
+      ? `<div class="card"><h2>${openGate.length ? 'Outstanding before execution' : 'Execution conditions'}<span class="count">${openGate.length ? openGate.length + ' open' : 'all resolved'}</span></h2>
+          ${(b.execution_gate || []).map(g =>
+            `<div class="finding"><span class="mark" style="color:${g.resolved ? 'var(--pass)' : 'var(--warn)'}">${g.resolved ? '✓' : '☐'}</span><span class="text" style="font-size:.82rem${g.resolved ? ';opacity:.55;text-decoration:line-through' : ''}">${esc(g.text)}${g.source ? ` <span style="opacity:.5;font-size:.72rem">(${esc(g.source)})</span>` : ''}</span></div>`
+          ).join('')}
+        </div>`
+      : ''}
+
+      ${pres.next_experiment
+      ? `<div class="card"><h2>Next experiment</h2>
+          <div class="finding"><span class="mark" style="color:var(--accent)">→</span><span class="text"><strong>${esc(pres.next_experiment.title || `Ladder rung ${pres.next_experiment.rung}`)}</strong><br><span style="color:var(--muted);font-size:.8rem">${esc(pres.next_experiment.precondition || '')}</span>${pres.next_experiment.est_cost ? `<br><span style="color:var(--muted);font-size:.75rem">${esc(pres.next_experiment.est_cost)}</span>` : ''}</span></div>
+        </div>`
+      : ''}
+
+      <details><summary>How we investigated</summary>
+        <div class="card"><h2>Alternatives</h2>${alts}</div>
+        ${chalDiff ? `<div class="card"><h2>Baseline revision</h2>${chalDiff}</div>` : ''}
+        ${chalHtml ? `<div class="card"><h2>Challenge history</h2>${chalHtml}</div>` : ''}
+        ${ladder ? `<div class="card"><h2>Experiment ladder</h2>${ladder}</div>` : ''}
+        ${handHtml ? `<div class="card"><h2>Hands</h2>${handHtml}</div>` : ''}
+        ${gatheredHtml ? `<div class="card"><h2>Sources</h2>${gatheredHtml}</div>` : ''}
+      </details>
+
+      ${skill.name ? `<div class="install">
+        <h2>Continue this investigation</h2>
+        <p>Import this bundle and pick up the open questions:</p>
+        <code>${esc(skill.install)}</code>
+        <p>Then: <code style="display:inline;background:var(--text);color:var(--accent-soft);padding:.15rem .4rem;border-radius:4px;font-size:.76rem">/investigate continue from ${esc(manifest.digest?.slice(0,8) || 'this bundle')}</code></p>
+        <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
+      </div>` : ''}
+
+      <div class="actions">
+        <button onclick="downloadEvidence()" class="primary">${close?.outcome ? 'Download bundle' : 'Download investigation'}</button>
+        ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
+      </div>
+    </div>
+  `;
+
+  window._bundle = b;
+  window._srcUrl = new URLSearchParams(location.search).get('src') || '';
+  $('#app').classList.remove('loading');
+}
+
+function copyUrl() { navigator.clipboard.writeText(window._srcUrl).then(()=>alert('URL copied')); }
+function copyInstall() {
+  const s = window._bundle?.skill;
+  if (!s) return;
+  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke).then(()=>alert('Copied'));
+}
+
+loadBundle();
+</script>
+</body>
+</html>
