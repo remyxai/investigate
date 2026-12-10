@@ -19,7 +19,7 @@ _SECRET_ASSIGNMENT = re.compile(
 )
 _SECRET_VALUE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
-    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
+    r"sk[-_][A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
 )
 _ABSOLUTE_PATH = re.compile(
     r"(?<![A-Za-z0-9_.-])/(?:home|Users|tmp|var|etc|opt|root)/[^\s,;)]*"

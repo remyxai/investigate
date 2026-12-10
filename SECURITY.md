@@ -25,16 +25,22 @@ Mitigation status legend: **tested** = exercised by an automated check;
 ## Status: public alpha
 
 The repository history has been audited (credentials, customer names,
-internal references) before becoming public. Automated fixtures now cover the
+internal references) before becoming public. Automated fixtures cover the
 viewer embedding boundary (hostile `</script>` payload containment and
-bundle recovery, unit + CI) and the local-only share default. Still
-outstanding for later releases:
+bundle recovery), the local-only share default, tampered-manifest refusal,
+hostile import paths, redaction shapes (assignment, token, path, control
+characters — the fixture suite caught and fixed an `sk_`-underscore gap),
+and manifest-absent import disclosure (accepted, with the unverified-contents
+warning never silent).
 
-- Security fixtures for the remaining implemented mitigations (hostile
-  import paths and tampered manifests are covered; manifest-absent bundles,
-  redaction edge cases, and stale-binding surfacing need dedicated negative
-  fixtures).
-- Third-party dependency and supply-chain policy.
+## Supply chain
+
+- Runtime dependencies: **none** (the CLI is stdlib-only; PyYAML is
+  test-only, as is pytest).
+- The wheel built by CI installs from this repository's locked source; no
+  post-install scripts, no network calls at runtime.
+- The viewer is a self-contained static HTML file shipped as package data;
+  it loads no external resources.
 
 ## Reporting
 
