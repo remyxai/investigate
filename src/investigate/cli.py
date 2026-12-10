@@ -1154,7 +1154,19 @@ def cmd_share(args) -> int:
         return 0
     gist_url = gh.stdout.strip().splitlines()[-1]
     gist_id = gist_url.rstrip("/").split("/")[-1]
-    raw_url = f"https://gist.githubusercontent.com/user/{gist_id}/raw/investigation_bundle.json"
+    # The raw URL needs the owning username; ask the API for the true
+    # per-file raw_url instead of guessing a placeholder path.
+    raw_url = None
+    detail = sp.run(["gh", "api", f"gists/{gist_id}"], capture_output=True,
+                    text=True, env={k: v for k, v in os.environ.items()})
+    if detail.returncode == 0:
+        try:
+            raw_url = json.loads(detail.stdout)["files"] \
+                ["investigation_bundle.json"]["raw_url"]
+        except (json.JSONDecodeError, KeyError):
+            raw_url = None
+    if not raw_url:
+        raw_url = f"{gist_url}#file-investigation_bundle-json"
     viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
     _print_json({
         "record_type": "share",
