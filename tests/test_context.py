@@ -1,0 +1,504 @@
+"""Continuation context: deterministic, safe, and bound to current state."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+from investigate.ledger import Ledger
+
+
+def run(*argv, cwd):
+    return subprocess.run(
+        [sys.executable, "-m", "investigate.cli", *argv],
+        cwd=str(cwd), capture_output=True, text=True,
+    )
+
+
+def prereg(question="Should we ship X?"):
+    return {
+        "question": question,
+        "alternatives": [
+            {"name": "ship", "description": "proposed change"},
+            {"name": "hold", "description": "configured incumbent"},
+        ],
+        "adversarial_baseline": {
+            "name": "configured incumbent",
+            "description": "the incumbent, properly tuned",
+            "why_strongest": "already tuned",
+            "rejected_candidates": [
+                {"name": "naive", "why_rejected": "strictly weaker"}
+            ],
+        },
+        "critical_unknowns": ["paired effect under contamination"],
+        "experiment_ladder": [
+            {"fidelity": 0, "description": "read code", "est_cost": "5m"},
+            {"fidelity": 1, "description": "mechanism probe", "est_cost": "15m"},
+            {"fidelity": 2, "description": "training comparison", "est_cost": "45m"},
+        ],
+        "budget": {"max_acquisition_minutes": 60, "max_wall_hours": 2},
+        "stopping_rule": {"outcomes": [
+            {"label": "adopt", "decision": "ship X"},
+            {"label": "reject", "decision": "keep incumbent"},
+            {"label": "inconclusive", "decision": "route to owner"},
+        ]},
+    }
+
+
+def submit_challenge(tmp_path, name, doc):
+    """Submit a challenge bound to the design the challenger reviewed."""
+    rendered = run("challenge", "--render-prompt", cwd=tmp_path)
+    assert rendered.returncode == 0, rendered.stderr
+    binding = json.loads(rendered.stdout)["review_binding"]
+    doc = {**doc, "_review_binding": binding}
+    (tmp_path / name).write_text(json.dumps(doc))
+    assert run("challenge", "--submit", name, cwd=tmp_path).returncode == 0
+
+
+def init_with_prereg(tmp_path, *, lock=False):
+    assert run("init", "Should we ship X?", cwd=tmp_path).returncode == 0
+    (tmp_path / "prereg.json").write_text(json.dumps(prereg()))
+    assert run("decide", "--submit", "prereg.json", cwd=tmp_path).returncode == 0
+    if lock:
+        submit_challenge(tmp_path, "challenge.json", {
+            "verdict": "upheld", "reasoning": "no stronger composition",
+        })
+        assert run("decide", "--lock", cwd=tmp_path).returncode == 0
+    return tmp_path
+
+
+def context(cwd):
+    result = run("context", cwd=cwd)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+class TestLifecycleAndBinding:
+    def test_lifecycle_uses_current_bound_records(self, tmp_path):
+        assert run("init", "Q?", cwd=tmp_path).returncode == 0
+        assert context(tmp_path)["lifecycle"]["state"] == "gathering"
+
+        (tmp_path / "p.json").write_text(json.dumps(prereg("Q?")))
+        assert run("decide", "--submit", "p.json", cwd=tmp_path).returncode == 0
+        assert context(tmp_path)["lifecycle"]["state"] == "designing"
+
+        submit_challenge(tmp_path, "c.json", {
+            "verdict": "overturned", "reasoning": "a stronger composition exists",
+        })
+        assert context(tmp_path)["lifecycle"]["state"] == "redesign_required"
+
+        submit_challenge(tmp_path, "c.json", {
+            "verdict": "upheld", "reasoning": "the composition was added",
+        })
+        assert run("decide", "--lock", cwd=tmp_path).returncode == 0
+        ready = context(tmp_path)
+        assert ready["lifecycle"] == {
+            "blocker": None, "cleared_to_dispatch": True,
+            "state": "ready_to_execute",
+        }
+        assert ready["investigation"]["challenge_binding"] == "explicit"
+
+        assert run("gate", "--add", "apply erratum", cwd=tmp_path).returncode == 0
+        gated = context(tmp_path)
+        assert gated["lifecycle"]["state"] == "locked_gated"
+        assert "open gate" in gated["lifecycle"]["blocker"]
+        assert run("gate", "--resolve", "1", cwd=tmp_path).returncode == 0
+
+        assert run("run", "--", sys.executable, "-c", "print('ok')",
+                   cwd=tmp_path).returncode == 0
+        assert context(tmp_path)["lifecycle"]["state"] == "investigating"
+
+        assert run("close", "--outcome", "reject", "--rationale",
+                   "probe rejected the addition", "--limitations",
+                   "probe fidelity only", cwd=tmp_path).returncode == 0
+        closed = context(tmp_path)
+        assert closed["lifecycle"]["state"] == "closed"
+        assert closed["current_decision"]["decision"] == "keep incumbent"
+        assert closed["current_decision"]["binding"] == "explicit"
+        dispatch = run("dispatch", "--arm", "none", "--dry-run", cwd=tmp_path)
+        assert dispatch.returncode == 3
+        assert "closed under 'reject'" in dispatch.stderr
+
+    def test_old_challenge_cannot_authorize_revised_prereg(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        revised = prereg("Should we ship revised X?")
+        revised["_amendment_note"] = "new mechanism"
+        (tmp_path / "revised.json").write_text(json.dumps(revised))
+        assert run("decide", "--submit", "revised.json",
+                   "--amendment-note", "new mechanism", cwd=tmp_path).returncode == 0
+
+        projected = context(tmp_path)
+        assert projected["investigation"]["active_challenge"] is None
+        assert projected["lifecycle"]["state"] == "designing"
+        lock = run("decide", "--lock", cwd=tmp_path)
+        assert lock.returncode == 3
+        assert "not challenged" in lock.stderr
+
+    def test_legacy_records_are_used_with_explicit_warning(self, tmp_path):
+        init_with_prereg(tmp_path)
+        ledger = Ledger(tmp_path / ".investigate")
+        ledger.challenge_submit({"verdict": "upheld", "reasoning": "legacy"})
+        ledger.prereg_lock(1)
+        ledger.entry_add("close", 0.0, notes=json.dumps({
+            "outcome": "reject", "decision": "keep incumbent",
+        }))
+        projected = context(tmp_path)
+        assert projected["current_decision"]["binding"] == "legacy_inferred"
+        kinds = [gap["kind"] for gap in projected["validation_gaps"]]
+        assert kinds.count("legacy_binding") >= 2
+
+    def test_close_supersession_uses_stable_reference(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        first = json.loads(run("close", "--outcome", "reject",
+                               cwd=tmp_path).stdout)
+        second = json.loads(run("close", "--outcome", "inconclusive",
+                                cwd=tmp_path).stdout)
+        ledger = Ledger(tmp_path / ".investigate")
+        old = json.loads(ledger.entry_get(first["id"])["notes"])
+        assert old["superseded_by"] == f"close:{second['id']}"
+        assert context(tmp_path)["current_decision"]["outcome"] == "inconclusive"
+
+
+class TestFormatsAndFiles:
+    def test_json_yaml_and_markdown_share_one_projection(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        json_run = run("context", cwd=tmp_path)
+        yaml_run = run("context", "--format", "yaml", cwd=tmp_path)
+        markdown_run = run("context", "--format", "markdown", cwd=tmp_path)
+        assert json_run.returncode == yaml_run.returncode == markdown_run.returncode == 0
+        model = json.loads(json_run.stdout)
+        assert yaml.safe_load(yaml_run.stdout) == model
+        assert model["source"]["digest"] in markdown_run.stdout.splitlines()[0]
+        assert model["investigation"]["question"] in markdown_run.stdout
+        assert "arms=0" in markdown_run.stdout
+        assert "exhausted=False" in markdown_run.stdout
+
+    def test_repeated_reads_are_byte_stable_and_do_not_mutate_ledger(self,
+                                                                     tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        first = run("context", cwd=tmp_path)
+        db = tmp_path / ".investigate" / "ledger.db"
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        second = run("context", cwd=tmp_path)
+        after = hashlib.sha256(db.read_bytes()).hexdigest()
+        assert first.stdout == second.stdout
+        assert before == after
+
+    def test_static_export_is_atomic_and_refuses_overwrite(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        written = run("context", "--format", "markdown", "--out", "HANDOFF.md",
+                      cwd=tmp_path)
+        assert written.returncode == 0
+        assert json.loads(written.stdout)["path"] == "HANDOFF.md"
+        handoff = (tmp_path / "HANDOFF.md").read_text()
+        assert handoff.startswith("<!-- investigate-context/v1")
+        assert not list(tmp_path.glob(".HANDOFF.md.*"))
+
+        refused = run("context", "--format", "markdown", "--out", "HANDOFF.md",
+                      cwd=tmp_path)
+        assert refused.returncode == 3
+        assert (tmp_path / "HANDOFF.md").read_text() == handoff
+        forced = run("context", "--format", "markdown", "--out", "HANDOFF.md",
+                     "--force", cwd=tmp_path)
+        assert forced.returncode == 0
+
+    def test_nested_invocation_finds_root(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        nested = tmp_path / "a" / "b"
+        nested.mkdir(parents=True)
+        assert context(nested)["investigation"]["active_preregistration"] == \
+            "preregistration:1"
+
+
+class TestProjectionContent:
+    def test_active_evidence_supersession_and_missing_body(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        evidence = tmp_path / "results.json"
+        evidence.write_text(json.dumps({"version": 1, "secret_body": "BODY_CANARY"}))
+        first = json.loads(run("ingest", "results.json", cwd=tmp_path).stdout)
+        evidence.write_text(json.dumps({"version": 2, "secret_body": "BODY_CANARY"}))
+        second = json.loads(run("ingest", "results.json", cwd=tmp_path).stdout)
+        evidence.unlink()
+
+        result = run("context", cwd=tmp_path)
+        assert result.returncode == 0
+        assert "BODY_CANARY" not in result.stdout
+        projected = json.loads(result.stdout)
+        assert [e["ref"] for e in projected["active_evidence"]] == [
+            f"evidence:{second['entry']}"
+        ]
+        assert f"evidence:{first['entry']}" not in projected["read_first"]
+
+    def test_presentation_drives_grounded_findings_and_not_executed(self,
+                                                                    tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        presentation = {
+            "discoveries": [{
+                "title": "Probe result",
+                "finding": "X lost by -0.0320 in the sparse cell",
+                "implication": "Do not repeat the training ladder",
+                "kind": "factual_finding",
+                "sources": ["evidence:results.json", "preregistration:1"],
+            }],
+            "reused_knowledge": [{
+                "learned": "Short-run rankings invert",
+                "applied": "Tune at the evaluation horizon",
+                "source": "historical sweep",
+                "refs": ["gathered:1"],
+            }],
+            "ladder_status": [
+                {"fidelity": 0, "state": "done"},
+                {"fidelity": 1, "state": "done"},
+                {"fidelity": 2, "state": "not-required",
+                 "note": "R3 resolved at probe cost"},
+            ],
+            "decision_summary": {
+                "headline": "No advantage at probe fidelity",
+                "one_liner": "Simpler defenses won",
+                "recommendation": "Do not claim complementarity",
+            },
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        projected = context(tmp_path)
+        assert projected["reusable_findings"][0]["finding"].startswith("X lost")
+        assert projected["not_executed"] == [{
+            "description": "training comparison",
+            "est_cost": "45m",
+            "fidelity": 2,
+            "note": "R3 resolved at probe cost",
+            "state": "not-required",
+        }]
+        assert projected["presentation_summary"]["headline"] == \
+            "No advantage at probe fidelity"
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "R3 resolved at probe cost" in markdown
+
+    def test_close_limitations_are_validation_gaps(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        run("close", "--outcome", "reject", "--limitations",
+            "Tuned ROOT remains unmeasured", cwd=tmp_path)
+        projected = context(tmp_path)
+        assert any(gap["kind"] == "close_limitation" and
+                   "Tuned ROOT" in gap["summary"]
+                   for gap in projected["validation_gaps"])
+
+    def test_stable_ref_is_allowlisted(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        allowed = run("context", "--ref", "challenge:1", cwd=tmp_path)
+        assert allowed.returncode == 0
+        record = json.loads(allowed.stdout)["record"]
+        assert record["verdict"] == "upheld"
+        assert record["_prereg_ref"] == "preregistration:1"
+
+        omitted = json.loads(run("context", "--ref", "direct_execution:1",
+                                 cwd=tmp_path).stdout)
+        assert omitted["omitted"] is True
+        assert "high-risk" in omitted["reason"]
+
+    def test_security_boundary_redacts_and_escapes(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        ledger = Ledger(tmp_path / ".investigate")
+        ledger.hand_record("d", "arm", "PROMPT_CANARY", "RAW_CANARY",
+                           {"parsed": "PARSED_CANARY"}, 1.0)
+        ledger.entry_add("direct_execution", 0.1, notes=json.dumps({
+            "argv": ["ARGV_CANARY"], "stdout_tail": "STDOUT_CANARY",
+        }))
+        ledger.entry_add("receipt", 0.0, notes=json.dumps({
+            "path": "/home/alice/private/RECEIPT_CANARY",
+        }))
+        evidence = tmp_path / "safe.json"
+        evidence.write_text(json.dumps({"body": "EVIDENCE_BODY_CANARY"}))
+        run("ingest", "safe.json", "--provenance",
+            "api_key=SECRET_CANARY <script>alert(1)</script> # injected",
+            cwd=tmp_path)
+
+        projected = run("context", cwd=tmp_path).stdout
+        for canary in ("PROMPT_CANARY", "RAW_CANARY", "PARSED_CANARY",
+                       "ARGV_CANARY", "STDOUT_CANARY", "RECEIPT_CANARY",
+                       "EVIDENCE_BODY_CANARY", "SECRET_CANARY"):
+            assert canary not in projected
+        assert "[REDACTED]" in projected
+
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "<script>" not in markdown
+        assert "\n# injected" not in markdown
+        assert "&lt;script&gt;" in markdown
+
+
+class TestImportPortability:
+    def test_context_digest_survives_export_import(self, tmp_path):
+        source = tmp_path / "source"
+        source.mkdir()
+        init_with_prereg(source, lock=True)
+        payload = source / "results.json"
+        payload.write_text(json.dumps({"observations": [{"seed": 0, "value": 1.5}]}))
+        assert run("ingest", "results.json", cwd=source).returncode == 0
+        assert run("close", "--outcome", "reject", "--rationale", "probe loss",
+                   cwd=source).returncode == 0
+        original = context(source)
+        assert run("export", cwd=source).returncode == 0
+
+        destination = tmp_path / "destination"
+        destination.mkdir()
+        imported = run("import", str(source / "investigation_bundle.json"),
+                       cwd=destination)
+        assert imported.returncode == 0, imported.stderr
+        continued = context(destination)
+        assert continued["source"]["digest"] == original["source"]["digest"]
+        assert continued["current_decision"] == original["current_decision"]
+        assert continued["active_evidence"] == original["active_evidence"]
+        assert "/home/" not in json.dumps(continued)
+
+    def test_authoritative_change_updates_digest(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        before = context(tmp_path)["source"]["digest"]
+        assert run("gate", "--add", "new precondition", cwd=tmp_path).returncode == 0
+        after = context(tmp_path)["source"]["digest"]
+        assert before != after
+
+
+class TestIntegrityBindings:
+    """Regression tests for the PR-2 review findings."""
+
+    def test_challenge_submission_requires_binding_to_the_reviewed_design(self,
+                                                                         tmp_path):
+        init_with_prereg(tmp_path)
+        doc = {"verdict": "upheld", "reasoning": "r"}
+        (tmp_path / "c.json").write_text(json.dumps(doc))
+        refused = run("challenge", "--submit", "c.json", cwd=tmp_path)
+        assert refused.returncode == 3
+        assert "binding mismatch" in refused.stderr
+        assert context(tmp_path)["investigation"]["active_challenge"] is None
+
+        # A binding minted against design v1 must not certify a review of v2.
+        stale_binding = json.loads(
+            run("challenge", "--render-prompt", cwd=tmp_path).stdout
+        )["review_binding"]
+        (tmp_path / "p2.json").write_text(json.dumps(prereg("Revised question?")))
+        assert run("decide", "--submit", "p2.json", cwd=tmp_path).returncode == 0
+        (tmp_path / "stale.json").write_text(json.dumps(
+            {**doc, "_review_binding": stale_binding}))
+        stale = run("challenge", "--submit", "stale.json", cwd=tmp_path)
+        assert stale.returncode == 3 and "binding mismatch" in stale.stderr
+
+        submit_challenge(tmp_path, "fresh.json", doc)
+        projected = context(tmp_path)
+        assert projected["investigation"]["active_challenge"] == "challenge:1"
+        assert projected["investigation"]["challenge_binding"] == "explicit"
+
+    def test_citations_are_classified_and_partial_grounding_is_flagged(self,
+                                                                      tmp_path):
+        from investigate import context as C
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 1}))
+        first = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        second = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+
+        presentation = {
+            "discoveries": [
+                {"title": "Canonical", "finding": "filename cited",
+                 "kind": "factual_finding",
+                 "sources": ["evidence:probe.json", "preregistration:1"]},
+                {"title": "Partial", "finding": "one valid one missing",
+                 "kind": "factual_finding",
+                 "sources": [f"evidence:{second['entry']}",
+                             "evidence:ghost.json"]},
+            ],
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        projected = context(tmp_path)
+        findings = {f["title"]: f for f in projected["reusable_findings"]}
+        assert findings["Canonical"]["sources"][0] == f"evidence:{second['entry']}"
+        partial = findings["Partial"]
+        assert partial["flagged"] == "partial_citations"
+        assert partial["invalid_sources"] == ["evidence:ghost.json"]
+        assert f"evidence:{first['entry']}" not in partial["sources"]
+        assert any(gap["kind"] == "ungrounded_presentation_item"
+                   and "ghost" in gap["summary"]
+                   for gap in projected["validation_gaps"])
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "partial citations" in markdown
+
+        historical = json.loads(run("context", "--ref",
+                                    f"evidence:{first['entry']}",
+                                    cwd=tmp_path).stdout)["record"]
+        assert historical["superseded"] is True
+
+        led = Ledger(tmp_path / ".investigate")
+        led.entry_add("evidence", 0.0, decision="", arm="A",
+                      notes=json.dumps({"file": "probe.json", "sha": "a"}))
+        led.db.commit()
+        assert C.classify_source(led, "evidence:probe.json")["status"] == "ambiguous"
+
+    def test_presentation_goes_stale_after_a_revised_close(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        assert run("close", "--outcome", "reject", cwd=tmp_path).returncode == 0
+        presentation = {
+            "discoveries": [{"title": "Probe", "finding": "X lost",
+                             "kind": "factual_finding",
+                             "sources": ["preregistration:1"]}],
+            "decision_summary": {"headline": "H"},
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        stored = json.loads(
+            Ledger(tmp_path / ".investigate").meta("presentation"))
+        assert stored["_close_ref"] == "close:1"
+        assert context(tmp_path)["investigation"]["presentation_binding"] == "explicit"
+
+        assert run("close", "--outcome", "inconclusive",
+                   cwd=tmp_path).returncode == 0
+        projected = context(tmp_path)
+        assert projected["investigation"]["presentation_binding"] == "stale_close"
+        assert projected["presentation_summary"] is None
+        assert any(gap["kind"] == "stale_close_presentation"
+                   for gap in projected["validation_gaps"])
+
+    def test_presentation_goes_stale_after_corrected_evidence(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 1}))
+        ingested = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+        presentation = {
+            "discoveries": [{"title": "Probe", "finding": "X lost",
+                             "kind": "factual_finding",
+                             "sources": ["evidence:probe.json"]}],
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        stored = json.loads(
+            Ledger(tmp_path / ".investigate").meta("presentation"))
+        assert stored["_evidence_binding"] == {
+            f"evidence:{ingested['entry']}": ingested["sha"]}
+
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        run("ingest", "probe.json", cwd=tmp_path)
+        projected = context(tmp_path)
+        assert projected["investigation"]["presentation_binding"] == "stale_evidence"
+        assert projected["reusable_findings"] == []
+        assert any(gap["kind"] == "stale_evidence_presentation"
+                   for gap in projected["validation_gaps"])
+
+    def test_missing_evidence_file_is_recorded_but_marked_unavailable(self,
+                                                                      tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "results.json").write_text(json.dumps({"v": 1}))
+        ingested = json.loads(run("ingest", "results.json", cwd=tmp_path).stdout)
+        assert context(tmp_path)["active_evidence"][0]["available"] is True
+
+        (tmp_path / "results.json").unlink()
+        after = context(tmp_path)["active_evidence"]
+        assert [e["ref"] for e in after] == [f"evidence:{ingested['entry']}"]
+        assert after[0]["available"] is False
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "file not present" in markdown

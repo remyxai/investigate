@@ -125,9 +125,17 @@ class Ledger:
         self.db.commit()
         return cur.lastrowid
 
+    def preregs(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM prereg ORDER BY id")]
+
     def prereg_latest(self) -> Optional[dict]:
+        rows = self.preregs()
+        return rows[-1] if rows else None
+
+    def prereg_get(self, prereg_id: int) -> Optional[dict]:
         row = self.db.execute(
-            "SELECT * FROM prereg ORDER BY id DESC LIMIT 1").fetchone()
+            "SELECT * FROM prereg WHERE id=?", (prereg_id,)).fetchone()
         return dict(row) if row else None
 
     def prereg_lock(self, prereg_id: int) -> None:
@@ -143,9 +151,17 @@ class Ledger:
         self.db.commit()
         return cur.lastrowid
 
+    def challenges(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM challenges ORDER BY id")]
+
     def challenge_latest(self) -> Optional[dict]:
+        rows = self.challenges()
+        return rows[-1] if rows else None
+
+    def challenge_get(self, challenge_id: int) -> Optional[dict]:
         row = self.db.execute(
-            "SELECT * FROM challenges ORDER BY id DESC LIMIT 1").fetchone()
+            "SELECT * FROM challenges WHERE id=?", (challenge_id,)).fetchone()
         return dict(row) if row else None
 
     # -- arms -----------------------------------------------------------
@@ -189,3 +205,38 @@ class Ledger:
     def entries(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM entries ORDER BY id")]
+
+    def entry_get(self, entry_id: int) -> Optional[dict]:
+        row = self.db.execute(
+            "SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+        return dict(row) if row else None
+
+    def close_add(self, data: dict) -> int:
+        """Append a close and supersede active closes for the same pre-reg."""
+        prereg_ref = data.get("prereg_ref")
+        with self.db:
+            rows = self.db.execute(
+                "SELECT id, notes FROM entries WHERE kind='close' ORDER BY id"
+            ).fetchall()
+            pending = []
+            for row in rows:
+                try:
+                    prior = json.loads(row["notes"] or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if prior.get("superseded_by"):
+                    continue
+                if prior.get("prereg_ref") not in (None, prereg_ref):
+                    continue
+                pending.append((row["id"], prior))
+            cur = self.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "close", 0.0, json.dumps(data), utc_now()))
+            close_id = cur.lastrowid
+            for prior_id, prior in pending:
+                prior["superseded_by"] = f"close:{close_id}"
+                self.db.execute(
+                    "UPDATE entries SET notes=? WHERE id=?",
+                    (json.dumps(prior), prior_id))
+        return close_id

@@ -41,6 +41,23 @@ EVIDENCE   Reproduction commands below.
 
 Full method in [`skills/investigate/SKILL.md`](skills/investigate/SKILL.md) and seven method cards in [`skills/investigate/methods/`](skills/investigate/methods/).
 
+## Continue an investigation
+
+Give a fresh agent the current decision, active evidence, unresolved gaps, work
+not executed, and the order in which to inspect the full history:
+
+```bash
+investigate context                         # deterministic JSON
+investigate context --format yaml           # equivalent structured context
+investigate context --format markdown --out HANDOFF.md
+investigate context --ref close:12           # safe detail on demand
+```
+
+`HANDOFF.md` is generated from the ledger, not authoritative state of its own.
+Its first line carries the source digest; regenerate it after the investigation
+changes. Context output is metadata-only: evidence bodies, model transcripts,
+commands, stdout, absolute paths, and credentials are omitted.
+
 ## Share what you learn
 
 ```bash

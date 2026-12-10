@@ -168,8 +168,11 @@ class TestDogfood2Fixes:
                 {"label": "inconclusive", "decision": "b"}]}}
         (tmp_path / "p.json").write_text(j.dumps(doc))
         run(["decide", "--submit", "p.json"])
+        binding = j.loads(run(["challenge", "--render-prompt"]).stdout
+                          )["review_binding"]
         (tmp_path / "c.json").write_text(j.dumps(
-            {"verdict": "upheld", "reasoning": "r"}))
+            {"verdict": "upheld", "reasoning": "r",
+             "_review_binding": binding}))
         run(["challenge", "--submit", "c.json"])
         run(["decide", "--lock"])
         run(["arm", "A"])

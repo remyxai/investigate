@@ -90,14 +90,25 @@ Produce a JSON object with EXACTLY these keys:
 Output only the JSON."""
 
 
-def build_challenge_prompt(prereg_doc: dict) -> str:
+def build_challenge_prompt(prereg_doc: dict, prereg_id: int = None,
+                           prereg_digest: str = None) -> str:
     ab = prereg_doc.get("adversarial_baseline", {})
+    binding_block = ""
+    if prereg_id is not None and prereg_digest:
+        binding_block = f"""
+PRE-REGISTRATION UNDER REVIEW: preregistration:{prereg_id}
+sha256: {prereg_digest}
+You MUST echo this binding exactly in your JSON as "_review_binding":
+{{"id": {prereg_id}, "sha256": "{prereg_digest}"}}
+If the pre-registration you were shown differs from this binding, stop and
+report the mismatch instead of reviewing.
+"""
     return f"""You are an adversarial challenger. Your ONLY job: determine whether the
 proposed adversarial baseline is really the STRONGEST SIMPLER alternative to
 the design under investigation — or whether a stronger one (especially a
 COMPOSITION of pieces already available: better prompts, fresh reviewers,
 existing caches, tuned incumbents) should replace it.
-
+{binding_block}
 DESIGN QUESTION: {prereg_doc.get('question','')}
 PROPOSED BASELINE: {ab.get('name','')} — {ab.get('description','')}
 CLAIMED WHY STREST: {ab.get('why_strongest','')}
@@ -107,8 +118,9 @@ Ask: could a composition of the pieces we already have beat this? Is the
 incumbent compared in its properly tuned form? Is any rejection lazy?
 
 Return a JSON object with EXACTLY: "verdict" ("upheld"|"overturned"),
-"reasoning", "strongest_alternative" (the name you would field), and
-"composition_question" (the specific composition you checked). Output only JSON."""
+"reasoning", "strongest_alternative" (the name you would field),
+"composition_question" (the specific composition you checked), and
+"_review_binding" (copy the binding block above verbatim). Output only JSON."""
 
 
 def run_agent(prompt: str, cwd: Path, timeout: int = 3600) -> tuple[str, float]:
