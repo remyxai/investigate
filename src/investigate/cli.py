@@ -1125,7 +1125,15 @@ def cmd_share(args) -> int:
         inline_path = find_root().parent / "investigation.html"
         inline_path.write_text(inline)
 
-    # create gist
+    # Local by default: sharing never uploads unless explicitly requested.
+    if not getattr(args, "publish_gist", False):
+        _print_json({"record_type": "share", "mode": "local",
+                     "inline_html": str(find_root().parent / "investigation.html"),
+                     "bundle_path": str(export_path),
+                     "note": "local artifacts only; pass --publish-gist to "
+                             "upload the bundle as a (secret) GitHub gist"})
+        return 0
+
     gh = sp.run(["gh", "gist", "create", str(export_path),
                  "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
                  "--filename", "investigation_bundle.json"] +
@@ -1144,6 +1152,7 @@ def cmd_share(args) -> int:
     viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
     _print_json({
         "record_type": "share",
+        "mode": "gist",
         "gist_url": gist_url,
         "viewer_url": viewer_url,
         "raw_bundle_url": raw_url,
@@ -1364,8 +1373,11 @@ def main() -> int:
     s.add_argument("--out", default=None, help="output path (default: investigation_bundle.json)")
     s.set_defaults(func=cmd_export)
     s = sub.add_parser("share")
+    s.add_argument("--publish-gist", action="store_true", dest="publish_gist",
+                   help="upload the bundle as a GitHub gist (default: local "
+                        "artifacts only — nothing leaves the machine)")
     s.add_argument("--public", action="store_true",
-                   help="create a public gist (default: secret gist)")
+                   help="with --publish-gist: create a public gist (default: secret)")
     s.add_argument("--no-inline", action="store_true",
                    help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
