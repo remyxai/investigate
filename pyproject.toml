@@ -16,7 +16,7 @@ dependencies = []
 Repository = "https://github.com/remyxai/investigate"
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest>=7", "PyYAML>=6"]
 
 [project.scripts]
 investigate = "investigate.cli:main"

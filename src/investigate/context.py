@@ -1,0 +1,813 @@
+"""Deterministic, metadata-only continuation context for an investigation."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import PurePath
+from typing import Any, Optional
+
+from . import prereg as P
+from .ledger import Ledger
+
+CONTEXT_FORMAT = "investigate-context/v1"
+REF_FORMAT = "investigate-ref/v1"
+
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)"
+    r"\s*[:=]\s*([^\s,;]+)"
+)
+_SECRET_VALUE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
+)
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.-])/(?:home|Users|tmp|var|etc|opt|root)/[^\s,;)]*"
+)
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(value: Any, limit: int = 4000) -> str:
+    """Normalize untrusted prose and redact common secret/path shapes."""
+    text = "" if value is None else str(value)
+    text = _CONTROL.sub(" ", text)
+    text = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+    text = _SECRET_VALUE.sub("[REDACTED]", text)
+    text = _ABSOLUTE_PATH.sub("[PATH]", text)
+    text = "\n".join(line.rstrip() for line in text.splitlines()).strip()
+    return text[:limit]
+
+
+def _safe_filename(value: Any) -> str:
+    name = PurePath(str(value or "").replace("\\", "/")).name
+    return clean_text(name, 240)
+
+
+def _doc(row: Optional[dict], field: str = "doc") -> Optional[dict]:
+    if not row:
+        return None
+    value = row.get(field)
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(value or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _prereg_ref(prereg: Optional[dict]) -> Optional[str]:
+    return f"preregistration:{prereg['id']}" if prereg else None
+
+
+def select_challenge(ledger: Ledger, prereg: Optional[dict]) -> tuple:
+    """Return the challenge for prereg and its binding quality."""
+    if not prereg:
+        return None, None, "none"
+    wanted = _prereg_ref(prereg)
+    exact = []
+    legacy = []
+    for row in ledger.challenges():
+        doc = _doc(row)
+        if not doc:
+            continue
+        bound = doc.get("_prereg_ref")
+        if bound == wanted:
+            exact.append((row, doc))
+        elif not bound and row.get("created_at", "") >= prereg.get("created_at", ""):
+            legacy.append((row, doc))
+    if exact:
+        row, doc = exact[-1]
+        return row, doc, "explicit"
+    if legacy:
+        row, doc = legacy[-1]
+        return row, doc, "legacy_inferred"
+    return None, None, "none"
+
+
+def select_presentation(ledger: Ledger, prereg: Optional[dict]) -> tuple:
+    raw = ledger.meta("presentation")
+    if not raw or not prereg:
+        return None, "none"
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "malformed"
+    if not isinstance(doc, dict):
+        return None, "malformed"
+    wanted = _prereg_ref(prereg)
+    bound = doc.get("_prereg_ref")
+    if bound == wanted:
+        return doc, "explicit"
+    if bound:
+        return None, "stale"
+    rows = [e for e in ledger.entries() if e["kind"] == "presentation"]
+    if not rows or rows[-1].get("created_at", "") >= prereg.get("created_at", ""):
+        return doc, "legacy_inferred"
+    return None, "stale"
+
+
+def select_close(ledger: Ledger, prereg: Optional[dict]) -> tuple:
+    """Return the active close for prereg and its binding quality."""
+    if not prereg:
+        return None, None, "none"
+    wanted = _prereg_ref(prereg)
+    exact = []
+    legacy = []
+    for row in ledger.entries():
+        if row["kind"] != "close":
+            continue
+        doc = _doc(row, "notes")
+        if not doc or doc.get("superseded_by"):
+            continue
+        bound = doc.get("prereg_ref")
+        if bound == wanted:
+            exact.append((row, doc))
+        elif not bound and row.get("created_at", "") >= prereg.get("created_at", ""):
+            legacy.append((row, doc))
+    if exact:
+        row, doc = exact[-1]
+        return row, doc, "explicit"
+    if legacy:
+        row, doc = legacy[-1]
+        return row, doc, "legacy_inferred"
+    return None, None, "none"
+
+
+def current_records(ledger: Ledger) -> dict:
+    prereg = ledger.prereg_latest()
+    challenge_row, challenge_doc, challenge_binding = select_challenge(ledger, prereg)
+    close_row, close_doc, close_binding = select_close(ledger, prereg)
+    presentation, presentation_binding = select_presentation(ledger, prereg)
+    return {
+        "prereg": prereg,
+        "prereg_doc": _doc(prereg),
+        "challenge": challenge_row,
+        "challenge_doc": challenge_doc,
+        "challenge_binding": challenge_binding,
+        "close": close_row,
+        "close_doc": close_doc,
+        "close_binding": close_binding,
+        "presentation": presentation,
+        "presentation_binding": presentation_binding,
+    }
+
+
+def _budget_state(ledger: Ledger, prereg_doc: Optional[dict]) -> tuple:
+    if not prereg_doc:
+        return 0.0, 0.0, False
+    ceiling = float(
+        (prereg_doc.get("budget") or {}).get("max_acquisition_minutes", 0) or 0
+    )
+    spent = sum(
+        float(e.get("value") or 0)
+        for e in ledger.entries()
+        if e["kind"] == "acquisition_minutes"
+    )
+    return spent, ceiling, bool(ceiling and spent >= ceiling)
+
+
+def dispatch_blocker(ledger: Ledger, records: Optional[dict] = None) -> Optional[str]:
+    records = records or current_records(ledger)
+    close = records["close_doc"]
+    if close:
+        return f"investigation closed under '{clean_text(close.get('outcome'), 120)}'"
+    pr = records["prereg"]
+    reason = P.lock_check(
+        records["prereg_doc"], records["challenge_doc"],
+        pr["status"] if pr else None,
+    )
+    if reason:
+        return reason
+    open_gates = ledger.gate_open()
+    if open_gates:
+        return f"{len(open_gates)} open gate condition(s) before execution"
+    _, _, exhausted = _budget_state(ledger, records["prereg_doc"])
+    if exhausted:
+        return "acquisition budget exhausted"
+    return None
+
+
+def _active_evidence(ledger: Ledger, gaps: list) -> list:
+    active = {}
+    malformed = []
+    duplicates = set()
+    for entry in ledger.entries():
+        if entry["kind"] != "evidence":
+            continue
+        meta = _doc(entry, "notes")
+        if meta is None:
+            malformed.append(entry["id"])
+            continue
+        if meta.get("superseded_by"):
+            continue
+        key = (entry.get("decision") or "", entry.get("arm") or "",
+               _safe_filename(meta.get("file")))
+        if key in active:
+            duplicates.add(key)
+        active[key] = (entry, meta)
+    for entry_id in malformed:
+        gaps.append({
+            "kind": "malformed_evidence",
+            "summary": f"Evidence entry {entry_id} has malformed metadata.",
+            "ref": f"evidence:{entry_id}",
+        })
+    for key in sorted(duplicates):
+        gaps.append({
+            "kind": "duplicate_active_evidence",
+            "summary": f"Multiple active records share evidence identity {key[2]}.",
+            "ref": "ledger",
+        })
+    result = []
+    for entry, meta in sorted(active.values(), key=lambda item: item[0]["id"]):
+        digest = clean_text(meta.get("source_sha") or meta.get("sha"), 128)
+        item = {
+            "ref": f"evidence:{entry['id']}",
+            "file": _safe_filename(meta.get("file")),
+            "digest": digest or None,
+            "type": clean_text(meta.get("type") or "evidence", 120),
+            "provenance": clean_text(meta.get("provenance") or "recorded", 500),
+        }
+        if entry.get("decision"):
+            item["decision"] = clean_text(entry["decision"], 120)
+        if entry.get("arm"):
+            item["arm"] = clean_text(entry["arm"], 120)
+        result.append(item)
+    return result
+
+
+def _safe_sources(item: dict) -> list:
+    values = item.get("sources") or item.get("refs") or []
+    if isinstance(values, str):
+        values = [values]
+    return [clean_text(v, 240) for v in values if clean_text(v, 240)][:12]
+
+
+def _source_exists(ledger: Ledger, ref: str) -> bool:
+    if ref == "presentation":
+        return bool(ledger.meta("presentation"))
+    if ":" not in ref:
+        return False
+    kind, value = ref.split(":", 1)
+    if kind == "preregistration" and value.isdigit():
+        return ledger.prereg_get(int(value)) is not None
+    if kind == "challenge" and value.isdigit():
+        return ledger.challenge_get(int(value)) is not None
+    if kind == "gathered" and value.isdigit():
+        return any(g["id"] == int(value) for g in ledger.gather_all())
+    if kind == "gate" and value.isdigit():
+        return any(g["id"] == int(value) for g in ledger.gate_all())
+    if kind in {"close", "direct_execution"} and value.isdigit():
+        row = ledger.entry_get(int(value))
+        return bool(row and row["kind"] == kind)
+    if kind == "evidence":
+        for entry in ledger.entries():
+            if entry["kind"] != "evidence":
+                continue
+            if value.isdigit() and entry["id"] == int(value):
+                return True
+            meta = _doc(entry, "notes")
+            if meta and _safe_filename(meta.get("file")) == _safe_filename(value):
+                return True
+    return False
+
+
+def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
+                       gaps: list) -> list:
+    if not presentation:
+        return []
+    findings = []
+
+    def grounded_sources(item: dict) -> list:
+        sources = _safe_sources(item)
+        valid = [source for source in sources if _source_exists(ledger, source)]
+        if len(valid) != len(sources) or not valid:
+            gaps.append({
+                "kind": "ungrounded_presentation_item",
+                "summary": clean_text(
+                    f"Presentation item '{item.get('title') or item.get('learned') or 'untitled'}' "
+                    "has missing or non-stable sources.", 1000),
+                "ref": "presentation",
+            })
+        return valid
+
+    for item in presentation.get("discoveries", []):
+        if not isinstance(item, dict):
+            continue
+        sources = grounded_sources(item)
+        if not sources:
+            continue
+        findings.append({
+            "kind": clean_text(item.get("kind") or "finding", 80),
+            "title": clean_text(item.get("title") or "Finding", 300),
+            "finding": clean_text(item.get("finding"), 3000),
+            "implication": clean_text(item.get("implication"), 1500),
+            "sources": sources,
+        })
+    for item in presentation.get("reused_knowledge", []):
+        if not isinstance(item, dict):
+            continue
+        sources = grounded_sources(item)
+        if not sources:
+            continue
+        findings.append({
+            "kind": "reused_knowledge",
+            "title": clean_text(item.get("learned") or "Reused knowledge", 300),
+            "finding": clean_text(item.get("learned"), 3000),
+            "implication": clean_text(item.get("applied"), 1500),
+            "sources": sources,
+        })
+    return findings[:16]
+
+
+def _not_executed(prereg_doc: Optional[dict], presentation: Optional[dict],
+                  gaps: list) -> list:
+    if not prereg_doc:
+        return []
+    statuses = {}
+    for status in (presentation or {}).get("ladder_status", []):
+        if not isinstance(status, dict) or "fidelity" not in status:
+            continue
+        statuses[status["fidelity"]] = status
+    ladder = prereg_doc.get("experiment_ladder") or []
+    valid_fidelities = {step.get("fidelity") for step in ladder
+                        if isinstance(step, dict)}
+    for fidelity in sorted(set(statuses) - valid_fidelities, key=str):
+        gaps.append({
+            "kind": "ungrounded_ladder_status",
+            "summary": f"Presentation names fidelity {fidelity} outside the active ladder.",
+            "ref": "presentation",
+        })
+    pending = []
+    for step in ladder:
+        if not isinstance(step, dict):
+            continue
+        fidelity = step.get("fidelity")
+        status = statuses.get(fidelity, {})
+        state = clean_text(status.get("state") or "unknown", 80).lower()
+        if state == "done":
+            continue
+        item = {
+            "fidelity": fidelity,
+            "description": clean_text(step.get("description"), 4000),
+            "est_cost": clean_text(step.get("est_cost"), 240),
+            "state": state,
+        }
+        note = status.get("note") or status.get("blocked_by")
+        if note:
+            item["note"] = clean_text(note, 1000)
+        pending.append(item)
+    return pending
+
+
+def _presentation_summary(presentation: Optional[dict]) -> Optional[dict]:
+    summary = (presentation or {}).get("decision_summary")
+    if not isinstance(summary, dict):
+        return None
+    result = {}
+    for key in ("headline", "one_liner", "recommendation", "carried_forward"):
+        if summary.get(key):
+            result[key] = clean_text(summary[key], 2000)
+    return result or None
+
+
+def _revision(ledger: Ledger) -> dict:
+    def high(table: str) -> int:
+        row = ledger.db.execute(f"SELECT COALESCE(MAX(id), 0) n FROM {table}").fetchone()
+        return int(row["n"])
+    return {
+        "preregistration": high("prereg"),
+        "challenge": high("challenges"),
+        "gathered": high("gather"),
+        "gate": high("gate"),
+        "entry": high("entries"),
+        "hand": high("hands"),
+    }
+
+
+def build_context(ledger: Ledger) -> dict:
+    """Build the read-only, deterministic continuation projection."""
+    records = current_records(ledger)
+    prereg = records["prereg"]
+    prereg_doc = records["prereg_doc"]
+    presentation = records["presentation"]
+    gaps = []
+
+    for kind in ("challenge", "close", "presentation"):
+        binding = records[f"{kind}_binding"]
+        if binding == "legacy_inferred":
+            gaps.append({
+                "kind": "legacy_binding",
+                "summary": f"Current {kind} predates explicit pre-registration binding.",
+                "ref": kind if kind == "presentation" else None,
+            })
+        elif binding in ("stale", "malformed"):
+            gaps.append({
+                "kind": f"{binding}_{kind}",
+                "summary": f"The stored {kind} is {binding} for the active pre-registration.",
+                "ref": kind,
+            })
+
+    for gate in ledger.gate_open():
+        gaps.append({
+            "kind": "open_gate",
+            "summary": clean_text(gate["text"], 1000),
+            "ref": f"gate:{gate['id']}",
+        })
+
+    close_row = records["close"]
+    close_doc = records["close_doc"]
+    if close_doc and close_doc.get("limitations"):
+        gaps.append({
+            "kind": "close_limitation",
+            "summary": clean_text(close_doc["limitations"], 4000),
+            "ref": f"close:{close_row['id']}",
+        })
+
+    evidence = _active_evidence(ledger, gaps)
+    not_executed = _not_executed(prereg_doc, presentation, gaps)
+    blocker = dispatch_blocker(ledger, records)
+    challenge_doc = records["challenge_doc"]
+    if not prereg:
+        lifecycle = "gathering"
+    elif challenge_doc and challenge_doc.get("verdict") == "overturned":
+        lifecycle = "redesign_required"
+    elif close_doc:
+        lifecycle = "closed"
+    elif prereg["status"] != "locked" or not challenge_doc:
+        lifecycle = "designing"
+    elif ledger.gate_open():
+        lifecycle = "locked_gated"
+    else:
+        executed = bool(ledger.db.execute(
+            "SELECT 1 FROM hands WHERE created_at>=? LIMIT 1", (prereg["created_at"],)
+        ).fetchone()) or any(
+            e["kind"] in {"evidence", "direct_execution", "score"}
+            and e.get("created_at", "") >= prereg.get("created_at", "")
+            for e in ledger.entries()
+        )
+        lifecycle = "investigating" if executed else "ready_to_execute"
+
+    current_decision = None
+    if close_doc:
+        current_decision = {
+            "ref": f"close:{close_row['id']}",
+            "outcome": clean_text(close_doc.get("outcome"), 240),
+            "decision": clean_text(close_doc.get("decision"), 3000),
+            "rationale": clean_text(close_doc.get("rationale"), 6000),
+            "limitations": clean_text(close_doc.get("limitations"), 4000),
+            "binding": records["close_binding"],
+        }
+
+    next_experiment = None
+    candidate = (presentation or {}).get("next_experiment")
+    if isinstance(candidate, dict):
+        next_experiment = {
+            key: clean_text(candidate[key], 1500)
+            for key in ("title", "rung", "est_cost", "precondition")
+            if candidate.get(key) is not None
+        }
+
+    challenge_ref = (f"challenge:{records['challenge']['id']}"
+                     if records["challenge"] else None)
+    prereg_ref = _prereg_ref(prereg)
+    close_ref = current_decision["ref"] if current_decision else None
+    presentation_ref = "presentation" if presentation else None
+    read_first = [ref for ref in (close_ref, presentation_ref, prereg_ref, challenge_ref)
+                  if ref]
+    read_first.extend(item["ref"] for item in evidence[:4])
+    read_on_demand = [f"gathered:{g['id']}" for g in ledger.gather_all()]
+    read_on_demand.extend(f"gate:{g['id']}" for g in ledger.gate_all())
+    read_on_demand.extend(item["ref"] for item in evidence[4:])
+
+    spent, ceiling, exhausted = _budget_state(ledger, prereg_doc)
+    reusable_findings = _reusable_findings(ledger, presentation, gaps)
+    context = {
+        "format": CONTEXT_FORMAT,
+        "source": {
+            "revision": _revision(ledger),
+            "digest": None,
+        },
+        "investigation": {
+            "question": clean_text(ledger.meta("question"), 2000),
+            "active_preregistration": prereg_ref,
+            "active_challenge": challenge_ref,
+            "challenge_binding": records["challenge_binding"],
+            "presentation_binding": records["presentation_binding"],
+        },
+        "lifecycle": {
+            "state": lifecycle,
+            "cleared_to_dispatch": blocker is None,
+            "blocker": clean_text(blocker, 1000) if blocker else None,
+        },
+        "current_decision": current_decision,
+        "presentation_summary": _presentation_summary(presentation),
+        "active_evidence": evidence,
+        "validation_gaps": [
+            {k: v for k, v in gap.items() if v is not None} for gap in gaps
+        ],
+        "not_executed": not_executed,
+        "next_experiment": next_experiment,
+        "reusable_findings": reusable_findings,
+        "read_first": read_first,
+        "read_on_demand": read_on_demand,
+        "counts": {
+            "gathered": len(ledger.gather_all()),
+            "arms": len(ledger.arms()),
+            "hands": ledger.db.execute("SELECT COUNT(*) c FROM hands").fetchone()["c"],
+            "entries": len(ledger.entries()),
+            "active_evidence": len(evidence),
+            "open_gates": len(ledger.gate_open()),
+        },
+        "budget": {
+            "recorded_acquisition_minutes": spent,
+            "max_acquisition_minutes": ceiling or None,
+            "exhausted": exhausted,
+        },
+    }
+    canonical = json.dumps(context, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    context["source"]["digest"] = hashlib.sha256(canonical.encode()).hexdigest()
+    return context
+
+
+def _yaml_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, (int, float)):
+        return json.dumps(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def render_yaml(value: Any) -> str:
+    """Emit the JSON-compatible context as deterministic YAML 1.2."""
+    lines = []
+
+    def emit(obj: Any, indent: int) -> None:
+        pad = "  " * indent
+        if isinstance(obj, dict):
+            if not obj:
+                lines.append(pad + "{}")
+                return
+            for key, item in obj.items():
+                if isinstance(item, (dict, list)):
+                    if not item:
+                        lines.append(f"{pad}{key}: {'{}' if isinstance(item, dict) else '[]'}")
+                    else:
+                        lines.append(f"{pad}{key}:")
+                        emit(item, indent + 1)
+                else:
+                    lines.append(f"{pad}{key}: {_yaml_scalar(item)}")
+        elif isinstance(obj, list):
+            if not obj:
+                lines.append(pad + "[]")
+                return
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    lines.append(pad + "-")
+                    emit(item, indent + 1)
+                else:
+                    lines.append(f"{pad}- {_yaml_scalar(item)}")
+        else:
+            lines.append(pad + _yaml_scalar(obj))
+
+    emit(value, 0)
+    return "\n".join(lines) + "\n"
+
+
+def _md(value: Any) -> str:
+    text = clean_text(value).replace("\n", " ")
+    text = text.replace("\\", "\\\\").replace("`", "'")
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for char in "[]()#*_!|":
+        text = text.replace(char, "\\" + char)
+    return text
+
+
+def render_markdown(context: dict) -> str:
+    """Render a compact agent entry point from the context model."""
+    digest = context["source"]["digest"]
+    revision = json.dumps(context["source"]["revision"], sort_keys=True,
+                          separators=(",", ":"))
+    lines = [
+        f"<!-- {CONTEXT_FORMAT} digest={digest} revision={revision} -->",
+        "# Investigation handoff",
+        "",
+        f"**Question:** {_md(context['investigation']['question'])}",
+        f"**State:** `{_md(context['lifecycle']['state'])}`",
+    ]
+    blocker = context["lifecycle"].get("blocker")
+    if blocker:
+        lines.append(f"**Dispatch:** blocked — {_md(blocker)}")
+    else:
+        lines.append("**Dispatch:** cleared")
+
+    lines += [
+        "",
+        "## Investigation metadata",
+        f"- **Active pre-registration:** `{_md(context['investigation'].get('active_preregistration') or 'none')}`",
+        f"- **Active challenge:** `{_md(context['investigation'].get('active_challenge') or 'none')}`",
+        f"- **Challenge binding:** {_md(context['investigation']['challenge_binding'])}",
+        f"- **Presentation binding:** {_md(context['investigation']['presentation_binding'])}",
+        "- **Counts:** " + ", ".join(
+            f"{_md(key)}={_md(context['counts'][key])}"
+            for key in ("gathered", "arms", "hands", "entries",
+                        "active_evidence", "open_gates")
+        ),
+        "- **Budget:** "
+        f"{_md(context['budget']['recorded_acquisition_minutes'])} recorded acquisition-minutes / "
+        f"{_md(context['budget']['max_acquisition_minutes'] or 'unbounded')} maximum; "
+        f"exhausted={_md(context['budget']['exhausted'])}",
+    ]
+
+    decision = context.get("current_decision")
+    lines += ["", "## Current decision"]
+    if decision:
+        lines += [
+            f"- **Outcome:** {_md(decision['outcome'])}",
+            f"- **Decision:** {_md(decision['decision'])}",
+            f"- **Rationale:** {_md(decision['rationale'])}",
+        ]
+        if decision.get("limitations"):
+            lines.append(f"- **Limitations:** {_md(decision['limitations'])}")
+        lines.append(f"- **Authority:** `{_md(decision['ref'])}` ({_md(decision['binding'])})")
+    else:
+        lines.append("No pre-committed close decision has been recorded.")
+
+    summary = context.get("presentation_summary")
+    if summary:
+        lines += ["", "## Decision summary"]
+        for key in ("headline", "one_liner", "recommendation", "carried_forward"):
+            if summary.get(key):
+                lines.append(f"- **{key.replace('_', ' ').title()}:** {_md(summary[key])}")
+
+    lines += ["", "## Active evidence"]
+    if context["active_evidence"]:
+        for item in context["active_evidence"]:
+            digest_text = f", digest `{_md(item['digest'])}`" if item.get("digest") else ""
+            lines.append(
+                f"- `{_md(item['ref'])}` — {_md(item['file'])} "
+                f"({_md(item['type'])}, {_md(item['provenance'])}{digest_text})"
+            )
+    else:
+        lines.append("No active evidence is recorded.")
+
+    lines += ["", "## Reusable findings"]
+    if context["reusable_findings"]:
+        for item in context["reusable_findings"]:
+            refs = ", ".join(f"`{_md(ref)}`" for ref in item["sources"])
+            lines.append(f"- **{_md(item['title'])}:** {_md(item['finding'])}")
+            if item.get("implication"):
+                lines.append(f"  - Implication: {_md(item['implication'])}")
+            lines.append(f"  - Sources: {refs}")
+    else:
+        lines.append("No grounded reusable findings are recorded.")
+
+    lines += ["", "## Validation gaps"]
+    if context["validation_gaps"]:
+        for gap in context["validation_gaps"]:
+            ref = f" (`{_md(gap['ref'])}`)" if gap.get("ref") else ""
+            lines.append(f"- **{_md(gap['kind'])}:** {_md(gap['summary'])}{ref}")
+    else:
+        lines.append("No validation gaps are recorded.")
+
+    lines += ["", "## Work not executed"]
+    if context["not_executed"]:
+        for item in context["not_executed"]:
+            note = f" — {_md(item['note'])}" if item.get("note") else ""
+            lines.append(
+                f"- Fidelity `{_md(item['fidelity'])}` — **{_md(item['state'])}:** "
+                f"{_md(item['description'])} (cost: {_md(item['est_cost'])}){note}"
+            )
+    else:
+        lines.append("No unexecuted ladder work is recorded.")
+
+    if context.get("next_experiment"):
+        lines += ["", "## Next experiment"]
+        for key, value in context["next_experiment"].items():
+            lines.append(f"- **{key.replace('_', ' ').title()}:** {_md(value)}")
+
+    lines += ["", "## Reading order"]
+    lines.append("Read first: " + ", ".join(
+        f"`{_md(ref)}`" for ref in context["read_first"]
+    ))
+    if context["read_on_demand"]:
+        lines.append("Read on demand: " + ", ".join(
+            f"`{_md(ref)}`" for ref in context["read_on_demand"]
+        ))
+    lines += [
+        "",
+        "Resolve a stable reference with `investigate context --ref <ref>`. "
+        "This file is generated; the ledger remains authoritative.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_context(context: dict, format_name: str) -> str:
+    if format_name == "json":
+        return json.dumps(context, indent=1, ensure_ascii=False, sort_keys=True) + "\n"
+    if format_name == "yaml":
+        return render_yaml(context)
+    if format_name == "markdown":
+        return render_markdown(context)
+    raise ValueError(f"unsupported context format: {format_name}")
+
+
+def resolve_ref(ledger: Ledger, ref: str) -> dict:
+    """Resolve one stable ref through an explicit metadata allowlist."""
+    context = build_context(ledger)
+    record = None
+    if ref == "ledger":
+        record = {"counts": context["counts"], "source": context["source"]}
+    elif ref == "presentation":
+        record = {
+            "summary": context.get("presentation_summary"),
+            "reusable_findings": context["reusable_findings"],
+            "not_executed": context["not_executed"],
+            "next_experiment": context.get("next_experiment"),
+        }
+    elif ":" in ref:
+        kind, value = ref.split(":", 1)
+        if kind == "preregistration" and value.isdigit():
+            row = ledger.prereg_get(int(value))
+            doc = _doc(row)
+            if row and doc:
+                record = {
+                    "status": row["status"],
+                    "question": clean_text(doc.get("question"), 2000),
+                    "alternatives": [
+                        {"name": clean_text(a.get("name"), 240),
+                         "description": clean_text(a.get("description"), 1000)}
+                        for a in doc.get("alternatives", []) if isinstance(a, dict)
+                    ],
+                    "critical_unknowns": [clean_text(v, 1000)
+                                          for v in doc.get("critical_unknowns", [])],
+                    "experiment_ladder": [
+                        {k: clean_text(step.get(k), 1000) if k != "fidelity"
+                         else step.get(k)
+                         for k in ("fidelity", "description", "est_cost")}
+                        for step in doc.get("experiment_ladder", [])
+                        if isinstance(step, dict)
+                    ],
+                    "budget": {
+                        key: doc.get("budget", {}).get(key)
+                        for key in ("max_acquisition_minutes", "max_wall_hours")
+                        if isinstance(doc.get("budget"), dict)
+                        and isinstance(doc["budget"].get(key), (int, float))
+                    },
+                    "stopping_outcomes": [
+                        {"label": clean_text(o.get("label"), 240),
+                         "decision": clean_text(o.get("decision"), 2000)}
+                        for o in (doc.get("stopping_rule") or {}).get("outcomes", [])
+                        if isinstance(o, dict)
+                    ],
+                }
+        elif kind == "challenge" and value.isdigit():
+            row = ledger.challenge_get(int(value))
+            doc = _doc(row)
+            if row and doc:
+                record = {
+                    key: clean_text(doc[key], 4000)
+                    for key in ("verdict", "reasoning", "composition_question",
+                                "strongest_alternative", "_prereg_ref")
+                    if doc.get(key) is not None
+                }
+        elif kind == "gathered" and value.isdigit():
+            row = next((g for g in ledger.gather_all() if g["id"] == int(value)), None)
+            if row:
+                record = {"kind": clean_text(row["kind"], 120),
+                          "ref": clean_text(row["ref"], 1000),
+                          "note": clean_text(row.get("note"), 3000)}
+        elif kind == "gate" and value.isdigit():
+            row = next((g for g in ledger.gate_all() if g["id"] == int(value)), None)
+            if row:
+                record = {"text": clean_text(row["text"], 2000),
+                          "source": clean_text(row.get("source"), 240),
+                          "resolved": bool(row["resolved"]),
+                          "resolution_note": clean_text(row.get("resolution_note"), 2000)}
+        elif kind == "close" and value.isdigit():
+            row = ledger.entry_get(int(value))
+            doc = _doc(row, "notes") if row and row["kind"] == "close" else None
+            if doc:
+                record = {key: clean_text(doc[key], 6000)
+                          for key in ("outcome", "decision", "rationale", "limitations",
+                                      "prereg_ref", "superseded_by")
+                          if doc.get(key) is not None}
+        elif kind == "evidence":
+            matches = [e for e in context["active_evidence"]
+                       if e["ref"] == ref or e["file"] == _safe_filename(value)]
+            if len(matches) == 1:
+                record = matches[0]
+            elif len(matches) > 1:
+                return {"format": REF_FORMAT, "ref": clean_text(ref, 240),
+                        "omitted": True,
+                        "reason": "ambiguous evidence filename; use evidence:<entry-id>"}
+    if record is None:
+        return {"format": REF_FORMAT, "ref": clean_text(ref, 240),
+                "omitted": True,
+                "reason": "unsupported, missing, or high-risk reference"}
+    return {"format": REF_FORMAT, "ref": clean_text(ref, 240), "record": record}

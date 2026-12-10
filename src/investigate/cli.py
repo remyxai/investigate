@@ -7,9 +7,11 @@ import pathlib
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
+from . import context as C
 from . import dispatch as D
 from . import prereg as P
 from .ledger import Ledger, find_root, utc_now
@@ -70,11 +72,12 @@ def cmd_decide(args) -> int:
                      "note": "validate + challenge, then 'decide lock'"})
         return 0
     if args.lock:
-        pr = led.prereg_latest()
-        ch = led.challenge_latest()
-        reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
-                              json.loads(ch["doc"]) if ch else None,
-                              pr["status"] if pr else None)
+        records = C.current_records(led)
+        pr = records["prereg"]
+        reason = P.lock_check(
+            records["prereg_doc"], records["challenge_doc"],
+            pr["status"] if pr else None,
+        )
         if reason and reason.startswith("pre-registration is"):
             led.prereg_lock(pr["id"])
             _print_json({"record_type": "prereg_locked", "id": pr["id"]})
@@ -99,9 +102,14 @@ def cmd_challenge(args) -> int:
         _print_json({"prompt": D.build_challenge_prompt(json.loads(pr["doc"]))})
         return 0
     if args.submit:
+        pr = led.prereg_latest()
+        if not pr:
+            print("refused: submit a pre-registration first", file=sys.stderr)
+            return 3
         doc = _load_json(args.submit)
         doc["_provenance"] = {"actor": args.actor or "agent",
                               "recorded_at": utc_now()}
+        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
         try:
             P.validate_challenge(doc)
         except P.PreregError as e:
@@ -154,22 +162,15 @@ def cmd_arm(args) -> int:
 
 def cmd_dispatch(args) -> int:
     led = Ledger(find_root())
-    pr = led.prereg_latest()
-    ch = led.challenge_latest()
-    reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
-                          json.loads(ch["doc"]) if ch else None,
-                          pr["status"] if pr else None)
+    records = C.current_records(led)
+    reason = C.dispatch_blocker(led, records)
     if reason:
         print("DISPATCH REFUSED: " + reason, file=sys.stderr)
+        if led.gate_open() and "open gate condition" in reason:
+            for g in led.gate_open():
+                print(f"  [{g['id']}] {g['text'][:110]}", file=sys.stderr)
         return 3
-    open_gate = led.gate_open()
-    if open_gate:
-        print(f"DISPATCH REFUSED: {len(open_gate)} open gate condition(s) "
-              f"before execution (investigate gate list):", file=sys.stderr)
-        for g in open_gate:
-            print(f"  [{g['id']}] {g['text'][:110]}", file=sys.stderr)
-        return 3
-    doc = json.loads(pr["doc"])
+    doc = records["prereg_doc"]
     doc_budget = doc.get("budget", {})
     ceiling = float(doc_budget.get("max_acquisition_minutes", 0) or 0)
     if ceiling:
@@ -626,7 +627,13 @@ def cmd_present(args) -> int:
     renderer just displays them.
     """
     led = Ledger(find_root())
+    pr = led.prereg_latest()
+    if not pr:
+        print("refused: submit a pre-registration before presentation",
+              file=sys.stderr)
+        return 3
     doc = json.loads(pathlib.Path(args.file).read_text())
+    doc["_prereg_ref"] = f"preregistration:{pr['id']}"
     errors = []
     # Every claim must say what it is and where it comes from — the summary
     # layer corrupts knowledge precisely when items float free of their
@@ -706,17 +713,8 @@ def cmd_export(args) -> int:
                       "wall_seconds": r["wall_seconds"],
                       "created_at": r["created_at"]})
 
-    # Extract the AUTHORITATIVE close (latest non-superseded)
-    close_data = {}
-    for e in reversed(led.entries()):
-        if e["kind"] == "close":
-            try:
-                d = json.loads(e.get("notes") or "{}")
-                if "superseded_by" not in d:
-                    close_data = d
-                    break
-            except json.JSONDecodeError:
-                pass
+    # Extract the authoritative close bound to the active pre-registration.
+    close_data = C.current_records(led)["close_doc"] or {}
 
     # Extract evidence entries AND embed their actual contents
     evidence = []
@@ -892,22 +890,67 @@ def cmd_ledger(args) -> int:
     return 0
 
 
+def cmd_context(args) -> int:
+    """Render the deterministic, metadata-only continuation projection."""
+    led = Ledger(find_root())
+    if args.ref:
+        if args.format != "json":
+            print("context --ref currently supports --format json only",
+                  file=sys.stderr)
+            return 2
+        content = json.dumps(C.resolve_ref(led, args.ref), indent=1,
+                             ensure_ascii=False, sort_keys=True) + "\n"
+    else:
+        content = C.render_context(C.build_context(led), args.format)
+    if not args.out:
+        sys.stdout.write(content)
+        return 0
+
+    out = Path(args.out)
+    if out.exists() and not args.force:
+        print(f"refused: output already exists: {out.name} (use --force)",
+              file=sys.stderr)
+        return 3
+    if not out.parent.exists():
+        print(f"cannot write context: parent directory does not exist: "
+              f"{out.parent.name}", file=sys.stderr)
+        return 2
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=str(out.parent),
+                prefix=f".{out.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(out))
+    except OSError:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+        print(f"cannot write context: write failed for {out.name}",
+              file=sys.stderr)
+        return 2
+    _print_json({"record_type": "context_written", "path": out.name,
+                 "format": args.format})
+    return 0
+
+
 def cmd_resume(args) -> int:
     led = Ledger(find_root())
+    context = C.build_context(led)
     pr = led.prereg_latest()
-    ch = led.challenge_latest()
-    reason = P.lock_check(json.loads(pr["doc"]) if pr else None,
-                          json.loads(ch["doc"]) if ch else None,
-                          pr["status"] if pr else None)
     _print_json({
-        "question": led.meta("question"),
-        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
+        "question": context["investigation"]["question"],
+        "presentation": context.get("presentation_summary"),
         "prereg": pr["status"] if pr else "none",
-        "cleared_to_dispatch": reason is None,
-        "blocker": reason,
-        "gathered": len(led.gather_all()),
+        "cleared_to_dispatch": context["lifecycle"]["cleared_to_dispatch"],
+        "blocker": context["lifecycle"]["blocker"],
+        "gathered": context["counts"]["gathered"],
         "arms": [a["name"] for a in led.arms()],
-        "hands": led.db.execute("SELECT COUNT(*) c FROM hands").fetchone()["c"],
+        "hands": context["counts"]["hands"],
+        "lifecycle": context["lifecycle"]["state"],
+        "context_digest": context["source"]["digest"],
     })
     return 0
 
@@ -927,26 +970,15 @@ def cmd_close(args) -> int:
               "closing under an unregistered outcome is how scope creeps in",
               file=sys.stderr)
         return 3
-    close_data = {"outcome": args.outcome, "decision": match.get("decision")}
+    close_data = {"outcome": args.outcome, "decision": match.get("decision"),
+                  "prereg_ref": f"preregistration:{pr['id']}"}
     if getattr(args, 'rationale', None):
         close_data["rationale"] = args.rationale
     if getattr(args, 'limitations', None):
         close_data["limitations"] = args.limitations
-    # Mark prior close entries as superseded
-    for prior in led.db.execute(
-        "SELECT id, notes FROM entries WHERE kind='close'").fetchall():
-        try:
-            prior_data = json.loads(prior["notes"] or "{}")
-            prior_data["superseded_by"] = utc_now()
-            led.db.execute(
-                "UPDATE entries SET notes=? WHERE id=?",
-                (json.dumps(prior_data), prior["id"]))
-        except (json.JSONDecodeError, KeyError):
-            pass
-    led.db.commit()
-
-    led.entry_add("close", 0.0, notes=json.dumps(close_data))
-    _print_json({"record_type": "closed", "outcome": args.outcome,
+    close_id = led.close_add(close_data)
+    _print_json({"record_type": "closed", "id": close_id,
+                 "outcome": args.outcome,
                  "pre_committed_decision": match.get("decision"),
                  "rationale": close_data.get("rationale","")[:80],
                  "limitations": close_data.get("limitations","")[:80]})
@@ -1039,6 +1071,16 @@ def main() -> int:
                    help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
+    s = sub.add_parser("context")
+    s.add_argument("--format", choices=["json", "yaml", "markdown"],
+                   default="json")
+    s.add_argument("--out", default=None,
+                   help="atomically write the generated context")
+    s.add_argument("--force", action="store_true",
+                   help="replace an existing --out file")
+    s.add_argument("--ref", default=None,
+                   help="resolve one stable reference through the safe allowlist")
+    s.set_defaults(func=cmd_context)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
     s.add_argument("--rationale", default=None,

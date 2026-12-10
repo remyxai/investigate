@@ -23,26 +23,35 @@ headless runs) execute; you design, gate, score, and decide.
    job is "is this really the strongest simpler alternative?" — especially
    compositions of pieces already present (they exist in no paper). An overturned
    challenge requires a new pre-registration, not an argument.
+4. **Establish feasibility before funding comparison**: before any comparative
+   experiment, run at least one single-arm check that a treatment can actually
+   exercise the capability being compared. A shared environmental constraint
+   (tool configuration, discovery cost, budgets) that zeroes every arm is found
+   by one cheap run, not by a challenged campaign — and a comparative result
+   where no arm succeeded measures the environment, not the treatments.
 
 ## During
 
-4. Dispatch hands with the phase-1 gate: every hand answers from retained
+5. Dispatch hands with the phase-1 gate: every hand answers from retained
    evidence BEFORE executing. Reuse quality is scored before spend.
-5. Prefer the cheapest discriminator; escalate fidelity only when the current
+6. Prefer the cheapest discriminator; escalate fidelity only when the current
    level cannot resolve the question. Distinguish "evidence against" from
    "insufficient sensitivity" from "any remaining benefit won't justify the next
    investment".
-6. Keep the cost ledger current; the budget is a ceiling, not a suggestion.
+7. Keep the cost ledger current; the budget is a ceiling, not a suggestion.
 
 ## After
 
-7. Close ONLY under a pre-committed stopping-rule outcome. An inconclusive
+8. Close ONLY under a pre-committed stopping-rule outcome. An inconclusive
    result routes to a decision; it never authorizes scope expansion.
-8. Emit receipts for every acquisition; record the outcome in the ledger.
+9. Emit receipts for every acquisition; record the outcome in the ledger.
+10. For continuation, run `investigate context` and follow `read_first`; generate
+   `HANDOFF.md` only as a replaceable projection. See
+   [`methods/crash-resume-state.md`](methods/crash-resume-state.md).
 
 ## Sharing
 
-9. Before `investigate share`, author the presentation records
+11. Before `investigate share`, author the presentation records
    (`investigate present --file presentation.json`). Every item must be
    grounded, not narrated: each challenge entry carries a stable `ref`
    (`challenge:N`), a `kind` (factual_finding | methodological_observation |
