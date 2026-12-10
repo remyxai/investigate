@@ -22,13 +22,15 @@ Instead of another plausible answer, you get a tested recommendation,
 supporting evidence, unresolved questions, and an investigation that another
 developer or agent can continue.
 
+**[Explore an investigation](https://remyxai.github.io/investigate/example-investigation.html)**
+(no install, no account, runs in your browser)
+
 ![Investigation viewer](docs/viewer-screenshot-crop.png)
 
 Every investigation produces an inspectable record of what was tested, what
-was learned, what remains uncertain, and why a decision was made. Open the
-[interactive example](https://remyxai.github.io/investigate/example-investigation.html)
-(no install needed) or read the
-[complete example](examples/warmup-decision/).
+was learned, what remains uncertain, and why a decision was made. The
+screenshot is a crop; the link above is the complete interactive viewer, and
+[the example](examples/warmup-decision/) is importable.
 
 ## When to use it
 
@@ -60,8 +62,8 @@ question worth answering carefully.
 
 ## Explore an existing investigation (zero API cost)
 
-See the mechanics before spending anything , import the bundled synthetic
-example and inspect it with the CLI:
+Explore the workflow without spending anything. Import the bundled
+synthetic example and inspect it with the CLI:
 
 ```bash
 mkdir -p ~/investigate-demo && cd ~/investigate-demo
@@ -70,12 +72,11 @@ investigate import ~/investigate/examples/warmup-decision/investigation_bundle.j
 investigate context --format markdown   # current state, gaps, reading order
 investigate context --ref close:3       # the decision, on demand
 investigate share                       # local HTML viewer; nothing uploads
-open investigation.html                 # in your browser
+# then open the generated investigation.html in your browser
 ```
 
-No Claude Code or LLM account is needed to explore this , the example is
-synthetic; the workflow, bindings, and supersession machinery are the real
-thing.
+No Claude Code or LLM account is required. The example is synthetic; the
+workflow, bindings, and supersession machinery are the real thing.
 
 ## How it works
 
@@ -93,9 +94,8 @@ Reusable investigation
 Better-informed next decision
 ```
 
-The methodology layer that makes the decisions trustworthy , pre-registration,
-an adversarial baseline challenge, budget ceilings, and pre-committed stopping
-rules, is described in
+The methodology combines pre-registration, adversarial baseline challenges,
+budget ceilings, and pre-committed stopping rules. It is described in
 [`skills/investigate/SKILL.md`](skills/investigate/SKILL.md) and the method
 cards in [`skills/investigate/methods/`](skills/investigate/methods/).
 
