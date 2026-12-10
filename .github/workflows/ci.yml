@@ -83,7 +83,7 @@ jobs:
           escaped = hostile.replace("<", "\\u003c")
           assert escaped in html[start:end], "hostile payload missing from embedded literal"
           mode = json.loads(pathlib.Path("share_out.json").read_text())
-          assert mode.get("mode") == "local-only", f"unexpected share mode: {mode}"
+          assert mode.get("mode") == "local", f"unexpected share mode: {mode}"
           print("viewer generation + full-bundle recovery + hostile-payload containment OK")
           EOF
           mkdir -p restored && cd restored
