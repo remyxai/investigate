@@ -50,7 +50,7 @@ jobs:
           EOF
           /tmp/clean/bin/investigate challenge --submit c.json
           /tmp/clean/bin/investigate decide --lock
-          echo '{"cell":"smoke"}' > e.json
+          echo '{"cell":"smoke","note":"</script><script>alert(1)</script> hostile payload"}' > e.json
           /tmp/clean/bin/investigate ingest e.json --type probe --provenance direct
           /tmp/clean/bin/investigate close --outcome inconclusive --rationale smoke > close_out.json
           CLOSE_ID=$(python3 -c 'import json;print(json.load(open("close_out.json"))["id"])')
@@ -65,7 +65,11 @@ jobs:
           print("close ref resolves:", r["record"]["outcome"])'
           /tmp/clean/bin/investigate export
           test -s investigation_bundle.json
-          /tmp/clean/bin/investigate share > share_out.json || true
+          # stub gist creation: a fake gh earlier in PATH makes share's remote
+          # step fail deterministically; the viewer test can never publish.
+          mkdir -p /tmp/stubbin
+          printf '#!/bin/sh\nexit 1\n' > /tmp/stubbin/gh && chmod +x /tmp/stubbin/gh
+          PATH="/tmp/stubbin:$PATH" /tmp/clean/bin/investigate share > share_out.json || true
           python3 - <<'EOF'
           import json, pathlib
           html = pathlib.Path("investigation.html").read_text()
@@ -73,10 +77,14 @@ jobs:
           end = html.index(");</script>", start)
           embedded = json.loads(json.loads(html[start:end]))
           bundle = json.loads(pathlib.Path("investigation_bundle.json").read_text())
-          assert embedded["format"] == bundle["format"], "embedded bundle not recoverable"
-          assert embedded["question"] == bundle["question"]
-          assert "</script><script>" not in html.split("</head>")[0], "script breakout"
-          print("viewer generation + embedded-bundle recovery OK")
+          assert embedded == bundle, "embedded bundle differs from exported bundle"
+          hostile = "</script><script>alert(1)"
+          assert hostile not in html, "hostile payload broke out of the script element"
+          escaped = hostile.replace("<", "\\u003c")
+          assert escaped in html[start:end], "hostile payload missing from embedded literal"
+          mode = json.loads(pathlib.Path("share_out.json").read_text())
+          assert mode.get("mode") == "local-only", f"unexpected share mode: {mode}"
+          print("viewer generation + full-bundle recovery + hostile-payload containment OK")
           EOF
           mkdir -p restored && cd restored
           /tmp/clean/bin/investigate import ../investigation_bundle.json
