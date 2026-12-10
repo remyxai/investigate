@@ -22,14 +22,19 @@ Mitigation status legend: **tested** = exercised by an automated check;
 | Stale or misbound knowledge presented as current | Revised closes, corrected evidence, challenges attached to the wrong design | Close supersession; presentation staleness bindings (`stale_close`, `stale_evidence`); challenge submissions must bind to the exact reviewed pre-registration digest; citation classification flags partial grounding | implemented | Detection is not repair; stale records remain visible as history |
 | Ledger tampering | Direct SQLite edits | Ledger is append-mostly; exports carry content digests; `investigate verify` re-checks recorded consistency (recorded digests vs payloads, bundle structure) | implemented | `verify` performs specific consistency checks, not comprehensive tamper detection; a determined local attacker with write access can edit anything — treat the export digest chain as the integrity anchor |
 
-## Outstanding release requirements
+## Status: public alpha
 
-- Security fixtures: tests asserting the documented mitigations actually
-  refuse (hostile import paths, tampered manifests **without** digests,
-  redaction edge cases, stale bindings surfaced) — documenting a threat does
-  not establish its mitigation.
-- Sanitized, reproducible public example; repository-history audit before any
-  visibility change.
+The repository history has been audited (credentials, customer names,
+internal references) before becoming public. Automated fixtures now cover the
+viewer embedding boundary (hostile `</script>` payload containment and
+bundle recovery, unit + CI) and the local-only share default. Still
+outstanding for later releases:
+
+- Security fixtures for the remaining implemented mitigations (hostile
+  import paths and tampered manifests are covered; manifest-absent bundles,
+  redaction edge cases, and stale-binding surfacing need dedicated negative
+  fixtures).
+- Third-party dependency and supply-chain policy.
 
 ## Reporting
 
