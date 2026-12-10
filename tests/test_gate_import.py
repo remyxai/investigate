@@ -285,6 +285,7 @@ class TestGate:
         second = json.loads(run("ingest", "results.json",
                                 cwd=investigation).stdout)
         assert second["superseded_entries"] == 1
+        assert second["superseded_entry_ids"] == [1]
 
         assert run("export", cwd=investigation).returncode == 0
         bundle = json.loads(

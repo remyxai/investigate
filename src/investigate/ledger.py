@@ -240,3 +240,54 @@ class Ledger:
                     "UPDATE entries SET notes=? WHERE id=?",
                     (json.dumps(prior), prior_id))
         return close_id
+
+    def revise_apply(self, close_data: dict,
+                     presentation: dict, entry_notes: str) -> int:
+        """Apply a revision atomically: close + presentation meta + entry.
+
+        All three mutations commit in a single transaction; any failure rolls
+        back so a revision can never leave a revised decision without its
+        corresponding presentation (or vice versa).
+        """
+        presentation_json = json.dumps(presentation, ensure_ascii=False)
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            rows = self.db.execute(
+                "SELECT id, notes FROM entries WHERE kind='close' ORDER BY id"
+            ).fetchall()
+            pending = []
+            for row in rows:
+                try:
+                    prior = json.loads(row["notes"] or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if prior.get("superseded_by"):
+                    continue
+                if prior.get("prereg_ref") not in (None, close_data.get("prereg_ref")):
+                    continue
+                pending.append((row["id"], prior))
+            cur = self.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "close", 0.0, json.dumps(close_data), utc_now()))
+            close_id = cur.lastrowid
+            for prior_id, prior in pending:
+                prior["superseded_by"] = f"close:{close_id}"
+                self.db.execute(
+                    "UPDATE entries SET notes=? WHERE id=?",
+                    (json.dumps(prior), prior_id))
+            self.db.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("presentation",
+                 json.dumps({**presentation, "_close_ref": f"close:{close_id}"},
+                            ensure_ascii=False)))
+            self.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "presentation", 0.0, entry_notes, utc_now()))
+            self.db.commit()
+            return close_id
+        except Exception:
+            self.db.rollback()
+            raise
