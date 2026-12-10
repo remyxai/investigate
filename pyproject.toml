@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "investigate-cli"
 version = "0.1.0"
 description = "Turn engineering questions into experiments."
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "investigate contributors" }]
 keywords = ["experimentation", "engineering-decisions", "coding-agents", "pre-registration"]
