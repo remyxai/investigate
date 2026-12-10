@@ -718,3 +718,21 @@ class TestRedactionEdges:
         assert clean_text(None) == ""
         assert clean_text(0) == "0"
         assert clean_text(False) == "False"
+
+
+class TestViewerPublication:
+    """The generic viewer served by GitHub Pages must stay in sync with the
+    packaged copy (share links point at docs/viewer/view.html)."""
+
+    def test_published_viewer_matches_packaged_copy(self):
+        import investigate
+        from pathlib import Path as _P
+        pkg = _P(investigate.__file__).parent / "viewer" / "view.html"
+        published = _P(__file__).resolve().parent.parent / "docs" / "viewer" / "view.html"
+        assert pkg.is_file() and published.is_file()
+        assert pkg.read_bytes() == published.read_bytes(), (
+            "docs/viewer/view.html differs from src/investigate/viewer/view.html; "
+            "publish them together (Pages serves docs/)")
+        html = published.read_text()
+        assert "investigate import" in html and "Made with" in html
+        assert "continue from" not in html  # digest-only pointer removed

@@ -472,15 +472,19 @@ function render(b) {
 
       ${skill.name ? `<div class="install">
         <h2>Continue this investigation</h2>
-        <p>Import this bundle and pick up the open questions:</p>
-        <code>${esc(skill.install)}</code>
-        <p>Then: <code style="display:inline;background:var(--text);color:var(--accent-soft);padding:.15rem .4rem;border-radius:4px;font-size:.76rem">/investigate continue from ${esc(manifest.digest?.slice(0,8) || 'this bundle')}</code></p>
-        <p class="meta-line">${esc(skill.method_cards||'')} method cards · CLI: ${esc(skill.cli||'')}</p>
+        <p>Any coding agent can pick up the open questions. Download the
+        bundle with the button below, then:</p>
+        <code>pipx install git+https://github.com/remyxai/investigate.git
+mkdir pick-up && cd pick-up
+investigate import /path/to/investigation_bundle.json
+investigate context --format markdown   # decision, gaps, reading order</code>
+        ${window._srcUrl ? `<p class="meta-line">Bundle source: <a href="${esc(window._srcUrl)}" style="color:var(--accent)">${esc(window._srcUrl)}</a></p>` : ''}
+        <p class="meta-line">${esc(skill.method_cards||'')} method cards · Made with <a href="https://github.com/remyxai/investigate" style="color:var(--accent)">Investigate</a></p>
       </div>` : ''}
 
       <div class="actions">
         <button onclick="downloadEvidence()" class="primary">${close?.outcome ? 'Download bundle' : 'Download investigation'}</button>
-        ${skill.install ? '<button onclick="copyInstall()">Copy install</button>' : ''}
+        <button onclick="copyInstall()">Copy import commands</button>
       </div>
     </div>
   `;
@@ -492,9 +496,11 @@ function render(b) {
 
 function copyUrl() { navigator.clipboard.writeText(window._srcUrl).then(()=>alert('URL copied')); }
 function copyInstall() {
-  const s = window._bundle?.skill;
-  if (!s) return;
-  navigator.clipboard.writeText(s.install + '\n# then: ' + s.invoke).then(()=>alert('Copied'));
+  const cmd = 'pipx install git+https://github.com/remyxai/investigate.git\n'
+    + 'mkdir pick-up && cd pick-up\n'
+    + 'investigate import /path/to/investigation_bundle.json\n'
+    + 'investigate context --format markdown';
+  navigator.clipboard.writeText(cmd).then(()=>alert('Import commands copied'));
 }
 
 loadBundle();
