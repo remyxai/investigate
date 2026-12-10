@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from pathlib import PurePath
+from pathlib import PurePath, PurePosixPath
 from typing import Any, Optional
 
 from . import prereg as P
@@ -98,6 +98,24 @@ def select_presentation(ledger: Ledger, prereg: Optional[dict]) -> tuple:
     wanted = _prereg_ref(prereg)
     bound = doc.get("_prereg_ref")
     if bound == wanted:
+        # An explicit design binding is necessary but not sufficient: the
+        # recommendation must also match the authoritative close and the
+        # evidence it was authored against. A new close under the same design
+        # (or corrected evidence) makes the stored summary stale.
+        bound_close = doc.get("_close_ref")
+        if bound_close:
+            close_row, _, _ = select_close(ledger, prereg)
+            current_close = f"close:{close_row['id']}" if close_row else None
+            if current_close != bound_close:
+                return None, "stale_close"
+        evidence_binding = doc.get("_evidence_binding")
+        if isinstance(evidence_binding, dict) and evidence_binding:
+            for ref, digest in evidence_binding.items():
+                info = classify_source(ledger, str(ref))
+                if (info["status"] != "active"
+                        or (info["digest"] and digest
+                            and info["digest"] != digest)):
+                    return None, "stale_evidence"
         return doc, "explicit"
     if bound:
         return None, "stale"
@@ -221,9 +239,26 @@ def _active_evidence(ledger: Ledger, gaps: list) -> list:
     result = []
     for entry, meta in sorted(active.values(), key=lambda item: item[0]["id"]):
         digest = clean_text(meta.get("source_sha") or meta.get("sha"), 128)
+        raw_file = clean_text(meta.get("file"), 240)
+        name = _safe_filename(raw_file)
+        # Recorded metadata is retained even when the payload file is absent,
+        # but availability is reported so consumers never treat a recorded
+        # citation as an integrity-verified one. Evidence materializes
+        # relative to the investigation root (or an arms/ subdirectory); the
+        # projection itself never reads evidence bodies.
+        available = False
+        if raw_file and not raw_file.startswith(("/", "\\")):
+            candidate = PurePosixPath(raw_file.replace("\\", "/"))
+            if ".." not in candidate.parts:
+                resolved = (ledger.root.parent / candidate).resolve()
+                base = ledger.root.parent.resolve()
+                available = resolved.is_file() and (
+                    resolved == base or resolved.is_relative_to(base)
+                )
         item = {
             "ref": f"evidence:{entry['id']}",
-            "file": _safe_filename(meta.get("file")),
+            "file": name,
+            "available": available,
             "digest": digest or None,
             "type": clean_text(meta.get("type") or "evidence", 120),
             "provenance": clean_text(meta.get("provenance") or "recorded", 500),
@@ -243,33 +278,86 @@ def _safe_sources(item: dict) -> list:
     return [clean_text(v, 240) for v in values if clean_text(v, 240)][:12]
 
 
-def _source_exists(ledger: Ledger, ref: str) -> bool:
+def _evidence_index(ledger: Ledger) -> tuple:
+    """Index every evidence entry: id -> (meta, superseded), filename -> ids."""
+    index = {}
+    by_file = {}
+    for entry in ledger.entries():
+        if entry["kind"] != "evidence":
+            continue
+        meta = _doc(entry, "notes")
+        if meta is None:
+            continue
+        index[entry["id"]] = (meta, bool(meta.get("superseded_by")))
+        name = _safe_filename(meta.get("file"))
+        if name:
+            by_file.setdefault(name, []).append(entry["id"])
+    return index, by_file
+
+
+def _evidence_digest(meta: dict) -> Optional[str]:
+    return clean_text(meta.get("source_sha") or meta.get("sha"), 128) or None
+
+
+def classify_source(ledger: Ledger, ref: str) -> dict:
+    """One authoritative resolver: active, historical, ambiguous, or missing.
+
+    Filename-based evidence citations are canonicalized to ``evidence:<id>``
+    when exactly one record matches; ambiguity is reported, never guessed.
+    """
+    ref = clean_text(ref, 240)
+    if not ref:
+        return {"status": "missing", "ref": ref, "digest": None}
     if ref == "presentation":
-        return bool(ledger.meta("presentation"))
+        doc, binding = select_presentation(ledger, ledger.prereg_latest())
+        status = "active" if doc and binding not in ("stale", "malformed") else "missing"
+        return {"status": status, "ref": ref, "digest": None}
     if ":" not in ref:
-        return False
+        return {"status": "missing", "ref": ref, "digest": None}
     kind, value = ref.split(":", 1)
-    if kind == "preregistration" and value.isdigit():
-        return ledger.prereg_get(int(value)) is not None
-    if kind == "challenge" and value.isdigit():
-        return ledger.challenge_get(int(value)) is not None
-    if kind == "gathered" and value.isdigit():
-        return any(g["id"] == int(value) for g in ledger.gather_all())
-    if kind == "gate" and value.isdigit():
-        return any(g["id"] == int(value) for g in ledger.gate_all())
-    if kind in {"close", "direct_execution"} and value.isdigit():
+    digit = value.isdigit()
+    if kind == "preregistration" and digit:
+        row = ledger.prereg_get(int(value))
+        if row:
+            latest = ledger.prereg_latest()
+            status = "active" if latest and row["id"] == latest["id"] else "historical"
+            return {"status": status, "ref": ref, "digest": None}
+    elif kind == "challenge" and digit:
+        row = ledger.challenge_get(int(value))
+        if row:
+            current, _, _ = select_challenge(ledger, ledger.prereg_latest())
+            status = "active" if current and row["id"] == current["id"] else "historical"
+            return {"status": status, "ref": ref, "digest": None}
+    elif kind in {"gathered", "gate"} and digit:
+        rows = ledger.gather_all() if kind == "gathered" else ledger.gate_all()
+        if any(r["id"] == int(value) for r in rows):
+            return {"status": "active", "ref": ref, "digest": None}
+    elif kind in {"close", "direct_execution"} and digit:
         row = ledger.entry_get(int(value))
-        return bool(row and row["kind"] == kind)
-    if kind == "evidence":
-        for entry in ledger.entries():
-            if entry["kind"] != "evidence":
-                continue
-            if value.isdigit() and entry["id"] == int(value):
-                return True
-            meta = _doc(entry, "notes")
-            if meta and _safe_filename(meta.get("file")) == _safe_filename(value):
-                return True
-    return False
+        if row and row["kind"] == kind:
+            doc = _doc(row, "notes") or {}
+            status = "historical" if doc.get("superseded_by") else "active"
+            return {"status": status, "ref": ref, "digest": None}
+    elif kind == "evidence":
+        index, by_file = _evidence_index(ledger)
+        if digit and int(value) in index:
+            meta, superseded = index[int(value)]
+            return {"status": "historical" if superseded else "active",
+                    "ref": f"evidence:{int(value)}", "digest": _evidence_digest(meta)}
+        name = _safe_filename(value)
+        if name:
+            ids = by_file.get(name, [])
+            active = [i for i in ids if not index[i][1]]
+            if len(active) == 1:
+                meta, _ = index[active[0]]
+                return {"status": "active", "ref": f"evidence:{active[0]}",
+                        "digest": _evidence_digest(meta)}
+            if len(active) > 1:
+                return {"status": "ambiguous", "ref": ref, "digest": None}
+            if ids:
+                return {"status": "historical", "ref": f"evidence:{ids[-1]}",
+                        "digest": _evidence_digest(index[ids[-1]][0])}
+    return {"status": "missing", "ref": ref, "digest": None}
 
 
 def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
@@ -278,45 +366,65 @@ def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
         return []
     findings = []
 
-    def grounded_sources(item: dict) -> list:
+    def classified_sources(item: dict, where: str) -> tuple:
+        """Classify every citation; partial grounding is flagged, never silent."""
         sources = _safe_sources(item)
-        valid = [source for source in sources if _source_exists(ledger, source)]
-        if len(valid) != len(sources) or not valid:
+        resolved = []
+        invalid = []
+        for source in sources:
+            info = classify_source(ledger, source)
+            if info["status"] in ("active", "historical"):
+                resolved.append(info["ref"])
+            else:
+                invalid.append(source)
+        if invalid or not resolved:
+            label = item.get("title") or item.get("learned") or "untitled"
+            detail = "; ".join(f"'{clean_text(s, 120)}' is "
+                               f"{classify_source(ledger, s)['status']}"
+                               for s in invalid) or "no resolvable sources"
             gaps.append({
                 "kind": "ungrounded_presentation_item",
                 "summary": clean_text(
-                    f"Presentation item '{item.get('title') or item.get('learned') or 'untitled'}' "
-                    "has missing or non-stable sources.", 1000),
+                    f"{where} '{label}' has invalid citations: {detail}.",
+                    1000),
                 "ref": "presentation",
             })
-        return valid
+        return resolved, invalid
 
     for item in presentation.get("discoveries", []):
         if not isinstance(item, dict):
             continue
-        sources = grounded_sources(item)
+        sources, invalid = classified_sources(item, "Presentation item")
         if not sources:
             continue
-        findings.append({
+        finding = {
             "kind": clean_text(item.get("kind") or "finding", 80),
             "title": clean_text(item.get("title") or "Finding", 300),
             "finding": clean_text(item.get("finding"), 3000),
             "implication": clean_text(item.get("implication"), 1500),
             "sources": sources,
-        })
+        }
+        if invalid:
+            finding["flagged"] = "partial_citations"
+            finding["invalid_sources"] = invalid
+        findings.append(finding)
     for item in presentation.get("reused_knowledge", []):
         if not isinstance(item, dict):
             continue
-        sources = grounded_sources(item)
+        sources, invalid = classified_sources(item, "Reused knowledge")
         if not sources:
             continue
-        findings.append({
+        finding = {
             "kind": "reused_knowledge",
             "title": clean_text(item.get("learned") or "Reused knowledge", 300),
             "finding": clean_text(item.get("learned"), 3000),
             "implication": clean_text(item.get("applied"), 1500),
             "sources": sources,
-        })
+        }
+        if invalid:
+            finding["flagged"] = "partial_citations"
+            finding["invalid_sources"] = invalid
+        findings.append(finding)
     return findings[:16]
 
 
@@ -401,10 +509,15 @@ def build_context(ledger: Ledger) -> dict:
                 "summary": f"Current {kind} predates explicit pre-registration binding.",
                 "ref": kind if kind == "presentation" else None,
             })
-        elif binding in ("stale", "malformed"):
+        elif binding == "malformed" or binding.startswith("stale"):
+            detail = {
+                "stale": "not bound to the active pre-registration",
+                "stale_close": "authored against a superseded close record",
+                "stale_evidence": "cited evidence changed after authoring",
+            }.get(binding, binding)
             gaps.append({
                 "kind": f"{binding}_{kind}",
-                "summary": f"The stored {kind} is {binding} for the active pre-registration.",
+                "summary": f"The stored {kind} is {detail}.",
                 "ref": kind,
             })
 
@@ -649,9 +762,10 @@ def render_markdown(context: dict) -> str:
     if context["active_evidence"]:
         for item in context["active_evidence"]:
             digest_text = f", digest `{_md(item['digest'])}`" if item.get("digest") else ""
+            missing = "" if item.get("available", True) else " — ⚠ file not present (recorded only)"
             lines.append(
                 f"- `{_md(item['ref'])}` — {_md(item['file'])} "
-                f"({_md(item['type'])}, {_md(item['provenance'])}{digest_text})"
+                f"({_md(item['type'])}, {_md(item['provenance'])}{digest_text}){missing}"
             )
     else:
         lines.append("No active evidence is recorded.")
@@ -660,7 +774,8 @@ def render_markdown(context: dict) -> str:
     if context["reusable_findings"]:
         for item in context["reusable_findings"]:
             refs = ", ".join(f"`{_md(ref)}`" for ref in item["sources"])
-            lines.append(f"- **{_md(item['title'])}:** {_md(item['finding'])}")
+            flag = " ⚠ partial citations" if item.get("flagged") == "partial_citations" else ""
+            lines.append(f"- **{_md(item['title'])}:** {_md(item['finding'])}{flag}")
             if item.get("implication"):
                 lines.append(f"  - Implication: {_md(item['implication'])}")
             lines.append(f"  - Sources: {refs}")
@@ -798,14 +913,26 @@ def resolve_ref(ledger: Ledger, ref: str) -> dict:
                                       "prereg_ref", "superseded_by")
                           if doc.get(key) is not None}
         elif kind == "evidence":
-            matches = [e for e in context["active_evidence"]
-                       if e["ref"] == ref or e["file"] == _safe_filename(value)]
-            if len(matches) == 1:
-                record = matches[0]
-            elif len(matches) > 1:
+            index, _ = _evidence_index(ledger)
+            entry_id = int(value) if value.isdigit() else None
+            if entry_id is None:
+                info = classify_source(ledger, ref)
+                entry_id = (int(info["ref"].split(":", 1)[1])
+                            if info["status"] in ("active", "historical") else None)
+            if entry_id in index:
+                meta, superseded = index[entry_id]
+                record = {
+                    "ref": f"evidence:{entry_id}",
+                    "file": _safe_filename(meta.get("file")),
+                    "digest": _evidence_digest(meta),
+                    "type": clean_text(meta.get("type") or "evidence", 120),
+                    "provenance": clean_text(meta.get("provenance") or "recorded", 500),
+                    "superseded": superseded,
+                }
+            elif not value.isdigit():
                 return {"format": REF_FORMAT, "ref": clean_text(ref, 240),
                         "omitted": True,
-                        "reason": "ambiguous evidence filename; use evidence:<entry-id>"}
+                        "reason": "ambiguous or unknown evidence filename; use evidence:<entry-id>"}
     if record is None:
         return {"format": REF_FORMAT, "ref": clean_text(ref, 240),
                 "omitted": True,

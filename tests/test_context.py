@@ -49,16 +49,24 @@ def prereg(question="Should we ship X?"):
     }
 
 
+def submit_challenge(tmp_path, name, doc):
+    """Submit a challenge bound to the design the challenger reviewed."""
+    rendered = run("challenge", "--render-prompt", cwd=tmp_path)
+    assert rendered.returncode == 0, rendered.stderr
+    binding = json.loads(rendered.stdout)["review_binding"]
+    doc = {**doc, "_review_binding": binding}
+    (tmp_path / name).write_text(json.dumps(doc))
+    assert run("challenge", "--submit", name, cwd=tmp_path).returncode == 0
+
+
 def init_with_prereg(tmp_path, *, lock=False):
     assert run("init", "Should we ship X?", cwd=tmp_path).returncode == 0
     (tmp_path / "prereg.json").write_text(json.dumps(prereg()))
     assert run("decide", "--submit", "prereg.json", cwd=tmp_path).returncode == 0
     if lock:
-        (tmp_path / "challenge.json").write_text(json.dumps({
+        submit_challenge(tmp_path, "challenge.json", {
             "verdict": "upheld", "reasoning": "no stronger composition",
-        }))
-        assert run("challenge", "--submit", "challenge.json",
-                   cwd=tmp_path).returncode == 0
+        })
         assert run("decide", "--lock", cwd=tmp_path).returncode == 0
     return tmp_path
 
@@ -78,16 +86,14 @@ class TestLifecycleAndBinding:
         assert run("decide", "--submit", "p.json", cwd=tmp_path).returncode == 0
         assert context(tmp_path)["lifecycle"]["state"] == "designing"
 
-        (tmp_path / "c.json").write_text(json.dumps({
+        submit_challenge(tmp_path, "c.json", {
             "verdict": "overturned", "reasoning": "a stronger composition exists",
-        }))
-        assert run("challenge", "--submit", "c.json", cwd=tmp_path).returncode == 0
+        })
         assert context(tmp_path)["lifecycle"]["state"] == "redesign_required"
 
-        (tmp_path / "c.json").write_text(json.dumps({
+        submit_challenge(tmp_path, "c.json", {
             "verdict": "upheld", "reasoning": "the composition was added",
-        }))
-        assert run("challenge", "--submit", "c.json", cwd=tmp_path).returncode == 0
+        })
         assert run("decide", "--lock", cwd=tmp_path).returncode == 0
         ready = context(tmp_path)
         assert ready["lifecycle"] == {
@@ -355,3 +361,144 @@ class TestImportPortability:
         assert run("gate", "--add", "new precondition", cwd=tmp_path).returncode == 0
         after = context(tmp_path)["source"]["digest"]
         assert before != after
+
+
+class TestIntegrityBindings:
+    """Regression tests for the PR-2 review findings."""
+
+    def test_challenge_submission_requires_binding_to_the_reviewed_design(self,
+                                                                         tmp_path):
+        init_with_prereg(tmp_path)
+        doc = {"verdict": "upheld", "reasoning": "r"}
+        (tmp_path / "c.json").write_text(json.dumps(doc))
+        refused = run("challenge", "--submit", "c.json", cwd=tmp_path)
+        assert refused.returncode == 3
+        assert "binding mismatch" in refused.stderr
+        assert context(tmp_path)["investigation"]["active_challenge"] is None
+
+        # A binding minted against design v1 must not certify a review of v2.
+        stale_binding = json.loads(
+            run("challenge", "--render-prompt", cwd=tmp_path).stdout
+        )["review_binding"]
+        (tmp_path / "p2.json").write_text(json.dumps(prereg("Revised question?")))
+        assert run("decide", "--submit", "p2.json", cwd=tmp_path).returncode == 0
+        (tmp_path / "stale.json").write_text(json.dumps(
+            {**doc, "_review_binding": stale_binding}))
+        stale = run("challenge", "--submit", "stale.json", cwd=tmp_path)
+        assert stale.returncode == 3 and "binding mismatch" in stale.stderr
+
+        submit_challenge(tmp_path, "fresh.json", doc)
+        projected = context(tmp_path)
+        assert projected["investigation"]["active_challenge"] == "challenge:1"
+        assert projected["investigation"]["challenge_binding"] == "explicit"
+
+    def test_citations_are_classified_and_partial_grounding_is_flagged(self,
+                                                                      tmp_path):
+        from investigate import context as C
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 1}))
+        first = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        second = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+
+        presentation = {
+            "discoveries": [
+                {"title": "Canonical", "finding": "filename cited",
+                 "kind": "factual_finding",
+                 "sources": ["evidence:probe.json", "preregistration:1"]},
+                {"title": "Partial", "finding": "one valid one missing",
+                 "kind": "factual_finding",
+                 "sources": [f"evidence:{second['entry']}",
+                             "evidence:ghost.json"]},
+            ],
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        projected = context(tmp_path)
+        findings = {f["title"]: f for f in projected["reusable_findings"]}
+        assert findings["Canonical"]["sources"][0] == f"evidence:{second['entry']}"
+        partial = findings["Partial"]
+        assert partial["flagged"] == "partial_citations"
+        assert partial["invalid_sources"] == ["evidence:ghost.json"]
+        assert f"evidence:{first['entry']}" not in partial["sources"]
+        assert any(gap["kind"] == "ungrounded_presentation_item"
+                   and "ghost" in gap["summary"]
+                   for gap in projected["validation_gaps"])
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "partial citations" in markdown
+
+        historical = json.loads(run("context", "--ref",
+                                    f"evidence:{first['entry']}",
+                                    cwd=tmp_path).stdout)["record"]
+        assert historical["superseded"] is True
+
+        led = Ledger(tmp_path / ".investigate")
+        led.entry_add("evidence", 0.0, decision="", arm="A",
+                      notes=json.dumps({"file": "probe.json", "sha": "a"}))
+        led.db.commit()
+        assert C.classify_source(led, "evidence:probe.json")["status"] == "ambiguous"
+
+    def test_presentation_goes_stale_after_a_revised_close(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        assert run("close", "--outcome", "reject", cwd=tmp_path).returncode == 0
+        presentation = {
+            "discoveries": [{"title": "Probe", "finding": "X lost",
+                             "kind": "factual_finding",
+                             "sources": ["preregistration:1"]}],
+            "decision_summary": {"headline": "H"},
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        stored = json.loads(
+            Ledger(tmp_path / ".investigate").meta("presentation"))
+        assert stored["_close_ref"] == "close:1"
+        assert context(tmp_path)["investigation"]["presentation_binding"] == "explicit"
+
+        assert run("close", "--outcome", "inconclusive",
+                   cwd=tmp_path).returncode == 0
+        projected = context(tmp_path)
+        assert projected["investigation"]["presentation_binding"] == "stale_close"
+        assert projected["presentation_summary"] is None
+        assert any(gap["kind"] == "stale_close_presentation"
+                   for gap in projected["validation_gaps"])
+
+    def test_presentation_goes_stale_after_corrected_evidence(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 1}))
+        ingested = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+        presentation = {
+            "discoveries": [{"title": "Probe", "finding": "X lost",
+                             "kind": "factual_finding",
+                             "sources": ["evidence:probe.json"]}],
+        }
+        (tmp_path / "presentation.json").write_text(json.dumps(presentation))
+        assert run("present", "--file", "presentation.json",
+                   cwd=tmp_path).returncode == 0
+        stored = json.loads(
+            Ledger(tmp_path / ".investigate").meta("presentation"))
+        assert stored["_evidence_binding"] == {
+            f"evidence:{ingested['entry']}": ingested["sha"]}
+
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        run("ingest", "probe.json", cwd=tmp_path)
+        projected = context(tmp_path)
+        assert projected["investigation"]["presentation_binding"] == "stale_evidence"
+        assert projected["reusable_findings"] == []
+        assert any(gap["kind"] == "stale_evidence_presentation"
+                   for gap in projected["validation_gaps"])
+
+    def test_missing_evidence_file_is_recorded_but_marked_unavailable(self,
+                                                                      tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "results.json").write_text(json.dumps({"v": 1}))
+        ingested = json.loads(run("ingest", "results.json", cwd=tmp_path).stdout)
+        assert context(tmp_path)["active_evidence"][0]["available"] is True
+
+        (tmp_path / "results.json").unlink()
+        after = context(tmp_path)["active_evidence"]
+        assert [e["ref"] for e in after] == [f"evidence:{ingested['entry']}"]
+        assert after[0]["available"] is False
+        markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
+        assert "file not present" in markdown

@@ -45,6 +45,10 @@ def investigation(tmp_path):
     assert run("decide", "--submit", "prereg.json", cwd=tmp_path).returncode == 0
     chal = {"composition_question": "q?", "strongest_alternative": "same",
             "reasoning": "nothing simpler wins", "verdict": "upheld"}
+    binding = json.loads(
+        run("challenge", "--render-prompt", cwd=tmp_path).stdout
+    )["review_binding"]
+    chal["_review_binding"] = binding
     (tmp_path / "chal.json").write_text(json.dumps(chal))
     assert run("challenge", "--submit", "chal.json", cwd=tmp_path).returncode == 0
     assert run("decide", "--lock", cwd=tmp_path).returncode == 0

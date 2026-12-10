@@ -60,6 +60,14 @@ def run(argv):
         capture_output=True, text=True)
 
 
+def submit_bound(doc):
+    """Submit a challenge carrying the binding of the design it reviewed."""
+    binding = json.loads(run(["challenge", "--render-prompt"]).stdout
+                         )["review_binding"]
+    Path("ch.json").write_text(json.dumps({**doc, "_review_binding": binding}))
+    return run(["challenge", "--submit", "ch.json"])
+
+
 class TestCLIGates:
     """End-to-end: the CLI must refuse dispatch until the discipline holds."""
 
@@ -96,9 +104,8 @@ class TestCLIGates:
 
     def test_dispatch_refused_when_overturned(self, inv):
         self._submit_prereg()
-        Path("ch.json").write_text(json.dumps(
-            {"verdict": "overturned", "reasoning": "stronger composite"}))
-        assert run(["challenge", "--submit", "ch.json"]).returncode == 0
+        assert submit_bound(
+            {"verdict": "overturned", "reasoning": "stronger composite"}).returncode == 0
         r = run(["dispatch", "--arm", "A", "--dry-run"])
         assert r.returncode == 3 and "OVERTURNED" in r.stderr
 
@@ -109,9 +116,9 @@ class TestCLIGates:
 
     def test_full_path_locks_and_dispatches_stub(self, inv):
         self._submit_prereg()
-        Path("ch.json").write_text(json.dumps(
-            {"verdict": "upheld", "reasoning": "checked", "composition_question": "c"}))
-        assert run(["challenge", "--submit", "ch.json"]).returncode == 0
+        assert submit_bound(
+            {"verdict": "upheld", "reasoning": "checked",
+             "composition_question": "c"}).returncode == 0
         assert run(["decide", "--lock"]).returncode == 0
         assert run(["arm", "A"]).returncode == 0
         # stub agent: echo a canned valid return from stdin? our runner passes

@@ -92,6 +92,15 @@ def cmd_decide(args) -> int:
     return 2
 
 
+def _prereg_binding(pr) -> dict:
+    """The exact design a challenge must be bound to at review time."""
+    import hashlib
+    canonical = json.dumps(json.loads(pr["doc"]), ensure_ascii=False,
+                           sort_keys=True, separators=(",", ":"))
+    return {"id": pr["id"],
+            "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+
+
 def cmd_challenge(args) -> int:
     led = Ledger(find_root())
     if args.render_prompt:
@@ -99,7 +108,13 @@ def cmd_challenge(args) -> int:
         if not pr:
             print("refused: submit a pre-registration first", file=sys.stderr)
             return 3
-        _print_json({"prompt": D.build_challenge_prompt(json.loads(pr["doc"]))})
+        binding = _prereg_binding(pr)
+        _print_json({
+            "prompt": D.build_challenge_prompt(
+                json.loads(pr["doc"]),
+                prereg_id=binding["id"], prereg_digest=binding["sha256"]),
+            "review_binding": binding,
+        })
         return 0
     if args.submit:
         pr = led.prereg_latest()
@@ -107,6 +122,19 @@ def cmd_challenge(args) -> int:
             print("refused: submit a pre-registration first", file=sys.stderr)
             return 3
         doc = _load_json(args.submit)
+        expected = _prereg_binding(pr)
+        offered = doc.get("_review_binding")
+        if not isinstance(offered, dict) or (
+            offered.get("id") != expected["id"]
+            or offered.get("sha256") != expected["sha256"]
+        ):
+            print(
+                f"challenge binding mismatch: the submission does not certify a "
+                f"review of preregistration:{expected['id']} "
+                f"(sha256 {expected['sha256'][:16]}…) as currently recorded. "
+                "Re-render the challenge prompt against the active design and "
+                "have the challenger review that version.", file=sys.stderr)
+            return 3
         doc["_provenance"] = {"actor": args.actor or "agent",
                               "recorded_at": utc_now()}
         doc["_prereg_ref"] = f"preregistration:{pr['id']}"
@@ -120,7 +148,8 @@ def cmd_challenge(args) -> int:
         doc["_round"] = rounds
         cid = led.challenge_submit(doc)
         _print_json({"record_type": "challenge_recorded", "id": cid,
-                     "round": rounds, "verdict": doc["verdict"]})
+                     "round": rounds, "verdict": doc["verdict"],
+                     "review_binding": doc["_review_binding"]})
         return 0
     print("challenge needs --render-prompt | --submit FILE", file=sys.stderr)
     return 2
@@ -634,6 +663,26 @@ def cmd_present(args) -> int:
         return 3
     doc = json.loads(pathlib.Path(args.file).read_text())
     doc["_prereg_ref"] = f"preregistration:{pr['id']}"
+    # Bind the summary to the authoritative close and the digests of the
+    # evidence it cites, so a later close or corrected evidence marks the
+    # stored recommendation stale instead of silently coexisting with it.
+    records = C.current_records(led)
+    if records["close"]:
+        doc["_close_ref"] = f"close:{records['close']['id']}"
+    evidence_binding = {}
+    for section in ("discoveries", "reused_knowledge", "challenges"):
+        for item in doc.get(section, []) or []:
+            if not isinstance(item, dict):
+                continue
+            cited = list(item.get("sources") or [])
+            if item.get("source"):
+                cited.append(item["source"])
+            for source in cited:
+                info = C.classify_source(led, str(source))
+                if info["status"] in ("active", "historical") and info["digest"]:
+                    evidence_binding[info["ref"]] = info["digest"]
+    if evidence_binding:
+        doc["_evidence_binding"] = evidence_binding
     errors = []
     # Every claim must say what it is and where it comes from — the summary
     # layer corrupts knowledge precisely when items float free of their
