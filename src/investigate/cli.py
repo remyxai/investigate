@@ -672,6 +672,12 @@ def cmd_import(args) -> int:
         if actual_digest != manifest_digest:
             print("refused: bundle manifest digest mismatch", file=sys.stderr)
             return 3
+    else:
+        # Documented conditional verification: bundles without a manifest
+        # digest are accepted, and the operator is told contents are
+        # unverified so the gap is never silent.
+        print("note: bundle carries no manifest digest; contents are not "
+              "verified against a recorded digest chain", file=sys.stderr)
     cwd = Path.cwd().resolve()
 
     def _evidence_path(ev: dict, *, create_parent: bool = False) -> Path:

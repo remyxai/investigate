@@ -681,3 +681,40 @@ class TestShareBoundary:
             (tmp_path / "investigation_bundle.json").read_text())
         assert embedded == bundle
         assert hostile.replace("<", "\\u003c") in html[start:end]
+
+
+class TestImportVerificationDisclosure:
+    """Manifest-absent bundles are accepted, with the gap never silent."""
+
+    def test_manifest_absent_import_warns_and_succeeds(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        assert run("close", "--outcome", "reject", cwd=tmp_path).returncode == 0
+        source = tmp_path / "source"
+        source.mkdir()
+        run("export", "--out", str(source / "b.json"), cwd=tmp_path)
+        bundle = json.loads((source / "b.json").read_text())
+        bundle.pop("manifest", None)
+        (source / "unsigned.json").write_text(json.dumps(bundle))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        imported = run("import", str(source / "unsigned.json"), cwd=dest)
+        assert imported.returncode == 0
+        assert "not verified" in imported.stderr
+        assert context(dest)["lifecycle"]["state"] == "closed"
+
+
+class TestRedactionEdges:
+    """clean_text covers assignment, token, path, and control shapes."""
+
+    def test_redaction_shapes(self):
+        from investigate.context import clean_text
+        assert "SECRET_CANARY" not in clean_text(
+            "api_key=SECRET_CANARY_0123456789 rest")
+        assert "[REDACTED]" in clean_text("token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ12")
+        assert "[REDACTED]" in clean_text("key sk_ABCDEFGHIJKLMNOPQRSTUVWX")
+        assert "[PATH]" in clean_text("see /Users/alice/private/thing")
+        assert "[PATH]" in clean_text("see /var/log/x and /etc/passwd")
+        assert "\x00" not in clean_text("ctrl\x00chars\x01")
+        assert clean_text(None) == ""
+        assert clean_text(0) == "0"
+        assert clean_text(False) == "False"
