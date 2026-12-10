@@ -502,3 +502,78 @@ class TestIntegrityBindings:
         assert after[0]["available"] is False
         markdown = run("context", "--format", "markdown", cwd=tmp_path).stdout
         assert "file not present" in markdown
+
+
+class TestCompactRevision:
+    """`investigate revise`: bookkeeping automated, scientific gates preserved."""
+
+    def _established(self, tmp_path):
+        init_with_prereg(tmp_path, lock=True)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 1}))
+        ingested = json.loads(run("ingest", "probe.json", cwd=tmp_path).stdout)
+        (tmp_path / "presentation.json").write_text(json.dumps({
+            "discoveries": [{
+                "title": "Probe finding", "kind": "factual_finding",
+                "finding": "X measured", "sources": ["evidence:probe.json"],
+            }],
+            "decision_summary": {"headline": "H"},
+        }))
+        assert run("present", "--file", "presentation.json", cwd=tmp_path).returncode == 0
+        assert run("close", "--outcome", "reject", cwd=tmp_path).returncode == 0
+        return ingested
+
+    def test_revision_brief_names_affected_claims(self, tmp_path):
+        self._established(tmp_path)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        brief = run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        assert brief.returncode == 0, brief.stderr
+        payload = json.loads(brief.stdout)
+        assert payload["record_type"] == "revision_brief"
+        assert payload["re_ingested"]["superseded_entries"]
+        affected = payload["affected_presentation_items"]
+        assert affected and affected[0]["title"] == "Probe finding"
+        assert any("evidence:" in ref
+                   for ref in affected[0]["superseded_citations"])
+        assert payload["current_state"]["presentation_binding"] == "stale_evidence"
+        assert "--apply" in payload["apply_usage"]
+
+    def test_apply_validates_before_mutating(self, tmp_path):
+        self._established(tmp_path)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        before = context(tmp_path)
+        # unregistered outcome: refused, nothing changes
+        bad = run("revise", "--apply", "--outcome", "nope",
+                  "--presentation", "p2.json", cwd=tmp_path)
+        assert bad.returncode == 3 and "not a pre-committed row" in bad.stderr
+        # missing presentation: refused BEFORE the close mutates anything
+        missing = run("revise", "--apply", "--outcome", "reject",
+                      cwd=tmp_path)
+        assert missing.returncode == 3 and "presentation" in missing.stderr
+        assert context(tmp_path)["current_decision"]["ref"] == \
+            before["current_decision"]["ref"]
+
+    def test_apply_closes_and_rebinds_in_one_command(self, tmp_path):
+        self._established(tmp_path)
+        (tmp_path / "probe.json").write_text(json.dumps({"v": 2}))
+        run("revise", "--evidence", "probe.json", cwd=tmp_path)
+        (tmp_path / "p2.json").write_text(json.dumps({
+            "discoveries": [{
+                "title": "Corrected", "kind": "factual_finding",
+                "finding": "X corrected", "sources": ["evidence:probe.json"],
+            }],
+        }))
+        applied = run("revise", "--apply", "--outcome", "reject",
+                      "--rationale", "corrected numbers",
+                      "--presentation", "p2.json", cwd=tmp_path)
+        assert applied.returncode == 0, applied.stderr
+        projected = context(tmp_path)
+        assert projected["investigation"]["presentation_binding"] == "explicit"
+        assert projected["current_decision"]["rationale"] == "corrected numbers"
+        stored = json.loads(
+            Ledger(tmp_path / ".investigate").meta("presentation"))
+        assert stored["_close_ref"] == projected["current_decision"]["ref"]
+        assert list(stored["_evidence_binding"])
+        # supersession history preserved
+        assert json.loads(run("context", "--ref", "close:3",
+                              cwd=tmp_path).stdout)["record"]["outcome"] == "reject"

@@ -398,26 +398,20 @@ def cmd_gate(args) -> int:
     return 0
 
 
-def cmd_ingest(args) -> int:
-    """Record a result file as investigation evidence (with digest).
-
-    Evidence lives in the ledger, not just on disk — export embeds what is
-    recorded, and claims cite what is embedded.
-    """
-    led = Ledger(find_root())
+def _ingest_evidence(led, path: Path, ev_type: str, provenance: str) -> dict:
+    """Shared ingest: record the payload, supersede prior active same-name rows."""
     import hashlib
-    path = Path(args.file)
     doc = json.loads(path.read_text())
     sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
     eid = led.entry_add("evidence", 0.0,
                         notes=json.dumps({"file": path.name, "sha": sha,
-                                          "type": args.type,
-                                          "provenance": args.provenance or "",
+                                          "type": ev_type,
+                                          "provenance": provenance or "",
                                           "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
     # One filename names one active evidence payload. Preserve old ledger rows
     # as history, but mark them superseded so export cannot attach today's file
     # contents to yesterday's digest.
-    superseded = 0
+    superseded = []
     for prior in led.entries():
         if prior["id"] == eid or prior["kind"] != "evidence":
             continue
@@ -431,11 +425,192 @@ def cmd_ingest(args) -> int:
         meta["superseded_by"] = eid
         led.db.execute("UPDATE entries SET notes=? WHERE id=?",
                        (json.dumps(meta), prior["id"]))
-        superseded += 1
+        superseded.append(prior["id"])
     led.db.commit()
-    _print_json({"record_type": "evidence_ingested", "entry": eid,
-                 "file": path.name, "sha": sha,
-                 "superseded_entries": superseded})
+    return {"entry": eid, "file": path.name, "sha": sha,
+            "superseded_entries": superseded}
+
+
+def _doc_notes(row) -> Optional[dict]:
+    if not row:
+        return None
+    try:
+        parsed = json.loads(row.get("notes") or "{}")
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _revision_brief(led, ingested: dict) -> dict:
+    """Compact description of what a corrected-evidence revision touches.
+
+    Bookkeeping only: names the affected stored claims and the unresolved
+    obligations. The revised scientific judgment stays with the maintainer —
+    a correction never auto-authorizes a new conclusion.
+    """
+    records = C.current_records(led)
+    # The brief needs the RAW stored presentation even when the projection
+    # would drop it as stale — staleness is precisely what it must describe.
+    try:
+        presentation = json.loads(led.meta("presentation") or "")
+        if not isinstance(presentation, dict):
+            presentation = None
+    except json.JSONDecodeError:
+        presentation = None
+    # The authoritative change signal: the presentation's recorded evidence
+    # bindings (ref -> digest at authoring time) vs the current ledger.
+    changed_refs = set()
+    binding = (presentation or {}).get("_evidence_binding") \
+        if isinstance(presentation, dict) else None
+    if isinstance(binding, dict):
+        for ref, digest in binding.items():
+            info = C.classify_source(led, str(ref))
+            if info["status"] != "active" or (info["digest"] and
+                                              digest and info["digest"] != digest):
+                changed_refs.add(str(ref))
+                changed_refs.add(info["ref"])
+                # walk the supersession chain so filename citations (which
+                # canonicalize to the NEW active id) still match
+                if info["ref"].startswith("evidence:"):
+                    row = led.entry_get(int(info["ref"].split(":", 1)[1]))
+                    successor = (_doc_notes(row) or {}).get("superseded_by") \
+                        if row else None
+                    if successor:
+                        changed_refs.add(f"evidence:{successor}")
+    affected = []
+    if isinstance(presentation, dict):
+        for section in ("discoveries", "reused_knowledge", "challenges"):
+            for item in presentation.get(section, []) or []:
+                if not isinstance(item, dict):
+                    continue
+                cited = {str(s) for s in (item.get("sources") or [])}
+                if item.get("source"):
+                    cited.add(str(item["source"]))
+                item_refs = {r for r in cited if ":" in r}
+                for source in cited:
+                    info = C.classify_source(led, source)
+                    item_refs.add(info["ref"])
+                hit = sorted(item_refs & changed_refs)
+                if hit:
+                    affected.append({
+                        "section": section,
+                        "title": item.get("title") or item.get("learned") or "untitled",
+                        "superseded_citations": hit,
+                    })
+    close = records["close"]
+    return {
+        "record_type": "revision_brief",
+        "re_ingested": ingested,
+        "affected_presentation_items": affected,
+        "current_state": {
+            "lifecycle": C.build_context(led)["lifecycle"],
+            "active_close": f"close:{close['id']}" if close else None,
+            "presentation_binding": records["presentation_binding"],
+        },
+        "unresolved": "The stored presentation cites superseded evidence; "
+                      "revise the decision and re-author the presentation.",
+        "apply_usage": ("investigate revise --apply --outcome <pre-committed label> "
+                        "--rationale TEXT [--limitations TEXT] "
+                        "--presentation FILE"),
+    }
+
+
+def cmd_revise(args) -> int:
+    """Compact correction workflow: bookkeeping automated, judgment preserved.
+
+    Phase 1 (--evidence FILE): re-ingest corrected evidence and print a brief
+    of affected claims and unresolved obligations. Phase 2 (--apply): validate
+    everything up front (registered outcome, presentation file present), then
+    apply the revised close and re-bound presentation through the existing
+    lifecycle machinery. Validation happens BEFORE any mutation so a partial
+    failure never leaves misleading current state.
+    """
+    led = Ledger(find_root())
+    if args.evidence:
+        path = Path(args.evidence)
+        if not path.is_file():
+            print(f"no such evidence file: {path}", file=sys.stderr)
+            return 3
+        ingested = _ingest_evidence(led, path, args.type or "evidence",
+                                    args.provenance or "")
+        _print_json(_revision_brief(led, ingested))
+        return 0
+    if args.apply:
+        pr = led.prereg_latest()
+        if not pr:
+            print("no pre-registration to revise against", file=sys.stderr)
+            return 3
+        rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
+        match = next((o for o in rule
+                      if o.get("label", "").lower() == args.outcome.lower()), None)
+        if not match:
+            print(f"outcome '{args.outcome}' is not a pre-committed row "
+                  f"({[o.get('label') for o in rule]})", file=sys.stderr)
+            return 3
+        pres_path = Path(args.presentation) if args.presentation else None
+        if not pres_path or not pres_path.is_file():
+            print("revise --apply requires --presentation FILE with the "
+                  "re-authored presentation (validate before mutating)",
+                  file=sys.stderr)
+            return 3
+        try:
+            doc = json.loads(pres_path.read_text())
+        except json.JSONDecodeError as e:
+            print(f"presentation file is not valid JSON: {e}", file=sys.stderr)
+            return 3
+        if not isinstance(doc, dict):
+            print("presentation must be a JSON object", file=sys.stderr)
+            return 3
+        # All inputs validated; apply through the existing lifecycle commands.
+        close_data = {"outcome": args.outcome, "decision": match.get("decision"),
+                      "prereg_ref": f"preregistration:{pr['id']}"}
+        if args.rationale:
+            close_data["rationale"] = args.rationale
+        if args.limitations:
+            close_data["limitations"] = args.limitations
+        cid = led.close_add(close_data)
+        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
+        records = C.current_records(led)
+        if records["close"]:
+            doc["_close_ref"] = f"close:{records['close']['id']}"
+        evidence_binding = {}
+        for section in ("discoveries", "reused_knowledge", "challenges"):
+            for item in doc.get(section, []) or []:
+                if not isinstance(item, dict):
+                    continue
+                cited = list(item.get("sources") or [])
+                if item.get("source"):
+                    cited.append(item["source"])
+                for source in cited:
+                    info = C.classify_source(led, str(source))
+                    if info["status"] in ("active", "historical") and info["digest"]:
+                        evidence_binding[info["ref"]] = info["digest"]
+        if evidence_binding:
+            doc["_evidence_binding"] = evidence_binding
+        led.set_meta("presentation", json.dumps(doc, ensure_ascii=False))
+        led.entry_add(kind="presentation", value=0.0, decision="", arm="",
+                      notes=f"revised presentation: {len(doc.get('challenges', []))} "
+                            f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
+                            f"{len(doc.get('discoveries', []))} discoveries")
+        _print_json({"record_type": "revision_applied", "close": cid,
+                     "close_ref": f"close:{cid}",
+                     "evidence_bound": sorted(evidence_binding)})
+        return 0
+    print("revise needs --evidence FILE | (--apply --outcome L --presentation F)",
+          file=sys.stderr)
+    return 2
+
+
+def cmd_ingest(args) -> int:
+    """Record a result file as investigation evidence (with digest).
+
+    Evidence lives in the ledger, not just on disk — export embeds what is
+    recorded, and claims cite what is embedded.
+    """
+    led = Ledger(find_root())
+    _print_json({"record_type": "evidence_ingested",
+                 **_ingest_evidence(led, Path(args.file), args.type,
+                                    args.provenance or "")})
     return 0
 
 
@@ -1111,6 +1286,22 @@ def main() -> int:
     s.add_argument("--type", default="experimental_results")
     s.add_argument("--provenance", default=None)
     s.set_defaults(func=cmd_ingest)
+
+    s = sub.add_parser("revise",
+        help="compact correction workflow: brief, then validated apply")
+    s.add_argument("--evidence", default=None,
+                   help="corrected evidence file: re-ingest + revision brief")
+    s.add_argument("--type", default="evidence")
+    s.add_argument("--provenance", default=None)
+    s.add_argument("--apply", action="store_true",
+                   help="apply the revised close + re-bound presentation")
+    s.add_argument("--outcome", default=None,
+                   help="pre-committed stopping-rule label for the revised close")
+    s.add_argument("--rationale", default=None)
+    s.add_argument("--limitations", default=None)
+    s.add_argument("--presentation", default=None,
+                   help="re-authored presentation JSON file")
+    s.set_defaults(func=cmd_revise)
 
     s = sub.add_parser("import"); s.add_argument("file",
         help="path to investigation_bundle.json")
