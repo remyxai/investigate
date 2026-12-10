@@ -151,7 +151,7 @@ and [security considerations](SECURITY.md).
 
 ## Contributing, security, license
 
-The most useful first contribution: **open an issue describing a difficult
-engineering decision you're working through**. Whether Investigate would
-help with it teaches us more than a PR. Security issues: see
-[SECURITY.md](SECURITY.md). MIT license.
+**Feel free to open an issue describing a challenging
+engineering decision you're working through**. 
+Security issues: see [SECURITY.md](SECURITY.md). 
+MIT license.
