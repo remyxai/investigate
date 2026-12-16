@@ -2,9 +2,10 @@
 
 **Turn engineering questions into evidence-backed decisions.**
 
-Investigate is an open-source Claude Code skill and local-first CLI that helps
+Investigate is an open-source skill, local-first CLI, and MCP server that helps
 your coding agent systematically investigate engineering tradeoffs, run
-targeted experiments, and preserve what it learns.
+targeted experiments, and preserve what it learns. It works with any MCP
+agent: Claude Code, Codex, Cursor, Windsurf.
 
 Use it when reading the code or generating a solution isn't enough to know
 what actually works. Every investigation leaves behind knowledge that future
@@ -46,21 +47,28 @@ screenshot is a crop; the link above is the complete interactive viewer, and
 
 ## Quickstart
 
-Prerequisites: Python 3.10+, [pipx](https://pipx.pypa.io/), and
-[Claude Code](https://claude.com/claude-code).
+Prerequisites: Python 3.10+ and [pipx](https://pipx.pypa.io/).
+
+```bash
+pipx install investigate-cli[mcp]
+```
+
+That single install covers the CLI, the MCP server, and the skill. Skill
+hosts copy the skill into their skills directory; MCP clients register
+`investigate-mcp` (per-client setup: [docs/verify-install.md](docs/verify-install.md)).
+
+Skill example (Claude Code):
 
 ```bash
 git clone https://github.com/remyxai/investigate ~/investigate
-pipx install ~/investigate
-
 mkdir -p ~/.claude/skills
 cp -r ~/investigate/skills/investigate ~/.claude/skills/
 ```
 
-Then open Claude Code in your project and invoke `/investigate` with a
-question worth answering carefully.
+Then invoke `/investigate` in your project with a question worth answering
+carefully.
 
-## Any MCP agent (Cursor, Windsurf, Codex, ...)
+## Any MCP agent
 
 The same methodology is also an MCP stdio server — same CLI core, same
 SQLite ledger, same refusals:
@@ -113,7 +121,7 @@ investigate share                       # local HTML viewer; nothing uploads
 # then open the generated investigation.html in your browser
 ```
 
-No Claude Code or LLM account is required. The example is synthetic; the
+No agent or LLM account is required. The example is synthetic; the
 workflow, bindings, and supersession machinery are the real thing.
 
 ## How it works

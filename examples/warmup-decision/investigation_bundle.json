@@ -96,7 +96,7 @@
  "hands": [],
  "manifest": {
   "challenge_count": 1,
-  "digest": "0f1f4d7b89346aab004e2fbcfaadd7d7778cdcf0d13c0ed269e23c198db47441",
+  "digest": "350eab52f85d55aebf00baa1ff0f87309d47a32d05fdaa6b4126546b163ebd38",
   "entry_count": 3,
   "hand_count": 0,
   "prereg_count": 1
@@ -223,7 +223,7 @@
  "recorded_acquisition_minutes": 0,
  "skill": {
   "cli": "pip install investigate-cli",
-  "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
+  "install": "pipx install investigate-cli[mcp]",
   "invoke": "/investigate <your engineering question>",
   "method_cards": 7,
   "name": "investigate"

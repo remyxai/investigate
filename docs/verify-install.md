@@ -1,8 +1,8 @@
 # Verify your investigate MCP install
 
-One page, four clients. The server is the same binary everywhere
-(`investigate-mcp`, from `pipx install investigate-cli[mcp]`); only the
-registration differs.
+The server is the same binary everywhere (`investigate-mcp`, from
+`pipx install investigate-cli[mcp]`). Registration differs per client; the
+checks after it do not.
 
 ## Step 0: verify the server itself (before any client)
 
@@ -16,49 +16,22 @@ runs the full lifecycle in `walkthrough-demo/`. If it prints
 `OK: full lifecycle over MCP`, the server is good and any client problem is
 registration, not the server.
 
-## Claude Code
+## Register
 
-Project scope (committed with the repo; the whole team gets it):
+Most clients read the same JSON block:
 
 ```json
-// .mcp.json at the project root
 { "mcpServers": { "investigate": { "command": "investigate-mcp" } } }
 ```
 
-User scope (all projects):
+| Client | Where the block goes |
+| --- | --- |
+| Claude Code | `.mcp.json` at the project root, or `claude mcp add --scope user investigate -- investigate-mcp` |
+| Codex | TOML instead of JSON: `[mcp_servers.investigate]` with `command = "investigate-mcp"` in `~/.codex/config.toml` |
+| Cursor | `.cursor/mcp.json` at the project root, or Settings -> MCP -> Add server |
+| Windsurf | `mcp_config.json` in the Windsurf/Codeium config directory |
 
-```bash
-claude mcp add --scope user investigate -- investigate-mcp
-```
-
-Headless `claude -p` discovers user-scoped servers from 2.1.348 onward.
-Pre-approve the tools for unattended runs:
-
-```bash
-claude -p "your prompt" --allowedTools "mcp__investigate__*"
-```
-
-Verified 2026-12-16 on 2.1.348: full lifecycle ran headless with this setup.
-
-## Cursor
-
-`.cursor/mcp.json` at the project root, same shape as `.mcp.json` above, or
-Settings -> MCP -> Add server. Reload from the MCP settings panel after
-editing.
-
-## Windsurf
-
-`~/.codeium/windsurf/mcp_config.json`, same shape; then Refresh in the MCP
-panel.
-
-## Codex
-
-`~/.codex/config.toml`:
-
-```toml
-[mcp_servers.investigate]
-command = "investigate-mcp"
-```
+Reload the client's MCP panel after editing.
 
 ## Verify inside the client
 
@@ -80,6 +53,17 @@ What good looks like:
   before a locked design is refused;
 - the share tool writes `investigation_bundle.json` and a viewer HTML locally
   and uploads nothing unless you pass `publish: true`.
+
+## Unattended runs
+
+Headless flags differ per client. Claude Code, for example:
+
+```bash
+claude -p "your prompt" --allowedTools "mcp__investigate__*"
+```
+
+Verified 2026-12-16 on Claude Code 2.1.348: the full lifecycle ran headless
+this way.
 
 If the tools do not appear, re-check Step 0 first: a client-side failure is
 almost always a PATH or registration-JSON problem, not a server problem.

@@ -691,7 +691,8 @@ def export_bundle(out: Optional[Path] = None, root=None) -> dict:
         "execution_gate": led.gate_all(),
         "skill": {
             "name": "investigate",
-            "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
+            "install": "pipx install investigate-cli[mcp]",
+            "register": "per-client setup: docs/verify-install.md in the repo",
             "invoke": "/investigate <your engineering question>",
             "method_cards": 7,
             "cli": "pip install investigate-cli"
