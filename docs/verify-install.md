@@ -29,6 +29,7 @@ Most clients read the same JSON block:
 | Claude Code | `.mcp.json` at the project root, or `claude mcp add --scope user investigate -- investigate-mcp` |
 | Codex | TOML instead of JSON: `[mcp_servers.investigate]` with `command = "investigate-mcp"` in `~/.codex/config.toml` |
 | Cursor | `.cursor/mcp.json` at the project root, or Settings -> MCP -> Add server |
+| Gemini CLI | `.gemini/settings.json` at the project root (same JSON block) |
 | Windsurf | `mcp_config.json` in the Windsurf/Codeium config directory |
 
 Reload the client's MCP panel after editing.
@@ -53,6 +54,16 @@ What good looks like:
   before a locked design is refused;
 - the share tool writes `investigation_bundle.json` and a viewer HTML locally
   and uploads nothing unless you pass `publish: true`.
+
+## Verification status
+
+| Client | Status |
+| --- | --- |
+| Claude Code | Verified 2026-12-16 (2.1.348): full lifecycle headless via `--allowedTools "mcp__investigate__*"` |
+| Codex CLI | Registered. Server connects and tools are discovered, but headless exec denies MCP tool calls under every non-bypass approval mechanism (tested 0.151.0 and 0.178.0). Needs an interactive session or a deliberate bypass to verify. |
+| Gemini CLI | Registered. Server connects and instructions load, but headless mode never declares the MCP tools to the model (tested 0.74.0, project and user settings, `tools.autoAccept`). Needs an interactive session to verify. |
+| Cursor | Registered, unverified. Headless MCP in Cursor CLI is unreliable per upstream forums; verify in the IDE. |
+| Windsurf | Registered, unverified. |
 
 ## Unattended runs
 

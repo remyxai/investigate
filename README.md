@@ -5,7 +5,7 @@
 Investigate is an open-source skill, local-first CLI, and MCP server that helps
 your coding agent systematically investigate engineering tradeoffs, run
 targeted experiments, and preserve what it learns. It works with any MCP
-agent: Claude Code, Codex, Cursor, Windsurf.
+agent.
 
 Use it when reading the code or generating a solution isn't enough to know
 what actually works. Every investigation leaves behind knowledge that future
