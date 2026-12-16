@@ -66,7 +66,7 @@ matrix stays honest.
 | Claude Code | Verified 2026-12-16 (2.1.348): full lifecycle headless via `--allowedTools "mcp__investigate__*"` |
 | Codex CLI | Verified 2026-12-16 (0.178.0): full lifecycle headless via `codex exec --dangerously-bypass-approvals-and-sandbox`. Without the bypass, exec denies MCP tool calls under every approval mechanism (per-server `approval_mode` included); the flag is documented for externally-sandboxed environments only. |
 | Gemini CLI | Verified 2026-12-16 (0.74.0): full lifecycle headless with `--allowed-mcp-server-names investigate --approval-mode auto_edit`, `GEMINI_API_KEY` set, `GEMINI_CLI_TRUST_WORKSPACE=true`. Without `--allowed-mcp-server-names` the server connects but its tools are never declared to the model. |
-| Grok Build (formerly Cursor, renamed 2026-11-30) | Registration verified 2026-12-16 (Grok 2.0.21): registration and discovery work auth-free, including auto-import of Claude Code registrations. Tool calls not exercised (paid sign-in). |
+| Grok Build (formerly Cursor, renamed 2026-11-30) | Registration verified 2026-12-16 (Grok 2.0.21): registration and discovery work auth-free, including auto-import of Claude Code registrations. |
 | Windsurf | Registered, unverified. |
 
 ## Unattended runs
