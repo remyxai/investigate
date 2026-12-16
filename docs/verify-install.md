@@ -61,20 +61,25 @@ What good looks like:
 | --- | --- |
 | Claude Code | Verified 2026-12-16 (2.1.348): full lifecycle headless via `--allowedTools "mcp__investigate__*"` |
 | Codex CLI | Registered. Server connects and tools are discovered, but headless exec denies MCP tool calls under every non-bypass approval mechanism (tested 0.151.0 and 0.178.0). Needs an interactive session or a deliberate bypass to verify. |
-| Gemini CLI | Registered. Server connects and instructions load, but headless mode never declares the MCP tools to the model (tested 0.74.0, project and user settings, `tools.autoAccept`). Needs an interactive session to verify. |
+| Gemini CLI | Verified 2026-12-16 (0.74.0): full lifecycle headless with `--allowed-mcp-server-names investigate --approval-mode auto_edit`, `GEMINI_API_KEY` set, `GEMINI_CLI_TRUST_WORKSPACE=true`. Without `--allowed-mcp-server-names` the server connects but its tools are never declared to the model. |
 | Cursor | Registered, unverified. Headless MCP in Cursor CLI is unreliable per upstream forums; verify in the IDE. |
 | Windsurf | Registered, unverified. |
 
 ## Unattended runs
 
-Headless flags differ per client. Claude Code, for example:
+Headless flags differ per client.
 
 ```bash
+# Claude Code 2.1.348, verified 2026-12-16 (full lifecycle):
 claude -p "your prompt" --allowedTools "mcp__investigate__*"
+
+# Gemini CLI 0.74.0, verified 2026-12-16 (full lifecycle):
+GEMINI_CLI_TRUST_WORKSPACE=true gemini --allowed-mcp-server-names investigate \
+  --approval-mode auto_edit -p "your prompt"   # with GEMINI_API_KEY set
 ```
 
-Verified 2026-12-16 on Claude Code 2.1.348: the full lifecycle ran headless
-this way.
+Codex CLI headless (`codex exec`) denies MCP tool calls under every
+non-bypass approval mechanism; status tracked in the matrix above.
 
 If the tools do not appear, re-check Step 0 first: a client-side failure is
 almost always a PATH or registration-JSON problem, not a server problem.
