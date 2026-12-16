@@ -31,8 +31,14 @@ User scope (all projects):
 claude mcp add --scope user investigate -- investigate-mcp
 ```
 
-Known limit: headless `claude -p` does not discover user- or project-scoped
-servers — verify in an interactive session.
+Headless `claude -p` discovers user-scoped servers from 2.1.348 onward.
+Pre-approve the tools for unattended runs:
+
+```bash
+claude -p "your prompt" --allowedTools "mcp__investigate__*"
+```
+
+Verified 2026-12-16 on 2.1.348: full lifecycle ran headless with this setup.
 
 ## Cursor
 
