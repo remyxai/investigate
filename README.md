@@ -78,13 +78,22 @@ Register it in your agent (project scope keeps it with the repo):
 
 Tools: `investigate_start` (begins an investigation, returns the routing
 prediction), `investigate_predict` (known/novel + cost before spending),
-`investigate_decide` (pre-register the design), `investigate_challenge`
-(renders the adversarial review prompt; submit the verdict bound to the
-exact design version), `investigate_evaluate` (record evidence at F0/F1/F2),
+`investigate_decide` (pre-register, then lock after a challenge is upheld),
+`investigate_challenge` (renders the adversarial review prompt; submit the
+verdict bound to the exact design version, or run a configured reviewer
+server-side), `investigate_evaluate` (record evidence at F0/F1/F2),
 `investigate_close` (close under a pre-committed outcome only),
 `investigate_context` (continuation context for any agent),
 `investigate_revise` (corrected-evidence brief + bound apply),
 `investigate_share` (portable bundle + viewer, local by default).
+
+Verify any install in one minute, no agent needed:
+
+```bash
+python examples/mcp-walkthrough/walkthrough.py investigate-mcp
+```
+
+Per-client registration and in-client checks: [docs/verify-install.md](docs/verify-install.md).
 
 One investigation per working directory — the server operates on the
 directory your agent opened it in.
