@@ -12,8 +12,9 @@ from pathlib import Path
 
 from . import __version__
 from . import context as C
+from . import core as K
+from .core import InvestigateError
 from . import dispatch as D
-from . import prereg as P
 from .ledger import Ledger, find_root, utc_now
 from .receipts import emit_receipt
 
@@ -32,125 +33,51 @@ def _print_json(obj) -> None:
 # --- subcommands ---------------------------------------------------------
 
 def cmd_init(args) -> int:
-    root = Path.cwd() / ".investigate"
-    root.mkdir(exist_ok=False)
-    led = Ledger(root)
-    led.set_meta("question", args.question)
-    led.set_meta("created_at", utc_now())
-    _print_json({"record_type": "investigation", "root": str(root),
-                 "question": args.question, "version": __version__})
+    try:
+        record = K.init_investigation(Path.cwd(), args.question)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    record["version"] = __version__
+    _print_json(record)
     return 0
 
 
 def cmd_gather(args) -> int:
-    led = Ledger(find_root())
-    gid = led.gather_add(args.kind, args.ref, args.note or "")
-    _print_json({"record_type": "gathered", "id": gid, "kind": args.kind,
-                 "ref": args.ref})
+    _print_json(K.gather(args.kind, args.ref, args.note or ""))
     return 0
 
 
 def cmd_decide(args) -> int:
-    led = Ledger(find_root())
-    if args.render_prompt:
-        q = led.meta("question")
-        _print_json({"prompt": D.build_decide_prompt(q, led.gather_all())})
-        return 0
-    if args.submit:
-        doc = _load_json(args.submit)
-        doc["_provenance"] = {"actor": args.actor or "agent",
-                              "recorded_at": utc_now()}
-        if getattr(args, "amendment_note", None):
-            doc["_amendment_note"] = args.amendment_note
-        try:
-            P.validate_prereg(doc)
-        except P.PreregError as e:
-            print(e.args[0], file=sys.stderr)
-            return 2
-        pid = led.prereg_submit(doc)
-        _print_json({"record_type": "prereg_submitted", "id": pid,
-                     "note": "validate + challenge, then 'decide lock'"})
-        return 0
-    if args.lock:
-        records = C.current_records(led)
-        pr = records["prereg"]
-        reason = P.lock_check(
-            records["prereg_doc"], records["challenge_doc"],
-            pr["status"] if pr else None,
-        )
-        if reason and reason.startswith("pre-registration is"):
-            led.prereg_lock(pr["id"])
-            _print_json({"record_type": "prereg_locked", "id": pr["id"]})
+    try:
+        if args.render_prompt:
+            _print_json(K.decide_render_prompt())
             return 0
-        if reason:
-            print("refused: " + reason, file=sys.stderr)
-            return 3
-        led.prereg_lock(pr["id"])
-        _print_json({"record_type": "prereg_locked", "id": pr["id"]})
-        return 0
+        if args.submit:
+            _print_json(K.decide_submit(_load_json(args.submit), args.actor,
+                                        getattr(args, "amendment_note", None)))
+            return 0
+        if args.lock:
+            _print_json(K.decide_lock())
+            return 0
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     print("decide needs --render-prompt | --submit FILE | --lock", file=sys.stderr)
     return 2
 
 
-def _prereg_binding(pr) -> dict:
-    """The exact design a challenge must be bound to at review time."""
-    import hashlib
-    canonical = json.dumps(json.loads(pr["doc"]), ensure_ascii=False,
-                           sort_keys=True, separators=(",", ":"))
-    return {"id": pr["id"],
-            "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
-
-
 def cmd_challenge(args) -> int:
-    led = Ledger(find_root())
-    if args.render_prompt:
-        pr = led.prereg_latest()
-        if not pr:
-            print("refused: submit a pre-registration first", file=sys.stderr)
-            return 3
-        binding = _prereg_binding(pr)
-        _print_json({
-            "prompt": D.build_challenge_prompt(
-                json.loads(pr["doc"]),
-                prereg_id=binding["id"], prereg_digest=binding["sha256"]),
-            "review_binding": binding,
-        })
-        return 0
-    if args.submit:
-        pr = led.prereg_latest()
-        if not pr:
-            print("refused: submit a pre-registration first", file=sys.stderr)
-            return 3
-        doc = _load_json(args.submit)
-        expected = _prereg_binding(pr)
-        offered = doc.get("_review_binding")
-        if not isinstance(offered, dict) or (
-            offered.get("id") != expected["id"]
-            or offered.get("sha256") != expected["sha256"]
-        ):
-            print(
-                f"challenge binding mismatch: the submission does not certify a "
-                f"review of preregistration:{expected['id']} "
-                f"(sha256 {expected['sha256'][:16]}…) as currently recorded. "
-                "Re-render the challenge prompt against the active design and "
-                "have the challenger review that version.", file=sys.stderr)
-            return 3
-        doc["_provenance"] = {"actor": args.actor or "agent",
-                              "recorded_at": utc_now()}
-        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
-        try:
-            P.validate_challenge(doc)
-        except P.PreregError as e:
-            print("challenge invalid: " + e.args[0], file=sys.stderr)
-            return 2
-        rounds = led.db.execute("SELECT COUNT(*) c FROM challenges"
-                                ).fetchone()["c"] + 1
-        doc["_round"] = rounds
-        cid = led.challenge_submit(doc)
-        _print_json({"record_type": "challenge_recorded", "id": cid,
-                     "round": rounds, "verdict": doc["verdict"],
-                     "review_binding": doc["_review_binding"]})
-        return 0
+    try:
+        if args.render_prompt:
+            _print_json(K.challenge_render_prompt())
+            return 0
+        if args.submit:
+            _print_json(K.challenge_submit(_load_json(args.submit), args.actor))
+            return 0
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     print("challenge needs --render-prompt | --submit FILE", file=sys.stderr)
     return 2
 
@@ -331,43 +258,9 @@ def cmd_verify(args) -> int:
     """Ledger integrity: receipt entries resolve to real artifacts whose
     digests match; hands reference existing arms; closes cite registered
     outcomes. Reports what's missing, altered, or inconsistent."""
-    led = Ledger(find_root())
-    root = find_root()
-    problems = []
-    import hashlib
-    from pathlib import Path as _P
-    for e in led.entries():
-        if e["kind"] == "receipt":
-            try:
-                meta = json.loads(e["notes"] or "{}")
-                rp = _P(meta.get("path", ""))
-                if not rp.exists():
-                    problems.append(f"receipt entry {e['id']}: artifact missing at {rp}")
-                    continue
-                content = rp.read_text()
-                if meta.get("evidence_sha") and meta["evidence_sha"] not in content:
-                    problems.append(f"receipt entry {e['id']}: digest mismatch (artifact altered?)")
-            except (json.JSONDecodeError, OSError) as ex:
-                problems.append(f"receipt entry {e['id']}: unparseable ({ex})")
-        if e["kind"] == "close":
-            try:
-                meta = json.loads(e["notes"] or "{}")
-                pr = led.prereg_latest()
-                if pr:
-                    doc = json.loads(pr["doc"])
-                    labels = [o.get("label") for o in
-                              doc.get("stopping_rule", {}).get("outcomes", [])]
-                    if meta.get("outcome") not in labels:
-                        problems.append(f"close cites unregistered outcome: {meta.get('outcome')}")
-            except (json.JSONDecodeError, KeyError):
-                problems.append(f"close entry {e['id']}: unparseable")
-    arm_names = {a["name"] for a in led.arms()}
-    for h in led.db.execute("SELECT arm, decision FROM hands").fetchall():
-        if h["arm"] not in arm_names:
-            problems.append(f"hand references unknown arm: {h['arm']}")
-    _print_json({"record_type": "verify", "ok": len(problems) == 0,
-                 "problems": problems, "checks": ["receipt_digests", "close_outcomes", "arm_refs"]})
-    return 0 if not problems else 1
+    record = K.verify()
+    _print_json(record)
+    return 0 if record["ok"] else 1
 
 
 def cmd_gate(args) -> int:
@@ -380,250 +273,36 @@ def cmd_gate(args) -> int:
     """
     led = Ledger(find_root())
     if args.add:
-        gid = led.gate_add(args.add, args.source or "")
-        _print_json({"record_type": "gate_condition", "id": gid,
-                     "resolved": False, "source": args.source or ""})
+        _print_json(K.gate_add(args.add, args.source or ""))
         return 0
     if args.resolve:
-        ok = led.gate_resolve(args.resolve, args.note or "")
-        if not ok:
-            print(f"no gate condition {args.resolve}", file=sys.stderr)
-            return 2
-        _print_json({"record_type": "gate_resolved", "id": args.resolve,
-                     "note": args.note or ""})
+        try:
+            _print_json(K.gate_resolve(args.resolve, args.note or ""))
+        except InvestigateError as e:
+            print(e, file=sys.stderr)
+            return e.code
         return 0
-    items = led.gate_all()
-    _print_json({"record_type": "gate", "open": len(led.gate_open()),
-                 "conditions": items})
+    _print_json(K.gate_list())
     return 0
 
 
-def _ingest_evidence(led, path: Path, ev_type: str, provenance: str) -> dict:
-    """Shared ingest: record the payload, supersede prior active same-name rows."""
-    import hashlib
-    doc = json.loads(path.read_text())
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    eid = led.entry_add("evidence", 0.0,
-                        notes=json.dumps({"file": path.name, "sha": sha,
-                                          "type": ev_type,
-                                          "provenance": provenance or "",
-                                          "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
-    # One filename names one active evidence payload. Preserve old ledger rows
-    # as history, but mark them superseded so export cannot attach today's file
-    # contents to yesterday's digest.
-    superseded = []
-    for prior in led.entries():
-        if prior["id"] == eid or prior["kind"] != "evidence":
-            continue
-        try:
-            meta = json.loads(prior.get("notes") or "{}")
-        except json.JSONDecodeError:
-            continue
-        if (prior.get("arm") or prior.get("decision") or
-                meta.get("file") != path.name or meta.get("superseded_by")):
-            continue
-        meta["superseded_by"] = eid
-        led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                       (json.dumps(meta), prior["id"]))
-        superseded.append(prior["id"])
-    led.db.commit()
-    return {"entry": eid, "file": path.name, "sha": sha,
-            "superseded_entries": superseded}
-
-
-def _doc_notes(row) -> Optional[dict]:
-    if not row:
-        return None
-    try:
-        parsed = json.loads(row.get("notes") or "{}")
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _revision_brief(led, ingested: dict) -> dict:
-    """Compact description of what a corrected-evidence revision touches.
-
-    Bookkeeping only: names the affected stored claims and the unresolved
-    obligations. The revised scientific judgment stays with the maintainer —
-    a correction never auto-authorizes a new conclusion.
-    """
-    records = C.current_records(led)
-    # The brief needs the RAW stored presentation even when the projection
-    # would drop it as stale — staleness is precisely what it must describe.
-    try:
-        presentation = json.loads(led.meta("presentation") or "")
-        if not isinstance(presentation, dict):
-            presentation = None
-    except json.JSONDecodeError:
-        presentation = None
-    # The authoritative change signal: the presentation's recorded evidence
-    # bindings (ref -> digest at authoring time) vs the current ledger.
-    changed_refs = set()
-    binding = (presentation or {}).get("_evidence_binding") \
-        if isinstance(presentation, dict) else None
-    if isinstance(binding, dict):
-        for ref, digest in binding.items():
-            info = C.classify_source(led, str(ref))
-            if info["status"] != "active" or (info["digest"] and
-                                              digest and info["digest"] != digest):
-                changed_refs.add(str(ref))
-                changed_refs.add(info["ref"])
-                # walk the FULL supersession chain (cycle-safe) so filename
-                # citations — which canonicalize to the newest active id —
-                # still match after any number of intervening corrections
-                if info["ref"].startswith("evidence:"):
-                    cursor = info["ref"]
-                    seen = set()
-                    while cursor and cursor not in seen:
-                        seen.add(cursor)
-                        changed_refs.add(cursor)
-                        row = led.entry_get(int(cursor.split(":", 1)[1]))
-                        successor = (_doc_notes(row) or {}).get("superseded_by") \
-                            if row else None
-                        cursor = f"evidence:{successor}" if successor else None
-    affected = []
-    if isinstance(presentation, dict):
-        for section in ("discoveries", "reused_knowledge", "challenges"):
-            for item in presentation.get(section, []) or []:
-                if not isinstance(item, dict):
-                    continue
-                cited = {str(s) for s in (item.get("sources") or [])}
-                if item.get("source"):
-                    cited.add(str(item["source"]))
-                item_refs = {r for r in cited if ":" in r}
-                for source in cited:
-                    info = C.classify_source(led, source)
-                    item_refs.add(info["ref"])
-                hit = sorted(item_refs & changed_refs)
-                if hit:
-                    affected.append({
-                        "section": section,
-                        "title": item.get("title") or item.get("learned") or "untitled",
-                        "superseded_citations": hit,
-                    })
-    close = records["close"]
-    return {
-        "record_type": "revision_brief",
-        "re_ingested": {**ingested, "superseded_entries": len(ingested["superseded_entries"])},
-        "affected_presentation_items": affected,
-        "current_state": {
-            "lifecycle": C.build_context(led)["lifecycle"],
-            "active_close": f"close:{close['id']}" if close else None,
-            "presentation_binding": records["presentation_binding"],
-        },
-        "unresolved": "The stored presentation cites superseded evidence; "
-                      "revise the decision and re-author the presentation.",
-        "expected_revision": {"file": ingested["file"], "sha": ingested["sha"]},
-        "apply_usage": ("investigate revise --apply --outcome <pre-committed label> "
-                        "--rationale TEXT [--limitations TEXT] "
-                        "--presentation FILE --revision-sha " + ingested["sha"]),
-    }
-
-
 def cmd_revise(args) -> int:
-    """Compact correction workflow: bookkeeping automated, judgment preserved.
-
-    Phase 1 (--evidence FILE): re-ingest corrected evidence and print a brief
-    of affected claims and unresolved obligations. Phase 2 (--apply): validate
-    everything up front (registered outcome, presentation file present), then
-    apply the revised close and re-bound presentation through the existing
-    lifecycle machinery. Validation happens BEFORE any mutation so a partial
-    failure never leaves misleading current state.
-    """
-    led = Ledger(find_root())
-    if args.evidence:
-        path = Path(args.evidence)
-        if not path.is_file():
-            print(f"no such evidence file: {path}", file=sys.stderr)
-            return 3
-        ingested = _ingest_evidence(led, path, args.type or "evidence",
-                                    args.provenance or "")
-        _print_json(_revision_brief(led, ingested))
-        return 0
-    if args.apply:
-        pr = led.prereg_latest()
-        if not pr:
-            print("no pre-registration to revise against", file=sys.stderr)
-            return 3
-        rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
-        match = next((o for o in rule
-                      if o.get("label", "").lower() == args.outcome.lower()), None)
-        if not match:
-            print(f"outcome '{args.outcome}' is not a pre-committed row "
-                  f"({[o.get('label') for o in rule]})", file=sys.stderr)
-            return 3
-        # Bind the apply to the evidence revision the brief described: the
-        # newest ACTIVE evidence entry must still carry that digest. A newer
-        # correction landing between brief and apply refuses here.
-        if not args.revision_sha:
-            print("revise --apply requires --revision-sha from the revision "
-                  "brief (binds the apply to the reviewed evidence state)",
-                  file=sys.stderr)
-            return 3
-        latest_evidence = None
-        for entry in reversed(led.entries()):
-            if entry["kind"] != "evidence":
-                continue
-            meta = _doc_notes(entry)
-            if meta and not meta.get("superseded_by"):
-                latest_evidence = meta
-                break
-        if not latest_evidence or latest_evidence.get("sha") != args.revision_sha:
-            actual = (latest_evidence or {}).get("sha")
-            print(f"revision binding mismatch: the active evidence digest is "
-                  f"{actual!r}, not {args.revision_sha!r}. A newer correction "
-                  "may have arrived; re-run 'revise --evidence' for a fresh "
-                  "brief.", file=sys.stderr)
-            return 3
-        pres_path = Path(args.presentation) if args.presentation else None
-        if not pres_path or not pres_path.is_file():
-            print("revise --apply requires --presentation FILE with the "
-                  "re-authored presentation (validate before mutating)",
-                  file=sys.stderr)
-            return 3
-        try:
-            doc = json.loads(pres_path.read_text())
-        except json.JSONDecodeError as e:
-            print(f"presentation file is not valid JSON: {e}", file=sys.stderr)
-            return 3
-        if not isinstance(doc, dict):
-            print("presentation must be a JSON object", file=sys.stderr)
-            return 3
-        errors = _validate_presentation(doc)
-        if errors:
-            print("presentation invalid:", file=sys.stderr)
-            for e in errors:
-                print(f"  - {e}", file=sys.stderr)
-            return 3
-        # All inputs validated; apply atomically: close + presentation meta +
-        # presentation entry commit in a single transaction with rollback.
-        close_data = {"outcome": args.outcome, "decision": match.get("decision"),
-                      "prereg_ref": f"preregistration:{pr['id']}"}
-        if args.rationale:
-            close_data["rationale"] = args.rationale
-        if args.limitations:
-            close_data["limitations"] = args.limitations
-        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
-        evidence_binding = _evidence_bindings(led, doc)
-        if evidence_binding:
-            doc["_evidence_binding"] = evidence_binding
-        try:
-            cid = led.revise_apply(
-                close_data,
-                doc,
-                f"revised presentation: {len(doc.get('challenges', []))} "
-                f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
-                f"{len(doc.get('discoveries', []))} discoveries")
-        except Exception as e:
-            print(f"revision rolled back (no partial state applied): {e}",
-                  file=sys.stderr)
-            return 3
-        _print_json({"record_type": "revision_applied", "close": cid,
-                     "close_ref": f"close:{cid}",
-                     "revision_sha": args.revision_sha,
-                     "evidence_bound": sorted(evidence_binding)})
-        return 0
+    """Compact correction workflow: bookkeeping automated, judgment preserved."""
+    try:
+        if args.evidence:
+            _print_json(K.revise_evidence_brief(Path(args.evidence),
+                                                args.type or "evidence",
+                                                args.provenance or ""))
+            return 0
+        if args.apply:
+            _print_json(K.revise_apply(args.outcome,
+                                       Path(args.presentation) if args.presentation else None,
+                                       args.revision_sha, args.rationale,
+                                       args.limitations))
+            return 0
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     print("revise needs --evidence FILE | (--apply --outcome L --presentation F)",
           file=sys.stderr)
     return 2
@@ -635,14 +314,12 @@ def cmd_ingest(args) -> int:
     Evidence lives in the ledger, not just on disk — export embeds what is
     recorded, and claims cite what is embedded.
     """
-    led = Ledger(find_root())
-    ingested = _ingest_evidence(led, Path(args.file), args.type,
-                                args.provenance or "")
-    _print_json({"record_type": "evidence_ingested",
-                 "entry": ingested["entry"], "file": ingested["file"],
-                 "sha": ingested["sha"],
-                 "superseded_entries": len(ingested["superseded_entries"]),
-                 "superseded_entry_ids": ingested["superseded_entries"]})
+    try:
+        _print_json(K.ingest_evidence(Path(args.file), args.type,
+                                      args.provenance or ""))
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     return 0
 
 
@@ -859,231 +536,25 @@ def cmd_import(args) -> int:
     return 0
 
 
-def _validate_presentation(doc: dict) -> list:
-    """Shared structural validation for present and revise --apply.
-
-    Every claim must say what it is and where it comes from — the summary
-    layer corrupts knowledge precisely when items float free of their sources.
-    """
-    errors = []
-    valid_kinds = {"factual_finding", "methodological_observation",
-                   "design_decision", "design_gap", "erratum"}
-
-    def _check(item, where, *, require_ref=False):
-        if not item.get("kind") or item["kind"] not in valid_kinds:
-            errors.append(f"{where}.kind must be one of {sorted(valid_kinds)}")
-        if not item.get("sources"):
-            errors.append(f"{where}.sources must reference at least one "
-                          f"record (e.g. 'challenge:2', 'gathered:3')")
-        if require_ref and not item.get("ref"):
-            errors.append(f"{where}.ref must name the ledger record "
-                          f"(e.g. 'challenge:2') — position is not identity")
-
-    for i, c in enumerate(doc.get("challenges", []) or []):
-        if not c.get("title"):
-            errors.append(f"challenges[{i}].title missing")
-        _check(c, f"challenges[{i}]", require_ref=True)
-        if not (c.get("finding") and c.get("resolution")):
-            errors.append(f"challenges[{i}] needs finding+resolution")
-    for i, d in enumerate(doc.get("discoveries", []) or []):
-        if not (d.get("title") and d.get("finding")):
-            errors.append(f"discoveries[{i}] needs title+finding")
-        _check(d, f"discoveries[{i}]")
-    for i, r in enumerate(doc.get("reused_knowledge", []) or []):
-        if not (r.get("learned") and r.get("applied")):
-            errors.append(f"reused_knowledge[{i}] needs learned+applied")
-        if not r.get("source"):
-            errors.append(f"reused_knowledge[{i}].source missing")
-    return errors
-
-
-def _evidence_bindings(led, doc: dict) -> dict:
-    """Record the digests of every evidence ref the presentation cites."""
-    evidence_binding = {}
-    for section in ("discoveries", "reused_knowledge", "challenges"):
-        for item in doc.get(section, []) or []:
-            if not isinstance(item, dict):
-                continue
-            cited = list(item.get("sources") or [])
-            if item.get("source"):
-                cited.append(item["source"])
-            for source in cited:
-                info = C.classify_source(led, str(source))
-                if info["status"] in ("active", "historical") and info["digest"]:
-                    evidence_binding[info["ref"]] = info["digest"]
-    return evidence_binding
-
-
 def cmd_present(args) -> int:
-    """Author the structured presentation record for this investigation.
-
-    The investigating agent understands what each challenge meant, which
-    prior knowledge it reused, and what the next experiment is; the viewer
-    should never guess that from prose. This stores the agent's own
-    presentation records in the ledger so export carries them and any
-    renderer just displays them.
-    """
-    led = Ledger(find_root())
-    pr = led.prereg_latest()
-    if not pr:
-        print("refused: submit a pre-registration before presentation",
-              file=sys.stderr)
-        return 3
+    """Author the structured presentation record for this investigation."""
     doc = json.loads(pathlib.Path(args.file).read_text())
-    doc["_prereg_ref"] = f"preregistration:{pr['id']}"
-    # Bind the summary to the authoritative close and the digests of the
-    # evidence it cites, so a later close or corrected evidence marks the
-    # stored recommendation stale instead of silently coexisting with it.
-    records = C.current_records(led)
-    if records["close"]:
-        doc["_close_ref"] = f"close:{records['close']['id']}"
-    evidence_binding = _evidence_bindings(led, doc)
-    if evidence_binding:
-        doc["_evidence_binding"] = evidence_binding
-    errors = _validate_presentation(doc)
-    if errors:
-        print("presentation invalid:")
-        for e in errors:
-            print(f"  - {e}")
-        return 1
-    led.set_meta("presentation", json.dumps(doc, ensure_ascii=False))
-    led.entry_add(kind="presentation", value=0.0, decision="", arm="",
-                  notes=f"authored presentation: "
-                        f"{len(doc.get('challenges', []))} challenges, "
-                        f"{len(doc.get('reused_knowledge', []))} reused, "
-                        f"{len(doc.get('discoveries', []))} discoveries")
+    try:
+        K.present(doc)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     print(f"presentation recorded ({args.file})")
     return 0
 
 
 def cmd_export(args) -> int:
-    """Export the investigation as a portable, digest-manifested bundle.
-
-    The bundle is a single JSON document containing the question, all
-    pre-registration versions, challenges, hands (with phase-1/phase-2
-    answers), ledger entries, and gather sources — plus a manifest of
-    content digests for integrity verification. A future cloud store or
-    another developer ingests this; the format is the contract.
-    """
-    led = Ledger(find_root())
-    import hashlib
-    root = find_root()
-
-    preregs = []
-    for r in led.db.execute("SELECT * FROM prereg ORDER BY id").fetchall():
-        preregs.append({"id": r["id"], "status": r["status"],
-                        "doc": json.loads(r["doc"]),
-                        "created_at": r["created_at"],
-                        "locked_at": r["locked_at"]})
-
-    challenges = []
-    for r in led.db.execute("SELECT * FROM challenges ORDER BY id").fetchall():
-        challenges.append({"id": r["id"], "doc": json.loads(r["doc"]),
-                           "created_at": r["created_at"]})
-
-    hands = []
-    for r in led.db.execute("SELECT * FROM hands ORDER BY id").fetchall():
-        hands.append({"id": r["id"], "decision": r["decision"],
-                      "arm": r["arm"], "prompt": r["prompt"][:200] + "..." if len(r["prompt"]) > 200 else r["prompt"],
-                      "raw": (r["raw"] or "")[:500],
-                      "parsed": json.loads(r["parsed"]) if r["parsed"] else None,
-                      "wall_seconds": r["wall_seconds"],
-                      "created_at": r["created_at"]})
-
-    # Extract the authoritative close bound to the active pre-registration.
-    close_data = C.current_records(led)["close_doc"] or {}
-
-    # Extract evidence entries AND embed their actual contents
-    evidence = []
-    for e in led.entries():
-        if e["kind"] == "evidence":
-            try:
-                meta = json.loads(e.get("notes") or "{}")
-                if meta.get("superseded_by"):
-                    continue
-                ev = {"decision": e.get("decision",""), "arm": e.get("arm",""), **meta}
-                # Active evidence must be both present and byte-identical to
-                # the ingested digest. Never attach changed contents to an old
-                # hash or emit a bundle that only claims to carry a payload.
-                fname = meta.get("file", "")
-                if fname:
-                    found = False
-                    for search_dir in [root.parent,
-                                       root.parent / "arms" / (e.get("arm") or "")]:
-                        fpath = search_dir / fname
-                        if not fpath.exists():
-                            continue
-                        found = True
-                        try:
-                            raw = fpath.read_bytes()
-                            actual_sha = hashlib.sha256(raw).hexdigest()[:16]
-                            if meta.get("sha") and actual_sha != meta["sha"]:
-                                print(
-                                    f"export refused: evidence digest mismatch for {fname} "
-                                    f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it",
-                                    file=sys.stderr,
-                                )
-                                return 3
-                            ev["data"] = json.loads(raw)
-                            ev["embedded"] = True
-                        except (json.JSONDecodeError, OSError) as exc:
-                            print(f"export refused: unreadable evidence {fname}: {exc}",
-                                  file=sys.stderr)
-                            return 3
-                        break
-                    if not found:
-                        print(f"export refused: active evidence file missing: {fname}",
-                              file=sys.stderr)
-                        return 3
-                evidence.append(ev)
-            except json.JSONDecodeError:
-                pass
-
-    # Recorded expenditure, kept distinct from the budget ceiling: absent
-    # entries mean nothing was recorded, never that nothing was spent.
-    spend = sum(e["value"] or 0 for e in led.entries()
-                if e["kind"] == "acquisition_minutes")
-
-    bundle = {
-        "format": "investigate-bundle/v1",
-        "exported_at": utc_now(),
-        "close": close_data if close_data else None,
-        "evidence": evidence,
-        "recorded_acquisition_minutes": spend,
-        "execution_gate": led.gate_all(),
-        "skill": {
-            "name": "investigate",
-            "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
-            "invoke": "/investigate <your engineering question>",
-            "method_cards": 7,
-            "cli": "pip install investigate-cli"
-        },
-        "question": led.meta("question"),
-        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
-        "preregistrations": preregs,
-        "challenges": challenges,
-        "arms": led.arms(),
-        "hands": hands,
-        "entries": led.entries(),
-        "gathered": led.gather_all(),
-    }
-
-    # digest manifest for integrity
-    canonical = json.dumps(bundle, sort_keys=True)
-    bundle["manifest"] = {
-        "digest": hashlib.sha256(canonical.encode()).hexdigest(),
-        "prereg_count": len(preregs),
-        "challenge_count": len(challenges),
-        "hand_count": len(hands),
-        "entry_count": len(bundle["entries"]),
-    }
-
-    out = Path(args.out) if args.out else root.parent / "investigation_bundle.json"
-    out.write_text(json.dumps(bundle, indent=1, sort_keys=True))
-    _print_json({"record_type": "export", "path": str(out),
-                 "digest": bundle["manifest"]["digest"][:16],
-                 "preregs": len(preregs), "challenges": len(challenges),
-                 "hands": len(hands)})
+    """Export the investigation as a portable, digest-manifested bundle."""
+    try:
+        _print_json(K.export_bundle(Path(args.out) if args.out else None))
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     return 0
 
 
@@ -1091,124 +562,27 @@ def cmd_share(args) -> int:
     """Export the investigation, create a private GitHub gist, and return
     a viewer URL + the raw bundle URL. Sharing becomes installing: the
     viewer shows the install card, the gist serves agents the JSON."""
-    led = Ledger(find_root())
-    if not args.public:
-        pr = led.prereg_latest()
-        if not pr or pr["status"] != "locked":
-            print("refused: share requires a locked pre-registration "
-                  "(an unlocked investigation is a draft, not a result)",
-                  file=sys.stderr)
-            return 3
-    # export first
-    import subprocess as sp
-    export_path = find_root().parent / "investigation_bundle.json"
-    r = sp.run([sys.executable, "-m", "investigate.cli", "export",
-                "--out", str(export_path)],
-               capture_output=True, text=True)
-    if r.returncode != 0:
-        print("export failed: " + r.stderr[:150], file=sys.stderr)
-        return 2
-    # self-contained mode: embed bundle JSON in the viewer HTML
-    # (zero infrastructure — openable in any browser, shareable as a file)
-    # packaged copy first (wheel installs), repo checkout second
-    packaged = Path(__file__).parent / "viewer" / "view.html"
-    viewer_src = packaged if packaged.exists() else (
-        Path(__file__).parent.parent.parent / "viewer" / "view.html")
-    if not viewer_src.exists():
-        viewer_src = Path("viewer/view.html")
-    if viewer_src.exists() and not args.no_inline:
-        vs = viewer_src.read_text()
-        bundle_json = export_path.read_text()
-        # inject the bundle as a global variable before the script runs.
-        # The bundle is untrusted text: it goes in as a JSON-escaped string
-        # literal with every '<' escaped to <, so no '</script>'
-        # sequence can break out of the element, and JSON.parse restores it.
-        import json as _json
-        js_literal = _json.dumps(bundle_json).replace("<", "\\u003c")
-        inline = vs.replace(
-            "<script>",
-            f'<script>window._embeddedBundle = JSON.parse({js_literal});</script>\n<script>')
-        inline_path = find_root().parent / "investigation.html"
-        inline_path.write_text(inline)
-
-    # Local by default: sharing never uploads unless explicitly requested.
-    if not getattr(args, "publish_gist", False):
-        _print_json({"record_type": "share", "mode": "local",
-                     "inline_html": str(find_root().parent / "investigation.html"),
-                     "bundle_path": str(export_path),
-                     "note": "local artifacts only; pass --publish-gist to "
-                             "upload the bundle as a (secret) GitHub gist"})
-        return 0
-
-    gh = sp.run(["gh", "gist", "create", str(export_path),
-                 "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
-                 "--filename", "investigation_bundle.json"] +
-                (["--public"] if args.public else []),
-               capture_output=True, text=True,
-               env={k: v for k, v in os.environ.items()})
-    if gh.returncode != 0:
-        # fall back: just return the local file path
-        _print_json({"record_type": "share", "mode": "local-only",
-                     "bundle_path": str(export_path),
-                     "note": "gist creation failed (gh auth?); share the file directly"})
-        return 0
-    gist_url = gh.stdout.strip().splitlines()[-1]
-    gist_id = gist_url.rstrip("/").split("/")[-1]
-    # The raw URL needs the owning username; ask the API for the true
-    # per-file raw_url instead of guessing a placeholder path.
-    raw_url = None
-    detail = sp.run(["gh", "api", f"gists/{gist_id}"], capture_output=True,
-                    text=True, env={k: v for k, v in os.environ.items()})
-    if detail.returncode == 0:
-        try:
-            raw_url = json.loads(detail.stdout)["files"] \
-                ["investigation_bundle.json"]["raw_url"]
-        except (json.JSONDecodeError, KeyError):
-            raw_url = None
-    if not raw_url:
-        raw_url = f"{gist_url}#file-investigation_bundle-json"
-    viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
-    _print_json({
-        "record_type": "share",
-        "mode": "gist",
-        "gist_url": gist_url,
-        "viewer_url": viewer_url,
-        "raw_bundle_url": raw_url,
-        "inline_html": str(find_root().parent / "investigation.html"),
-        "bundle_path": str(export_path),
-        "install": "git clone https://github.com/remyxai/investigate ~/inv && cp -r ~/inv/skills/investigate ~/.claude/skills/",
-        "note": "viewer for humans; raw JSON for agents; install card in both"
-    })
+    try:
+        _print_json(K.share(publish_gist=getattr(args, "publish_gist", False),
+                            public=args.public, no_inline=args.no_inline))
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     return 0
 
 
 def cmd_ledger(args) -> int:
-    led = Ledger(find_root())
-    pr = led.prereg_latest()
-    rows = led.entries()
-    _print_json({
-        "question": led.meta("question"),
-        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
-        "prereg_status": pr["status"] if pr else None,
-        "arms": [a["name"] for a in led.arms()],
-        "entries": [{"kind": r["kind"], "value": r["value"], "arm": r["arm"],
-                     "decision": r["decision"]} for r in rows],
-    })
+    _print_json(K.ledger_summary())
     return 0
 
 
 def cmd_context(args) -> int:
     """Render the deterministic, metadata-only continuation projection."""
-    led = Ledger(find_root())
-    if args.ref:
-        if args.format != "json":
-            print("context --ref currently supports --format json only",
-                  file=sys.stderr)
-            return 2
-        content = json.dumps(C.resolve_ref(led, args.ref), indent=1,
-                             ensure_ascii=False, sort_keys=True) + "\n"
-    else:
-        content = C.render_context(C.build_context(led), args.format)
+    try:
+        content = K.context(ref=args.ref, fmt=args.format)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     if not args.out:
         sys.stdout.write(content)
         return 0
@@ -1244,51 +618,25 @@ def cmd_context(args) -> int:
 
 
 def cmd_resume(args) -> int:
-    led = Ledger(find_root())
-    context = C.build_context(led)
-    pr = led.prereg_latest()
-    _print_json({
-        "question": context["investigation"]["question"],
-        "presentation": context.get("presentation_summary"),
-        "prereg": pr["status"] if pr else "none",
-        "cleared_to_dispatch": context["lifecycle"]["cleared_to_dispatch"],
-        "blocker": context["lifecycle"]["blocker"],
-        "gathered": context["counts"]["gathered"],
-        "arms": [a["name"] for a in led.arms()],
-        "hands": context["counts"]["hands"],
-        "lifecycle": context["lifecycle"]["state"],
-        "context_digest": context["source"]["digest"],
-    })
+    _print_json(K.resume())
     return 0
 
 
 def cmd_close(args) -> int:
-    led = Ledger(find_root())
-    pr = led.prereg_latest()
-    if not pr:
-        print("no pre-registration to close against", file=sys.stderr)
-        return 3
-    rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
-    match = next((o for o in rule
-                  if o.get("label", "").lower() == args.outcome.lower()), None)
-    if not match:
-        labels = [o.get("label") for o in rule]
-        print(f"outcome '{args.outcome}' is not a pre-committed row ({labels}); "
-              "closing under an unregistered outcome is how scope creeps in",
-              file=sys.stderr)
-        return 3
-    close_data = {"outcome": args.outcome, "decision": match.get("decision"),
-                  "prereg_ref": f"preregistration:{pr['id']}"}
-    if getattr(args, 'rationale', None):
-        close_data["rationale"] = args.rationale
-    if getattr(args, 'limitations', None):
-        close_data["limitations"] = args.limitations
-    close_id = led.close_add(close_data)
-    _print_json({"record_type": "closed", "id": close_id,
-                 "outcome": args.outcome,
-                 "pre_committed_decision": match.get("decision"),
-                 "rationale": close_data.get("rationale","")[:80],
-                 "limitations": close_data.get("limitations","")[:80]})
+    try:
+        _print_json(K.close(args.outcome,
+                            getattr(args, "rationale", None),
+                            getattr(args, "limitations", None)))
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    return 0
+
+
+def cmd_predict(args) -> int:
+    """Route a question: known/novel, predicted fidelity, estimated cost."""
+    from .intelligence import predict
+    _print_json(predict(args.question))
     return 0
 
 
@@ -1301,6 +649,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("init"); s.add_argument("question"); s.set_defaults(func=cmd_init)
+    s = sub.add_parser("predict"); s.add_argument("question"); s.set_defaults(func=cmd_predict)
     s = sub.add_parser("gather")
     s.add_argument("--kind", required=True,
                    choices=["internal-code", "internal-history", "external"])

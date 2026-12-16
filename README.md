@@ -60,6 +60,35 @@ cp -r ~/investigate/skills/investigate ~/.claude/skills/
 Then open Claude Code in your project and invoke `/investigate` with a
 question worth answering carefully.
 
+## Any MCP agent (Cursor, Windsurf, Codex, ...)
+
+The same methodology is also an MCP stdio server — same CLI core, same
+SQLite ledger, same refusals:
+
+```bash
+pipx install investigate-cli[mcp]
+```
+
+Register it in your agent (project scope keeps it with the repo):
+
+```json
+// .mcp.json
+{ "mcpServers": { "investigate": { "command": "investigate-mcp" } } }
+```
+
+Tools: `investigate_start` (begins an investigation, returns the routing
+prediction), `investigate_predict` (known/novel + cost before spending),
+`investigate_decide` (pre-register the design), `investigate_challenge`
+(renders the adversarial review prompt; submit the verdict bound to the
+exact design version), `investigate_evaluate` (record evidence at F0/F1/F2),
+`investigate_close` (close under a pre-committed outcome only),
+`investigate_context` (continuation context for any agent),
+`investigate_revise` (corrected-evidence brief + bound apply),
+`investigate_share` (portable bundle + viewer, local by default).
+
+One investigation per working directory — the server operates on the
+directory your agent opened it in.
+
 ## Explore an existing investigation (zero API cost)
 
 Explore the workflow without spending anything. Import the bundled
