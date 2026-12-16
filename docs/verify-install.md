@@ -28,8 +28,8 @@ Most clients read the same JSON block:
 | --- | --- |
 | Claude Code | `.mcp.json` at the project root, or `claude mcp add --scope user investigate -- investigate-mcp` |
 | Codex | TOML instead of JSON: `[mcp_servers.investigate]` with `command = "investigate-mcp"` in `~/.codex/config.toml` |
-| Cursor | `.cursor/mcp.json` at the project root, or Settings -> MCP -> Add server |
 | Gemini CLI | `.gemini/settings.json` at the project root (same JSON block) |
+| Grok Build (formerly Cursor) | `.grok/settings.json` (same JSON block), or `/mcps` in the TUI / app settings |
 | Windsurf | `mcp_config.json` in the Windsurf/Codeium config directory |
 
 Reload the client's MCP panel after editing.
@@ -57,12 +57,16 @@ What good looks like:
 
 ## Verification status
 
+Verified rows reflect runs on this repo's setup. If you verify a row on
+yours, open a PR that updates this table — that is the intended way this
+matrix stays honest.
+
 | Client | Status |
 | --- | --- |
 | Claude Code | Verified 2026-12-16 (2.1.348): full lifecycle headless via `--allowedTools "mcp__investigate__*"` |
 | Codex CLI | Verified 2026-12-16 (0.178.0): full lifecycle headless via `codex exec --dangerously-bypass-approvals-and-sandbox`. Without the bypass, exec denies MCP tool calls under every approval mechanism (per-server `approval_mode` included); the flag is documented for externally-sandboxed environments only. |
 | Gemini CLI | Verified 2026-12-16 (0.74.0): full lifecycle headless with `--allowed-mcp-server-names investigate --approval-mode auto_edit`, `GEMINI_API_KEY` set, `GEMINI_CLI_TRUST_WORKSPACE=true`. Without `--allowed-mcp-server-names` the server connects but its tools are never declared to the model. |
-| Cursor | Registered, unverified. Headless MCP in Cursor CLI is unreliable per upstream forums; verify in the IDE. |
+| Grok Build (formerly Cursor, renamed 2026-11-30) | Registered, unverified. Both auth paths are paid: the CLI and API keys require SuperGrok / X Premium Plus or card-funded credits. The checklist above is the verification pass for a subscriber. |
 | Windsurf | Registered, unverified. |
 
 ## Unattended runs
