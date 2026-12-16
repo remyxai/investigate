@@ -319,8 +319,136 @@ def test_revise_two_phase_over_mcp(tmp_path):
         brief = await srv.call("investigate_revise",
                                {"investigation_id": "i",
                                 "evidence_path": str(corrected)})
-        return brief
+        # phase 2: bound apply with a re-authored presentation
+        pres = tmp_path / "presentation.json"
+        pres.write_text(json.dumps({
+            "challenges": [{"title": "baseline adequacy", "kind": "design_gap",
+                            "ref": "challenge:1", "sources": ["challenge:1"],
+                            "finding": "tuned incumbent is the right baseline",
+                            "resolution": "kept"}],
+            "discoveries": [{"title": "p95 effect", "kind": "factual_finding",
+                             "sources": ["evidence:1"],
+                             "finding": "p95 120ms -> 118ms after correction"}],
+            "reused_knowledge": [{"learned": "measure before optimizing",
+                                  "applied": "measured both arms",
+                                  "source": "gathered:1"}],
+        }))
+        applied = await srv.call(
+            "investigate_revise",
+            {"investigation_id": "i", "outcome": "adopt",
+             "presentation_path": str(pres),
+             "revision_sha": brief["expected_revision"]["sha"]})
+        return brief, applied
 
-    brief = _run_server(tmp_path, go)
+    brief, applied = _run_server(tmp_path, go)
     assert brief["record_type"] == "revision_brief"
     assert brief["expected_revision"]["sha"]
+    assert applied["record_type"] == "revision_applied"
+    assert applied["close_ref"].startswith("close:")
+    assert applied["revision_sha"] == brief["expected_revision"]["sha"]
+
+
+def test_published_fidelity_schema_has_bounds(tmp_path):
+    """Contract from the validated mock: fidelity is an integer 0..3."""
+    async def go(srv):
+        tools = await srv.list_tools()
+        return tools["investigate_evaluate"]
+
+    schema = _run_server(tmp_path, go)
+    fid = schema["properties"]["fidelity"]
+    assert fid.get("minimum") == 0 and fid.get("maximum") == 3
+
+
+def test_evaluate_refuses_out_of_range_fidelity(tmp_path):
+    import asyncio
+    async def go(srv):
+        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        return await srv.session.call_tool(
+            "investigate_evaluate",
+            {"investigation_id": "i", "fidelity": 99, "evidence": {"x": 1}})
+
+    result = asyncio.run(_wrap(tmp_path, go))
+    assert result.isError
+
+
+def test_decide_lock_action_and_amendment_note(tmp_path):
+    async def go(srv):
+        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        sub1 = await srv.call("investigate_decide",
+                              {"investigation_id": "i", "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": "i"})
+        await srv.call("investigate_challenge",
+                       {"investigation_id": "i",
+                        "challenge_doc": _verdict(rendered["review_binding"])})
+        locked = await srv.call("investigate_decide",
+                                {"investigation_id": "i", "design": MIN_PREREG,
+                                 "action": "lock"})
+        amended = json.loads(json.dumps(MIN_PREREG))
+        amended["budget"]["max_acquisition_minutes"] = 90
+        resub = await srv.call(
+            "investigate_decide",
+            {"investigation_id": "i", "design": amended,
+             "amendment_note": "raised budget after the upheld challenge"})
+        bad = await srv.session.call_tool(
+            "investigate_decide",
+            {"investigation_id": "i", "design": MIN_PREREG, "action": "frobnicate"})
+        return sub1, locked, resub, bad
+
+    sub1, locked, resub, bad = _run_server(tmp_path, go)
+    assert locked["record_type"] == "prereg_locked"
+    assert resub["record_type"] == "prereg_submitted"
+    assert resub["id"] > sub1["id"]          # a new draft, superseding the locked one
+    body = json.loads(bad.content[0].text)
+    assert body["record_type"] == "error" and "action" in body["message"]
+
+
+def test_share_refuses_unlocked_prereg(tmp_path):
+    import asyncio
+    async def go(srv):
+        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        await srv.call("investigate_decide",
+                       {"investigation_id": "i", "design": MIN_PREREG})
+        return await srv.session.call_tool("investigate_share", {"investigation_id": "i"})
+
+    result = asyncio.run(_wrap(tmp_path, go))
+    body = json.loads(result.content[0].text)
+    assert body["record_type"] == "error"
+    assert "locked pre-registration" in body["message"]
+    assert not (tmp_path / "investigation_bundle.json").exists()
+
+
+def test_share_local_bundle_then_cli_import_round_trip(tmp_path):
+    """REMYX-415 success criterion: what one agent exports, another agent
+    imports from a fresh directory and continues."""
+    async def go(srv):
+        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        await srv.call("investigate_decide",
+                       {"investigation_id": "i", "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": "i"})
+        await srv.call("investigate_challenge",
+                       {"investigation_id": "i",
+                        "challenge_doc": _verdict(rendered["review_binding"])})
+        await srv.call("investigate_decide",
+                       {"investigation_id": "i", "design": MIN_PREREG,
+                        "action": "lock"})
+        await srv.call("investigate_evaluate",
+                       {"investigation_id": "i", "fidelity": 1,
+                        "evidence": {"p95_before_ms": 120, "p95_after_ms": 90}})
+        await srv.call("investigate_close",
+                       {"investigation_id": "i", "outcome": "adopt",
+                        "decision": "enable cache"})
+        return await srv.call("investigate_share", {"investigation_id": "i"})
+
+    shared = _run_server(tmp_path, go)
+    assert shared["mode"] == "local"
+    assert Path(shared["bundle_path"]).exists()
+    assert Path(shared["inline_html"]).exists()
+    assert "window._embeddedBundle" in Path(shared["inline_html"]).read_text()
+
+    collaborator = tmp_path / "collaborator"
+    collaborator.mkdir()
+    imported = _cli(collaborator, "import", shared["bundle_path"])
+    assert imported.returncode == 0, imported.stderr
+    ctx = _cli(collaborator, "context")
+    assert "Does caching cut p95 latency?" in ctx.stdout
+    assert imported.stdout.count("investigation_imported") == 1

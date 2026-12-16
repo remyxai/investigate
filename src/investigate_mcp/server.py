@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from investigate import core as K
 from investigate.challenge_reviewer import reviewer_from_env
@@ -70,11 +71,20 @@ def investigate_predict(question: str) -> str:
 
 @mcp.tool(description=("Pre-register the investigation design: alternatives, "
                        "adversarial baseline, budget, stopping rule, experiment "
-                       "ladder. Submitting does NOT lock; lock happens after a "
-                       "challenge survives. Dispatch refuses against an "
-                       "unlocked design."))
-def investigate_decide(investigation_id: str, design: dict[str, Any]) -> str:
-    return _guard(K.decide_submit, design)
+                       "ladder. action='submit' records a draft (does NOT lock); "
+                       "after a challenge is upheld, action='lock' locks it "
+                       "(dispatch refuses against an unlocked design; share "
+                       "refuses too). When superseding an already-locked design, "
+                       "pass amendment_note explaining why."))
+def investigate_decide(investigation_id: str, design: dict[str, Any],
+                       action: str = "submit",
+                       amendment_note: Optional[str] = None) -> str:
+    if action == "lock":
+        return _guard(K.decide_lock)
+    if action != "submit":
+        return _ok({"record_type": "error", "code": 2,
+                    "message": "action must be 'submit' or 'lock'"})
+    return _guard(K.decide_submit, design, None, amendment_note)
 
 
 @mcp.tool(description=("Adversarial challenge. With no challenge_doc: if a "
@@ -101,7 +111,8 @@ def investigate_challenge(investigation_id: str,
                        "F1 probe, F2 benchmark). The evidence object is stored "
                        "as a digest-ingested ledger record; one active payload "
                        "per fidelity rung (re-recording supersedes the prior)."))
-def investigate_evaluate(investigation_id: str, fidelity: int,
+def investigate_evaluate(investigation_id: str,
+                         fidelity: Annotated[int, Field(ge=0, le=3)],
                          evidence: dict[str, Any]) -> str:
     root = K.resolve_root()
     fname = f"evidence_f{fidelity}.json"
