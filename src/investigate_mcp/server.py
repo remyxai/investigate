@@ -25,6 +25,7 @@ from typing import Any, Optional
 from mcp.server.fastmcp import FastMCP
 
 from investigate import core as K
+from investigate.challenge_reviewer import reviewer_from_env
 from investigate.core import InvestigateError
 from investigate.intelligence import predict
 
@@ -76,17 +77,22 @@ def investigate_decide(investigation_id: str, design: dict[str, Any]) -> str:
     return _guard(K.decide_submit, design)
 
 
-@mcp.tool(description=("Adversarial challenge, two-phase. Without challenge_doc: "
-                       "returns the review prompt and the review_binding (id + "
-                       "sha256) of the exact design version. Have a reviewer "
-                       "produce a verdict document containing that _review_binding, "
-                       "then call again with challenge_doc to record it. Verdicts "
-                       "must be upheld/conditional/overturned; a submission bound "
-                       "to a stale design version is refused."))
+@mcp.tool(description=("Adversarial challenge. With no challenge_doc: if a "
+                       "reviewer is configured (INVESTIGATE_REVIEWER_* env), "
+                       "runs the review server-side and records the verdict; "
+                       "otherwise returns the review prompt and the "
+                       "review_binding (id + sha256) of the exact design "
+                       "version for a human or second agent to review. With "
+                       "challenge_doc: records the verdict, which must cite "
+                       "that binding; a submission bound to a stale design "
+                       "version is refused."))
 def investigate_challenge(investigation_id: str,
                           challenge_doc: Optional[dict[str, Any]] = None,
                           actor: Optional[str] = None) -> str:
     if challenge_doc is None:
+        config = reviewer_from_env()
+        if config is not None:
+            return _guard(K.challenge_auto_review, config, actor)
         return _guard(K.challenge_render_prompt)
     return _guard(K.challenge_submit, challenge_doc, actor)
 

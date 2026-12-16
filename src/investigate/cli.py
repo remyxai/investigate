@@ -72,13 +72,23 @@ def cmd_challenge(args) -> int:
         if args.render_prompt:
             _print_json(K.challenge_render_prompt())
             return 0
+        if getattr(args, "auto_review", False):
+            from .challenge_reviewer import reviewer_from_env
+            config = reviewer_from_env()
+            if config is None:
+                print("no reviewer configured: set INVESTIGATE_REVIEWER_BASE_URL, "
+                      "INVESTIGATE_REVIEWER_API_KEY, INVESTIGATE_REVIEWER_MODEL",
+                      file=sys.stderr)
+                return 2
+            _print_json(K.challenge_auto_review(config, actor=args.actor))
+            return 0
         if args.submit:
             _print_json(K.challenge_submit(_load_json(args.submit), args.actor))
             return 0
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
-    print("challenge needs --render-prompt | --submit FILE", file=sys.stderr)
+    print("challenge needs --render-prompt | --auto-review | --submit FILE", file=sys.stderr)
     return 2
 
 
@@ -668,6 +678,9 @@ def main() -> int:
 
     s = sub.add_parser("challenge")
     s.add_argument("--render-prompt", action="store_true")
+    s.add_argument("--auto-review", action="store_true", dest="auto_review",
+                   help="have the configured reviewer (INVESTIGATE_REVIEWER_* "
+                        "env) run the challenge and record the verdict")
     s.add_argument("--submit", metavar="FILE")
     s.add_argument("--actor", default=None,
                    help="who filed this challenge (default: agent)")

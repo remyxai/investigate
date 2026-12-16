@@ -304,6 +304,40 @@ def challenge_render_prompt(root=None) -> dict:
     }
 
 
+def challenge_auto_review(config, actor: Optional[str] = None,
+                          timeout: int = 300, root=None) -> dict:
+    """Run the challenge pass with the configured reviewer.
+
+    Renders the prompt (bound to the exact design version), has the reviewer
+    produce the verdict JSON, injects the binding the server itself just
+    rendered (the binding certifies which design version was reviewed, and
+    the server rendered it from that version moments earlier), and records
+    the verdict through the normal bound submit path. A malformed or failed
+    review raises before anything is committed.
+    """
+    from .challenge_reviewer import call_reviewer, extract_json
+    rendered = challenge_render_prompt(root)
+    prompt = rendered["prompt"]
+    try:
+        raw = call_reviewer(config, prompt, timeout=timeout)
+    except ValueError as e:
+        raise InvestigateError(f"reviewer failed, nothing recorded: {e}", 3)
+    try:
+        verdict_doc = extract_json(raw)
+    except ValueError as e:
+        raise InvestigateError(
+            f"reviewer output unusable, nothing recorded: {e}; "
+            f"raw response excerpt: {raw[:200]!r}", 3)
+    verdict_doc["_review_binding"] = rendered["review_binding"]
+    verdict_doc["_review_mode"] = "server-side reviewer"
+    verdict_doc["_reviewer_model"] = getattr(config, "model", "unknown")
+    record = challenge_submit(verdict_doc, actor=actor or "reviewer", root=root)
+    record["reviewer"] = {"model": getattr(config, "model", "unknown"),
+                          "strongest_alternative": verdict_doc.get("strongest_alternative"),
+                          "composition_question": verdict_doc.get("composition_question")}
+    return record
+
+
 def challenge_submit(doc: dict, actor: Optional[str] = None, root=None) -> dict:
     led = Ledger(resolve_root(root))
     pr = led.prereg_latest()
