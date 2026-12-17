@@ -11,6 +11,11 @@ headless runs) execute; you design, gate, score, and decide.
 
 ## Before any experiment
 
+First, **route the question** (`investigate predict`): a known question type
+comes back with predicted fidelity and cost; a novel type refuses a cheap
+answer. That refusal is information, not an error — a novel question runs the
+full methodology below without pretending to a prediction.
+
 1. **Gather context, internal-first**: read the actual code and workflows (the
    incumbent in its properly tuned form), then internal history (past attempts,
    killed ideas), then external research (papers, competing tools). Record each

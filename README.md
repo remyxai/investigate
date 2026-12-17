@@ -2,9 +2,10 @@
 
 **Turn engineering questions into evidence-backed decisions.**
 
-Investigate is an open-source Claude Code skill and local-first CLI that helps
+Investigate is an open-source skill, local-first CLI, and MCP server that helps
 your coding agent systematically investigate engineering tradeoffs, run
-targeted experiments, and preserve what it learns.
+targeted experiments, and preserve what it learns. It works with any MCP
+agent.
 
 Use it when reading the code or generating a solution isn't enough to know
 what actually works. Every investigation leaves behind knowledge that future
@@ -46,21 +47,28 @@ screenshot is a crop; the link above is the complete interactive viewer, and
 
 ## Quickstart
 
-Prerequisites: Python 3.10+, [pipx](https://pipx.pypa.io/), and
-[Claude Code](https://claude.com/claude-code).
+Prerequisites: Python 3.10+ and [pipx](https://pipx.pypa.io/).
+
+```bash
+pipx install investigate-cli[mcp]
+```
+
+That single install covers the CLI, the MCP server, and the skill. Skill
+hosts copy the skill into their skills directory; MCP clients register
+`investigate-mcp` (per-client setup: [docs/verify-install.md](docs/verify-install.md)).
+
+Skill example (Claude Code):
 
 ```bash
 git clone https://github.com/remyxai/investigate ~/investigate
-pipx install ~/investigate
-
 mkdir -p ~/.claude/skills
 cp -r ~/investigate/skills/investigate ~/.claude/skills/
 ```
 
-Then open Claude Code in your project and invoke `/investigate` with a
-question worth answering carefully.
+Then invoke `/investigate` in your project with a question worth answering
+carefully.
 
-## Any MCP agent (Cursor, Windsurf, Codex, ...)
+## Any MCP agent
 
 The same methodology is also an MCP stdio server — same CLI core, same
 SQLite ledger, same refusals:
@@ -78,13 +86,22 @@ Register it in your agent (project scope keeps it with the repo):
 
 Tools: `investigate_start` (begins an investigation, returns the routing
 prediction), `investigate_predict` (known/novel + cost before spending),
-`investigate_decide` (pre-register the design), `investigate_challenge`
-(renders the adversarial review prompt; submit the verdict bound to the
-exact design version), `investigate_evaluate` (record evidence at F0/F1/F2),
+`investigate_decide` (pre-register, then lock after a challenge is upheld),
+`investigate_challenge` (renders the adversarial review prompt; submit the
+verdict bound to the exact design version, or run a configured reviewer
+server-side), `investigate_evaluate` (record evidence at F0/F1/F2),
 `investigate_close` (close under a pre-committed outcome only),
 `investigate_context` (continuation context for any agent),
 `investigate_revise` (corrected-evidence brief + bound apply),
 `investigate_share` (portable bundle + viewer, local by default).
+
+Verify any install in one minute, no agent needed:
+
+```bash
+python examples/mcp-walkthrough/walkthrough.py investigate-mcp
+```
+
+Per-client registration and in-client checks: [docs/verify-install.md](docs/verify-install.md).
 
 One investigation per working directory — the server operates on the
 directory your agent opened it in.
@@ -104,7 +121,7 @@ investigate share                       # local HTML viewer; nothing uploads
 # then open the generated investigation.html in your browser
 ```
 
-No Claude Code or LLM account is required. The example is synthetic; the
+No agent or LLM account is required. The example is synthetic; the
 workflow, bindings, and supersession machinery are the real thing.
 
 ## How it works

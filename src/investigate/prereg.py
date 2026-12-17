@@ -79,7 +79,7 @@ def validate_prereg(doc: dict) -> None:
         for i, step in enumerate(ladder):
             if not isinstance(step, dict) or "fidelity" not in step or not step.get("description"):
                 missing.append(f"'experiment_ladder[{i}]' needs fidelity (0-4) + description")
-            elif not step.get("est_cost"):
+            elif step.get("est_cost") in (None, ""):
                 missing.append(f"'experiment_ladder[{i}]' needs est_cost")
     elif isinstance(ladder, list):
         missing.append("'experiment_ladder' must have >=1 step (start at fidelity 0: "

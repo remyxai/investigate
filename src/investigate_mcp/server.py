@@ -69,13 +69,20 @@ def investigate_predict(question: str) -> str:
     return _ok(record)
 
 
-@mcp.tool(description=("Pre-register the investigation design: alternatives, "
-                       "adversarial baseline, budget, stopping rule, experiment "
-                       "ladder. action='submit' records a draft (does NOT lock); "
-                       "after a challenge is upheld, action='lock' locks it "
-                       "(dispatch refuses against an unlocked design; share "
-                       "refuses too). When superseding an already-locked design, "
-                       "pass amendment_note explaining why."))
+@mcp.tool(description=("Pre-register the investigation design. action='submit' "
+                       "records a draft (does NOT lock); after a challenge is "
+                       "upheld, action='lock' locks it (dispatch and share "
+                       "refuse against unlocked designs). design is ignored "
+                       "for lock. When superseding a locked design, pass "
+                       "amendment_note. Design shape: alternatives: [{name, "
+                       "description}]; adversarial_baseline: {name, "
+                       "description, why_strongest, rejected_candidates: "
+                       "[{name, why_rejected}]}; critical_unknowns: [str]; "
+                       "experiment_ladder: [{fidelity 0-4, description, "
+                       "est_cost}] (est_cost may be 0); budget: "
+                       "{max_acquisition_minutes, max_wall_hours}; "
+                       "stopping_rule: {outcomes: [{label, decision, "
+                       "condition?}]} with an explicit 'inconclusive' row."))
 def investigate_decide(investigation_id: str, design: dict[str, Any],
                        action: str = "submit",
                        amendment_note: Optional[str] = None) -> str:
