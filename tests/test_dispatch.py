@@ -109,8 +109,16 @@ class TestCLIGates:
         r = run(["dispatch", "--arm", "A", "--dry-run"])
         assert r.returncode == 3 and "OVERTURNED" in r.stderr
 
+    def test_close_refuses_on_draft(self, inv):
+        self._submit_prereg()
+        r = run(["close", "--outcome", "lets-do-more-research"])
+        assert r.returncode == 3 and "not locked" in r.stderr
+
     def test_close_refuses_unregistered_outcome(self, inv):
         self._submit_prereg()
+        assert submit_bound(
+            {"verdict": "upheld", "reasoning": "checked"}).returncode == 0
+        assert run(["decide", "--lock"]).returncode == 0
         r = run(["close", "--outcome", "lets-do-more-research"])
         assert r.returncode == 3 and "unregistered" in r.stderr
 

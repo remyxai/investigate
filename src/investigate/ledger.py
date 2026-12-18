@@ -42,6 +42,16 @@ CREATE TABLE IF NOT EXISTS gate(
   id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, source TEXT,
   resolved INTEGER NOT NULL DEFAULT 0, resolution_note TEXT,
   created_at TEXT NOT NULL, resolved_at TEXT);
+CREATE TABLE IF NOT EXISTS episodes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+  investigation_id TEXT, doc TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS episodes_kind_idx ON episodes(kind);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, phase TEXT NOT NULL,
+  investigation_id TEXT, ref TEXT, started_at TEXT NOT NULL,
+  ended_at TEXT NOT NULL, wall_seconds REAL, status TEXT NOT NULL,
+  actor TEXT);
+CREATE INDEX IF NOT EXISTS events_phase_idx ON events(phase);
 """
 
 ROOT_DIRNAME = ".investigate"
@@ -69,6 +79,87 @@ class Ledger:
         self.db = sqlite3.connect(root / "ledger.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        """Release the SQLite handle (safe to call more than once)."""
+        try:
+            self.db.close()
+        except sqlite3.Error:
+            pass
+
+    # -- identity -------------------------------------------------------
+    SCHEMA_VERSION = "2"
+
+    def schema_version(self) -> Optional[str]:
+        return self.meta("schema_version")
+
+    def assign_investigation_id(self) -> str:
+        """Stamp (or read) the stable opaque investigation identity.
+
+        The id is bound to this one ledger at creation, never derived from
+        the path or the question: a moved or renamed root keeps its id, two
+        investigations with identical questions keep different ids. Old
+        ledgers pre-dating stable ids adopt one on first write-path use
+        (documented migration; reads stay read-only).
+        """
+        current = self.meta("investigation_id")
+        if current:
+            return current
+        new_id = "inv_" + uuid.uuid4().hex[:20]
+        self.set_meta("investigation_id", new_id)
+        if not self.meta("schema_version"):
+            self.set_meta("schema_version", self.SCHEMA_VERSION)
+        return new_id
+
+    def investigation_id(self) -> Optional[str]:
+        return self.meta("investigation_id")
+
+    # -- episodes (learning record; append-only, never updated) ---------
+    def episode_add(self, kind: str, investigation_id: Optional[str],
+                    doc: dict) -> int:
+        cur = self.db.execute(
+            "INSERT INTO episodes(kind,investigation_id,doc,created_at)"
+            " VALUES(?,?,?,?)",
+            (kind, investigation_id,
+             json.dumps(doc, ensure_ascii=False, sort_keys=True), utc_now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def episodes(self, kind: Optional[str] = None) -> list[dict]:
+        sql = "SELECT * FROM episodes"
+        args: tuple = ()
+        if kind:
+            sql += " WHERE kind=?"
+            args = (kind,)
+        sql += " ORDER BY id"
+        rows = self.db.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            try:
+                doc = json.loads(r["doc"])
+            except json.JSONDecodeError:
+                doc = None
+            out.append({"id": r["id"], "kind": r["kind"],
+                        "investigation_id": r["investigation_id"],
+                        "created_at": r["created_at"], "doc": doc})
+        return out
+
+    # -- lifecycle timing events ----------------------------------------
+    def event_add(self, phase: str, investigation_id: Optional[str],
+                  ref: Optional[str], started_at: str, ended_at: str,
+                  wall_seconds: Optional[float], status: str,
+                  actor: Optional[str]) -> int:
+        cur = self.db.execute(
+            "INSERT INTO events(phase,investigation_id,ref,started_at,"
+            "ended_at,wall_seconds,status,actor) VALUES(?,?,?,?,?,?,?,?)",
+            (phase, investigation_id, ref, started_at, ended_at,
+             wall_seconds, status, actor))
+        self.db.commit()
+        return cur.lastrowid
+
+    def events(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM events ORDER BY id")]
 
     # -- meta -----------------------------------------------------------
     def set_meta(self, key: str, value: str) -> None:
