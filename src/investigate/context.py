@@ -602,6 +602,8 @@ def build_context(ledger: Ledger) -> dict:
             "digest": None,
         },
         "investigation": {
+            "investigation_id": ledger.investigation_id(),
+            "schema_version": ledger.schema_version(),
             "question": clean_text(ledger.meta("question"), 2000),
             "active_preregistration": prereg_ref,
             "active_challenge": challenge_ref,

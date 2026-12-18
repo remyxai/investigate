@@ -1,7 +1,7 @@
 # PFN learnability probe — recreation
 
-Recreated 2026-12-16 from the configs recorded in the REMYX-411 probe
-recovery comment. The original probe artifacts live on another machine;
+Recreated 2026-12-16 from archived probe configurations. The original
+probe artifacts live on another machine;
 only the recorded configurations survived, so these scripts rebuild the
 probe from them. Results here are the recreation's own numbers — same
 protocol and seeds, not the original run's output.

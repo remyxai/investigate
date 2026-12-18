@@ -1,7 +1,7 @@
 """Routing intelligence: taxonomy completeness and novelty detection.
 
-These are the free-intelligence rules from the PFN probe (REMYX-411) as
-ported to the shared core; they gate how every surface (CLI, skill, MCP)
+These are the free-intelligence rules from the PFN probe as ported
+to the shared core; they gate how every surface (CLI, skill, MCP)
 routes a question before any money is spent.
 """
 from investigate.intelligence import KNOWN_PATTERNS, TAXONOMY, detect_novelty, predict
