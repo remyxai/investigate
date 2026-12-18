@@ -10,13 +10,17 @@ behavior — never a parallel path.
 from __future__ import annotations
 
 import json
-import sys
+import os
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from . import context as C
 from . import dispatch as D
+from . import episodes as E
 from . import prereg as P
+from .intelligence import predict
 from .ledger import Ledger, find_root, utc_now
 
 
@@ -36,6 +40,127 @@ def resolve_root(root: Optional[Path] = None) -> Path:
         return find_root()
     except SystemExit as e:  # find_root signals "no investigation" via SystemExit
         raise InvestigateError(str(e.args[0]) if e.args else str(e), 3)
+
+
+# --- identity + lifecycle authority (REMYX-424) ---------------------------
+# REMYX-421 phase-timing hooks. actor: None = local CLI/human, "mcp" = the
+# stdio server on an agent's behalf. Instrumentation never raises.
+
+def _now_pair() -> tuple[str, float]:
+    return utc_now(), time.monotonic()
+
+
+def _finish_event(root: Optional[Path], phase: str, started: tuple[str, float],
+                  ref: Optional[str], status: str, actor: Optional[str]) -> None:
+    """Append one lifecycle timing record. Best-effort by design: a timing
+    failure must never corrupt or refuse the operation it describes."""
+    try:
+        if root is None or not Path(root).is_dir():
+            return
+        led = Ledger(Path(root))
+        try:
+            led.event_add(phase, led.investigation_id(), ref,
+                          started[0], utc_now(),
+                          round(time.monotonic() - started[1], 6),
+                          status, actor)
+        finally:
+            led.close()
+    except Exception:
+        pass
+
+
+def authorize(investigation_id: Optional[str],
+              root: Optional[Path] = None) -> tuple[Ledger, str]:
+    """Resolve the ledger, then bind it to the claimed investigation id.
+
+    Every scoped operation — reads included — goes through here. Rules:
+      * a recorded id must match the caller-supplied id exactly; mismatch
+        refuses BEFORE any mutation, with the actual id in the message;
+      * a legacy ledger (pre stable ids) refuses a caller-supplied id (there
+        is nothing to match) and adopts one on the first id-less call — the
+        documented migration path for old clients;
+      * ``None``/``""`` means "the investigation in this workspace".
+    """
+    root_p = resolve_root(root)
+    if not (root_p / "ledger.db").exists() and not root_p.is_dir():
+        raise InvestigateError(f"no investigation ledger at {root_p}", 3)
+    led = Ledger(root_p)
+    try:
+        current = led.investigation_id()
+        claimed = (investigation_id or "").strip()
+        if current:
+            if claimed and claimed != current:
+                raise InvestigateError(
+                    f"refused: unknown investigation_id {claimed!r}; this "
+                    f"workspace's investigation is {current!r}. Pass the id "
+                    "returned by investigate_start (or empty/unset to target "
+                    "the workspace investigation). Nothing was changed.", 3)
+        else:
+            if claimed:
+                raise InvestigateError(
+                    "refused: this investigation predates stable ids and has "
+                    f"no recorded investigation_id to match {claimed!r}; call "
+                    "once with no investigation_id to adopt one "
+                    "(documented migration path). Nothing was changed.", 3)
+            current = led.assign_investigation_id()
+        if not led.schema_version():
+            led.set_meta("schema_version", Ledger.SCHEMA_VERSION)
+        return led, current
+    except Exception:
+        led.close()
+        raise
+
+
+def contained_path(path: str, workspace: Path,
+                   what: str = "path") -> Path:
+    """Resolve a caller-supplied path and refuse anything outside the
+    workspace (the investigation root's parent). The MCP surface enforces
+    this for client-supplied file arguments; the CLI, driven by a human on
+    their own machine, does not."""
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    resolved = p.resolve()
+    ws = Path(workspace).resolve()
+    if resolved != ws and ws not in resolved.parents:
+        raise InvestigateError(
+            f"refused: {what} {path!r} resolves outside the investigation "
+            f"workspace ({ws}); the server only reads files inside it", 3)
+    return resolved
+
+
+def _active_admissible_evidence(led: Ledger) -> list[dict]:
+    """Active evidence eligible to support a close. Recorded phase metadata
+    is authoritative: entries stamped 'admissible' (ingested after the
+    active design locked) qualify, 'exploratory' never does. The timestamp
+    fallback exists only for legacy rows recorded before phases existed —
+    equal second-precision timestamps must not flip a stamped row."""
+    records = C.current_records(led)
+    pr = records["prereg"]
+    out = []
+    if not pr:
+        return out
+    locked_at = pr.get("locked_at") or ""
+    for entry in led.entries():
+        if entry["kind"] != "evidence":
+            continue
+        meta = doc_notes(entry)
+        if not meta or meta.get("superseded_by"):
+            continue
+        phase = meta.get("phase")
+        if phase == "admissible":
+            eligible = True
+        elif phase == "exploratory":
+            eligible = False
+        else:
+            eligible = bool(locked_at
+                            and entry.get("created_at", "") >= locked_at)
+        if eligible:
+            out.append({"ref": f"evidence:{entry['id']}",
+                        "file": meta.get("file"),
+                        "sha": meta.get("sha"),
+                        "type": meta.get("type")})
+    return out
 
 
 # --- shared helpers (moved from cli.py; behavior unchanged) ---------------
@@ -230,25 +355,49 @@ def evidence_bindings(led: Ledger, doc: dict) -> dict:
 
 # --- lifecycle operations --------------------------------------------------
 
-def init_investigation(cwd: Path, question: str) -> dict:
+def init_investigation(cwd: Path, question: str, actor: Optional[str] = None) -> dict:
+    """Create the ledger with its stable opaque id and record the
+    decision-time routing prediction (REMYX-423): the prediction is persisted
+    BEFORE any design or evidence exists, once, for both surfaces."""
+    started = _now_pair()
     root = Path(cwd) / ".investigate"
     try:
-        root.mkdir(exist_ok=False)
-    except FileExistsError:
-        raise InvestigateError(
-            f"refused: an investigation already exists at {root}; "
-            "one directory holds one investigation", 3)
-    led = Ledger(root)
-    led.set_meta("question", question)
-    led.set_meta("created_at", utc_now())
+        try:
+            root.mkdir(exist_ok=False)
+        except FileExistsError:
+            raise InvestigateError(
+                f"refused: an investigation already exists at {root}; "
+                "one directory holds one investigation", 3)
+        led = Ledger(root)
+        try:
+            iid = led.assign_investigation_id()
+            led.set_meta("question", question)
+            led.set_meta("created_at", utc_now())
+            prediction = predict(question)
+            episode_doc = E.make_prediction_episode(iid, question, prediction)
+            led.episode_add("prediction", iid, episode_doc)
+        finally:
+            led.close()
+    except Exception:
+        _finish_event(root, "init", started, None, "error", actor)
+        raise
+    _finish_event(root, "init", started, f"investigation:{iid}", "ok", actor)
     return {"record_type": "investigation", "root": str(root),
-            "question": question}
+            "investigation_id": iid, "question": question,
+            "prediction": prediction,
+            "episode_schema": E.EPISODE_SCHEMA}
 
 
-def gather(kind: str, ref: str, note: str = "", root=None) -> dict:
+def gather(kind: str, ref: str, note: str = "", root=None,
+           actor: Optional[str] = None) -> dict:
     led = Ledger(resolve_root(root))
-    gid = led.gather_add(kind, ref, note or "")
-    return {"record_type": "gathered", "id": gid, "kind": kind, "ref": ref}
+    try:
+        started = _now_pair()
+        gid = led.gather_add(kind, ref, note or "")
+        _finish_event(led.root, "gather", started, f"gathered:{gid}", "ok", actor)
+        return {"record_type": "gathered", "id": gid, "kind": kind, "ref": ref}
+    finally:
+        led.close()
 
 
 def decide_render_prompt(root=None) -> dict:
@@ -260,34 +409,64 @@ def decide_render_prompt(root=None) -> dict:
 def decide_submit(doc: dict, actor: Optional[str] = None,
                   amendment_note: Optional[str] = None, root=None) -> dict:
     led = Ledger(resolve_root(root))
-    doc = dict(doc)
-    doc["_provenance"] = {"actor": actor or "agent", "recorded_at": utc_now()}
-    if amendment_note:
-        doc["_amendment_note"] = amendment_note
     try:
-        P.validate_prereg(doc)
-    except P.PreregError as e:
-        raise InvestigateError(e.args[0], 2)
-    pid = led.prereg_submit(doc)
-    return {"record_type": "prereg_submitted", "id": pid,
-            "note": "validate + challenge, then lock the design"}
+        started = _now_pair()
+        pr = led.prereg_latest()
+        if pr and pr["status"] == "locked" and not (amendment_note or "").strip():
+            raise InvestigateError(
+                "refused: a locked design is active; an amendment must carry "
+                "an amendment_note saying what changed. Amending invalidates "
+                "the prior challenge and lock — the new draft must be "
+                "challenged and locked again.", 3)
+        doc = dict(doc)
+        doc["_provenance"] = {"actor": actor or "agent", "recorded_at": utc_now()}
+        if amendment_note:
+            doc["_amendment_note"] = amendment_note
+        try:
+            P.validate_prereg(doc)
+        except P.PreregError as e:
+            raise InvestigateError(e.args[0], 2)
+        pid = led.prereg_submit(doc)
+        _finish_event(led.root, "design", started, f"preregistration:{pid}",
+                      "ok", actor)
+        return {"record_type": "prereg_submitted", "id": pid,
+                "note": "validate + challenge, then lock the design"}
+    finally:
+        led.close()
 
 
-def decide_lock(root=None) -> dict:
+def decide_lock(root=None, actor: Optional[str] = None) -> dict:
     led = Ledger(resolve_root(root))
-    records = C.current_records(led)
-    pr = records["prereg"]
-    reason = P.lock_check(
-        records["prereg_doc"], records["challenge_doc"],
-        pr["status"] if pr else None,
-    )
-    if reason and reason.startswith("pre-registration is"):
-        led.prereg_lock(pr["id"])
-        return {"record_type": "prereg_locked", "id": pr["id"]}
-    if reason:
-        raise InvestigateError("refused: " + reason, 3)
-    led.prereg_lock(pr["id"])
-    return {"record_type": "prereg_locked", "id": pr["id"]}
+    try:
+        started = _now_pair()
+        records = C.current_records(led)
+        pr = records["prereg"]
+        reason = P.lock_check(
+            records["prereg_doc"], records["challenge_doc"],
+            pr["status"] if pr else None,
+        )
+        if reason and reason.startswith("pre-registration is"):
+            led.prereg_lock(pr["id"])
+        elif reason:
+            raise InvestigateError("refused: " + reason, 3)
+        else:
+            led.prereg_lock(pr["id"])
+        # Record the design decision (REMYX-423): which design was locked,
+        # bound to which challenge verdict, superseding which prior lock.
+        prior_locked = [p for p in led.preregs()[:-1] if p["status"] == "locked"]
+        iid = led.investigation_id()
+        lock_doc = E.make_design_lock_episode(
+            iid, pr, records["prereg_doc"], prereg_binding(pr),
+            records["challenge_doc"],
+            supersedes=(f"preregistration:{prior_locked[-1]['id']}"
+                        if prior_locked else None))
+        led.episode_add("design_lock", iid, lock_doc)
+        _finish_event(led.root, "lock", started, f"preregistration:{pr['id']}",
+                      "ok", actor)
+        return {"record_type": "prereg_locked", "id": pr["id"],
+                "investigation_id": iid}
+    finally:
+        led.close()
 
 
 def challenge_render_prompt(root=None) -> dict:
@@ -340,177 +519,390 @@ def challenge_auto_review(config, actor: Optional[str] = None,
 
 def challenge_submit(doc: dict, actor: Optional[str] = None, root=None) -> dict:
     led = Ledger(resolve_root(root))
-    pr = led.prereg_latest()
-    if not pr:
-        raise InvestigateError("refused: submit a pre-registration first", 3)
-    expected = prereg_binding(pr)
-    offered = doc.get("_review_binding")
-    if not isinstance(offered, dict) or (
-        offered.get("id") != expected["id"]
-        or offered.get("sha256") != expected["sha256"]
-    ):
-        raise InvestigateError(
-            f"challenge binding mismatch: the submission does not certify a "
-            f"review of preregistration:{expected['id']} "
-            f"(sha256 {expected['sha256'][:16]}…) as currently recorded. "
-            "Re-render the challenge prompt against the active design and "
-            "have the challenger review that version.", 3)
-    doc = dict(doc)
-    doc["_provenance"] = {"actor": actor or "agent", "recorded_at": utc_now()}
-    doc["_prereg_ref"] = f"preregistration:{pr['id']}"
     try:
-        P.validate_challenge(doc)
-    except P.PreregError as e:
-        raise InvestigateError("challenge invalid: " + e.args[0], 2)
-    rounds = led.db.execute("SELECT COUNT(*) c FROM challenges"
-                            ).fetchone()["c"] + 1
-    doc["_round"] = rounds
-    cid = led.challenge_submit(doc)
-    return {"record_type": "challenge_recorded", "id": cid,
-            "round": rounds, "verdict": doc["verdict"],
-            "review_binding": doc["_review_binding"]}
+        started = _now_pair()
+        records = C.current_records(led)
+        if records["close"]:
+            raise InvestigateError(
+                "refused: the investigation is closed; challenges apply to "
+                "designs. Correct evidence with investigate revise.", 3)
+        pr = records["prereg"]
+        if not pr:
+            raise InvestigateError("refused: submit a pre-registration first", 3)
+        expected = prereg_binding(pr)
+        offered = doc.get("_review_binding")
+        if not isinstance(offered, dict) or (
+            offered.get("id") != expected["id"]
+            or offered.get("sha256") != expected["sha256"]
+        ):
+            raise InvestigateError(
+                f"challenge binding mismatch: the submission does not certify a "
+                f"review of preregistration:{expected['id']} "
+                f"(sha256 {expected['sha256'][:16]}…) as currently recorded. "
+                "Re-render the challenge prompt against the active design and "
+                "have the challenger review that version.", 3)
+        doc = dict(doc)
+        doc["_provenance"] = {"actor": actor or "agent", "recorded_at": utc_now()}
+        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
+        try:
+            P.validate_challenge(doc)
+        except P.PreregError as e:
+            raise InvestigateError("challenge invalid: " + e.args[0], 2)
+        rounds = led.db.execute("SELECT COUNT(*) c FROM challenges"
+                                ).fetchone()["c"] + 1
+        doc["_round"] = rounds
+        cid = led.challenge_submit(doc)
+        _finish_event(led.root, "challenge", started, f"challenge:{cid}",
+                      "ok", actor)
+        return {"record_type": "challenge_recorded", "id": cid,
+                "round": rounds, "verdict": doc["verdict"],
+                "review_binding": doc["_review_binding"]}
+    finally:
+        led.close()
+
+
+def _evidence_phase(led: Ledger) -> tuple[str, Optional[dict]]:
+    """(phase, locked prereg). Evidence recorded after the active design
+    locks is admissible for close; earlier records are exploratory — they
+    shaped the design and cannot confirm it (REMYX-424)."""
+    records = C.current_records(led)
+    pr = records["prereg"]
+    if pr and pr["status"] == "locked":
+        return "admissible", pr
+    return "exploratory", None
+
+
+def _check_evidence_allowed(led: Ledger) -> tuple[str, Optional[dict]]:
+    phase, pr = _evidence_phase(led)
+    if C.current_records(led)["close"]:
+        raise InvestigateError(
+            "refused: the investigation is closed; new evidence enters "
+            "through investigate revise (brief, then bound apply)", 3)
+    return phase, pr
 
 
 def ingest_evidence(path: Path, ev_type: str = "experimental_results",
-                    provenance: str = "", root=None) -> dict:
+                    provenance: str = "", root=None,
+                    actor: Optional[str] = None) -> dict:
     """Record a result file as investigation evidence (with digest)."""
     led = Ledger(resolve_root(root))
-    ingested = ingest_evidence_rows(led, Path(path), ev_type, provenance or "")
-    return {"record_type": "evidence_ingested",
-            "entry": ingested["entry"], "file": ingested["file"],
-            "sha": ingested["sha"],
-            "superseded_entries": len(ingested["superseded_entries"]),
-            "superseded_entry_ids": ingested["superseded_entries"]}
+    try:
+        started = _now_pair()
+        phase, _pr = _check_evidence_allowed(led)
+        ingested = ingest_evidence_rows(led, Path(path), ev_type, provenance or "")
+        # stamp the lifecycle phase onto the (just-written) entry
+        meta = doc_notes(led.entry_get(ingested["entry"])) or {}
+        meta["phase"] = phase
+        led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                       (json.dumps(meta), ingested["entry"]))
+        led.db.commit()
+        _finish_event(led.root, "evaluate", started,
+                      f"evidence:{ingested['entry']}", "ok", actor)
+        return {"record_type": "evidence_ingested",
+                "entry": ingested["entry"], "file": ingested["file"],
+                "sha": ingested["sha"], "phase": phase,
+                "superseded_entries": len(ingested["superseded_entries"]),
+                "superseded_entry_ids": ingested["superseded_entries"]}
+    finally:
+        led.close()
+
+
+def record_evidence(evidence: dict, fidelity: int, ev_type: str = "",
+                    root=None, actor: Optional[str] = None) -> dict:
+    """The MCP evaluate path: validate, stage the payload atomically, then
+    ingest. The rung must be one the design registered (once locked), and a
+    closed investigation refuses new evidence (use revise). The payload file
+    is written via tmp + rename so a crash never leaves a half-written file
+    masquerading as evidence."""
+    led = Ledger(resolve_root(root))
+    try:
+        started = _now_pair()
+        if not isinstance(evidence, dict):
+            raise InvestigateError(
+                "evidence must be a JSON object of measurements/findings", 2)
+        phase, pr = _check_evidence_allowed(led)
+        rung = f"f{int(fidelity)}"
+        if pr is not None:
+            registered = {step.get("fidelity") for step in
+                          (json.loads(pr["doc"]).get("experiment_ladder") or [])}
+            if int(fidelity) not in registered:
+                raise InvestigateError(
+                    f"refused: fidelity {fidelity} is not a rung registered in "
+                    f"the locked design ({sorted(r for r in registered if r is not None)}); "
+                    "evaluate on a registered rung or amend the design", 3)
+        root_p = led.root
+        fname = f"evidence_{rung}.json"
+        final_path = root_p.parent / fname
+        tmp_path = root_p.parent / f".{fname}.{uuid.uuid4().hex[:8]}.tmp"
+        payload = json.dumps(evidence, indent=1, sort_keys=True)
+        try:
+            tmp_path.write_text(payload)
+            os.replace(tmp_path, final_path)  # atomic on the same filesystem
+        except OSError as e:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise InvestigateError(f"evidence staging failed, nothing recorded: {e}", 3)
+        try:
+            ingested = ingest_evidence_rows(led, final_path,
+                                            ev_type or rung, "")
+            meta = doc_notes(led.entry_get(ingested["entry"])) or {}
+            meta["phase"] = phase
+            meta["rung"] = int(fidelity)
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(meta), ingested["entry"]))
+            led.db.commit()
+        except Exception:
+            # the payload file exists but the ledger refused it; keep the
+            # bytes (they are a faithful file the user can inspect) but the
+            # refusal stands
+            raise
+        _finish_event(root_p, "evaluate", started,
+                      f"evidence:{ingested['entry']}", "ok", actor)
+        return {"record_type": "evidence_ingested",
+                "entry": ingested["entry"], "file": fname,
+                "sha": ingested["sha"], "phase": phase, "rung": int(fidelity),
+                "superseded_entries": len(ingested["superseded_entries"]),
+                "superseded_entry_ids": ingested["superseded_entries"]}
+    finally:
+        led.close()
 
 
 def revise_evidence_brief(path: Path, ev_type: str = "evidence",
-                          provenance: str = "", root=None) -> dict:
+                          provenance: str = "", root=None,
+                          actor: Optional[str] = None) -> dict:
     led = Ledger(resolve_root(root))
-    path = Path(path)
-    if not path.is_file():
-        raise InvestigateError(f"no such evidence file: {path}", 3)
-    ingested = ingest_evidence_rows(led, path, ev_type, provenance or "")
-    return revision_brief(led, ingested)
+    try:
+        started = _now_pair()
+        path = Path(path)
+        if not path.is_file():
+            raise InvestigateError(f"no such evidence file: {path}", 3)
+        ingested = ingest_evidence_rows(led, path, ev_type, provenance or "")
+        brief = revision_brief(led, ingested)
+        _finish_event(led.root, "revise", started,
+                      f"evidence:{ingested['entry']}", "ok", actor)
+        return brief
+    finally:
+        led.close()
 
 
 def revise_apply(outcome: str, presentation, revision_sha: str,
                  rationale: Optional[str] = None,
-                 limitations: Optional[str] = None, root=None) -> dict:
+                 limitations: Optional[str] = None, root=None,
+                 actor: Optional[str] = None) -> dict:
     """``presentation`` is either a parsed dict or a path to presentation JSON.
 
     Validation order matches the CLI contract: registered outcome first, then
     the revision binding, then the presentation document — all BEFORE any
     mutation, so a partial failure never leaves misleading current state.
+    REMYX-423: the revised close lands as a superseding outcome episode; the
+    superseded close's episode keeps its original inputs untouched.
     """
     led = Ledger(resolve_root(root))
-    pr = led.prereg_latest()
-    if not pr:
-        raise InvestigateError("no pre-registration to revise against", 3)
-    rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
-    match = next((o for o in rule
-                  if o.get("label", "").lower() == outcome.lower()), None)
-    if not match:
-        raise InvestigateError(
-            f"outcome '{outcome}' is not a pre-committed row "
-            f"({[o.get('label') for o in rule]})", 3)
-    # Bind the apply to the evidence revision the brief described: the
-    # newest ACTIVE evidence entry must still carry that digest. A newer
-    # correction landing between brief and apply refuses here.
-    if not revision_sha:
-        raise InvestigateError(
-            "revise apply requires --revision-sha from the revision brief "
-            "(binds the apply to the reviewed evidence state)", 3)
-    latest_evidence = None
-    for entry in reversed(led.entries()):
-        if entry["kind"] != "evidence":
-            continue
-        meta = doc_notes(entry)
-        if meta and not meta.get("superseded_by"):
-            latest_evidence = meta
-            break
-    if not latest_evidence or latest_evidence.get("sha") != revision_sha:
-        actual = (latest_evidence or {}).get("sha")
-        raise InvestigateError(
-            f"revision binding mismatch: the active evidence digest is "
-            f"{actual!r}, not {revision_sha!r}. A newer correction "
-            "may have arrived; re-run the evidence brief for a fresh one.", 3)
-    if presentation is None:
-        raise InvestigateError(
-            "revise apply requires a presentation FILE with the "
-            "re-authored presentation (validate before mutating)", 3)
-    if isinstance(presentation, (str, Path)):
-        pres_path = Path(presentation)
-        if not pres_path.is_file():
+    started = _now_pair()
+    try:
+        pr = led.prereg_latest()
+        if not pr:
+            raise InvestigateError("no pre-registration to revise against", 3)
+        rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
+        match = next((o for o in rule
+                      if o.get("label", "").lower() == outcome.lower()), None)
+        if not match:
+            raise InvestigateError(
+                f"outcome '{outcome}' is not a pre-committed row "
+                f"({[o.get('label') for o in rule]})", 3)
+        # Bind the apply to the evidence revision the brief described: the
+        # newest ACTIVE evidence entry must still carry that digest. A newer
+        # correction landing between brief and apply refuses here.
+        if not revision_sha:
+            raise InvestigateError(
+                "revise apply requires --revision-sha from the revision brief "
+                "(binds the apply to the reviewed evidence state)", 3)
+        latest_evidence = None
+        for entry in reversed(led.entries()):
+            if entry["kind"] != "evidence":
+                continue
+            meta = doc_notes(entry)
+            if meta and not meta.get("superseded_by"):
+                latest_evidence = meta
+                break
+        if not latest_evidence or latest_evidence.get("sha") != revision_sha:
+            actual = (latest_evidence or {}).get("sha")
+            raise InvestigateError(
+                f"revision binding mismatch: the active evidence digest is "
+                f"{actual!r}, not {revision_sha!r}. A newer correction "
+                "may have arrived; re-run the evidence brief for a fresh one.", 3)
+        if presentation is None:
             raise InvestigateError(
                 "revise apply requires a presentation FILE with the "
                 "re-authored presentation (validate before mutating)", 3)
-        try:
-            presentation_doc = json.loads(pres_path.read_text())
-        except json.JSONDecodeError as e:
+        if isinstance(presentation, (str, Path)):
+            pres_path = Path(presentation)
+            if not pres_path.is_file():
+                raise InvestigateError(
+                    "revise apply requires a presentation FILE with the "
+                    "re-authored presentation (validate before mutating)", 3)
+            try:
+                presentation_doc = json.loads(pres_path.read_text())
+            except json.JSONDecodeError as e:
+                raise InvestigateError(
+                    f"presentation file is not valid JSON: {e}", 3)
+            if not isinstance(presentation_doc, dict):
+                raise InvestigateError("presentation must be a JSON object", 3)
+        else:
+            presentation_doc = presentation
+        errors = validate_presentation(presentation_doc)
+        if errors:
             raise InvestigateError(
-                f"presentation file is not valid JSON: {e}", 3)
-        if not isinstance(presentation_doc, dict):
-            raise InvestigateError("presentation must be a JSON object", 3)
-    else:
-        presentation_doc = presentation
-    errors = validate_presentation(presentation_doc)
-    if errors:
-        raise InvestigateError(
-            "presentation invalid: " + "; ".join(errors), 3)
-    # All inputs validated; apply atomically: close + presentation meta +
-    # presentation entry commit in a single transaction with rollback.
-    close_data = {"outcome": outcome, "decision": match.get("decision"),
-                  "prereg_ref": f"preregistration:{pr['id']}"}
-    if rationale:
-        close_data["rationale"] = rationale
-    if limitations:
-        close_data["limitations"] = limitations
-    doc = dict(presentation_doc)
-    doc["_prereg_ref"] = f"preregistration:{pr['id']}"
-    binding = evidence_bindings(led, doc)
-    if binding:
-        doc["_evidence_binding"] = binding
-    try:
-        cid = led.revise_apply(
-            close_data, doc,
-            f"revised presentation: {len(doc.get('challenges', []))} "
-            f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
-            f"{len(doc.get('discoveries', []))} discoveries")
-    except Exception as e:
-        raise InvestigateError(
-            f"revision rolled back (no partial state applied): {e}", 3)
-    return {"record_type": "revision_applied", "close": cid,
-            "close_ref": f"close:{cid}",
-            "revision_sha": revision_sha,
-            "evidence_bound": sorted(binding)}
+                "presentation invalid: " + "; ".join(errors), 3)
+        # All inputs validated; apply atomically: close + presentation meta +
+        # presentation entry commit in a single transaction with rollback.
+        iid = led.investigation_id()
+        prior_close = C.current_records(led)["close"]
+        admissible = _active_admissible_evidence(led)
+        disposition, _rule = E.normalize_outcome(outcome)
+        close_data = {"outcome": outcome, "decision": match.get("decision"),
+                      "prereg_ref": f"preregistration:{pr['id']}",
+                      "investigation_id": iid,
+                      "evidence_basis": (f"{len(admissible)} active admissible "
+                                         "evidence record(s)"),
+                      "evidence_refs": admissible}
+        if rationale:
+            close_data["rationale"] = rationale
+        if limitations:
+            close_data["limitations"] = limitations
+        doc = dict(presentation_doc)
+        doc["_prereg_ref"] = f"preregistration:{pr['id']}"
+        binding = evidence_bindings(led, doc)
+        if binding:
+            doc["_evidence_binding"] = binding
+        try:
+            cid = led.revise_apply(
+                close_data, doc,
+                f"revised presentation: {len(doc.get('challenges', []))} "
+                f"challenges, {len(doc.get('reused_knowledge', []))} reused, "
+                f"{len(doc.get('discoveries', []))} discoveries")
+        except Exception as e:
+            raise InvestigateError(
+                f"revision rolled back (no partial state applied): {e}", 3)
+        outcome_doc = E.make_outcome_episode(
+            iid, cid, close_data, pr, admissible,
+            supersedes=(f"close:{prior_close['id']}" if prior_close else None))
+        led.episode_add("outcome", iid, outcome_doc)
+        _finish_event(led.root, "revise", started, f"close:{cid}", "ok", actor)
+        return {"record_type": "revision_applied", "close": cid,
+                "close_ref": f"close:{cid}",
+                "normalized_disposition": disposition,
+                "supersedes_close": (f"close:{prior_close['id']}"
+                                     if prior_close else None),
+                "revision_sha": revision_sha,
+                "evidence_bound": sorted(binding)}
+    finally:
+        led.close()
 
 
 def close(outcome: str, rationale: Optional[str] = None,
-          limitations: Optional[str] = None, root=None) -> dict:
+          limitations: Optional[str] = None, decision: Optional[str] = None,
+          root=None, actor: Optional[str] = None) -> dict:
+    """Close under a pre-committed stopping-rule outcome.
+
+    REMYX-424 authority rules: the design must be locked and its baseline
+    challenge upheld (an unlocked design cannot close); a second close
+    refuses (corrections go through revise); the legacy ``decision``
+    argument, when supplied, must equal the pre-committed decision of the
+    matched row. The close records its evidence basis — confirmed/refuted
+    labels with zero admissible evidence refuse, because a label alone does
+    not establish truth. REMYX-423: an immutable outcome episode joins the
+    close to the init-time prediction by investigation id.
+    """
     led = Ledger(resolve_root(root))
-    pr = led.prereg_latest()
-    if not pr:
-        raise InvestigateError("no pre-registration to close against", 3)
-    rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
-    match = next((o for o in rule
-                  if o.get("label", "").lower() == outcome.lower()), None)
-    if not match:
-        labels = [o.get("label") for o in rule]
-        raise InvestigateError(
-            f"outcome '{outcome}' is not a pre-committed row ({labels}); "
-            "closing under an unregistered outcome is how scope creeps in", 3)
-    close_data = {"outcome": outcome, "decision": match.get("decision"),
-                  "prereg_ref": f"preregistration:{pr['id']}"}
-    if rationale:
-        close_data["rationale"] = rationale
-    if limitations:
-        close_data["limitations"] = limitations
-    close_id = led.close_add(close_data)
-    return {"record_type": "closed", "id": close_id,
-            "outcome": outcome,
-            "pre_committed_decision": match.get("decision"),
-            "rationale": close_data.get("rationale", "")[:80],
-            "limitations": close_data.get("limitations", "")[:80]}
+    try:
+        started = _now_pair()
+        iid = led.investigation_id()
+        pr = led.prereg_latest()
+        if not pr:
+            raise InvestigateError("no pre-registration to close against", 3)
+        if pr["status"] != "locked":
+            raise InvestigateError(
+                f"refused: the design is '{pr['status']}', not locked — an "
+                "unlocked design cannot close. Challenge it, lock it, acquire "
+                "evidence, then close.", 3)
+        rule = json.loads(pr["doc"]).get("stopping_rule", {}).get("outcomes", [])
+        match = next((o for o in rule
+                      if o.get("label", "").lower() == outcome.lower()), None)
+        if not match:
+            labels = [o.get("label") for o in rule]
+            raise InvestigateError(
+                f"outcome '{outcome}' is not a pre-committed row ({labels}); "
+                "closing under an unregistered outcome is how scope creeps in", 3)
+        if decision is not None and decision != match.get("decision"):
+            raise InvestigateError(
+                f"refused: decision {decision!r} is not the pre-committed "
+                f"decision of the '{match.get('label')}' row "
+                f"({match.get('decision')!r}); the decision is committed by "
+                "the design, not chosen at close time", 3)
+        records = C.current_records(led)
+        other_block = P.lock_check(json.loads(pr["doc"]),
+                                   records["challenge_doc"], "locked")
+        if other_block:
+            raise InvestigateError("refused: " + other_block, 3)
+        active_close = records["close"]
+        # A second registered-label close is the human correction path: it
+        # SUPERSEDES the prior close (stable ref retained, history kept),
+        # never overwrites it. Evidence-bound corrections with a re-authored
+        # presentation go through revise apply instead.
+        admissible = _active_admissible_evidence(led)
+        disposition, _rule = E.normalize_outcome(outcome)
+        evidence_basis = (f"{len(admissible)} active admissible evidence "
+                          f"record(s)") if admissible else "none"
+        # An outcome label alone does not establish truth: a confirmed/
+        # refuted close resting on zero recorded evidence is allowed (F0
+        # analytical and arm-run acquisitions may legitimately carry no
+        # evidence-kind entry) but is flagged here and in the episode so
+        # every downstream consumer sees the basis it rests on.
+        evidence_warning = None
+        if not admissible and disposition in E.EVIDENCE_REQUIRED_DISPOSITIONS:
+            evidence_warning = (
+                "closed with zero admissible evidence records; this label "
+                "asserts a finding nothing in the ledger recorded")
+        close_data = {"outcome": outcome, "decision": match.get("decision"),
+                      "prereg_ref": f"preregistration:{pr['id']}",
+                      "investigation_id": iid,
+                      "evidence_basis": evidence_basis,
+                      "evidence_refs": admissible}
+        if active_close:
+            close_data["supersedes_close"] = f"close:{active_close['id']}"
+        if evidence_warning:
+            close_data["evidence_warning"] = evidence_warning
+        if rationale:
+            close_data["rationale"] = rationale
+        if limitations:
+            close_data["limitations"] = limitations
+        recorded_spend = sum(e["value"] or 0 for e in led.entries()
+                             if e["kind"] == "acquisition_minutes")
+        close_data["_recorded_spend_acquisition_minutes"] = (
+            recorded_spend if recorded_spend else None)
+        close_id = led.close_add(close_data)
+        outcome_doc = E.make_outcome_episode(
+            iid, close_id, close_data, pr, admissible,
+            supersedes=(f"close:{active_close['id']}" if active_close else None))
+        led.episode_add("outcome", iid, outcome_doc)
+        _finish_event(led.root, "close", started, f"close:{close_id}",
+                      "ok", actor)
+        return {"record_type": "closed", "id": close_id,
+                "investigation_id": iid,
+                "outcome": outcome,
+                "normalized_disposition": disposition,
+                "supersedes_close": (f"close:{active_close['id']}"
+                                     if active_close else None),
+                "pre_committed_decision": match.get("decision"),
+                "evidence_basis": evidence_basis,
+                "evidence_warning": evidence_warning,
+                "rationale": close_data.get("rationale", "")[:80],
+                "limitations": close_data.get("limitations", "")[:80]}
+    finally:
+        led.close()
 
 
 def present(presentation_doc: dict, root=None) -> dict:
@@ -605,219 +997,244 @@ def gate_list(root=None) -> dict:
             "conditions": led.gate_all()}
 
 
-def export_bundle(out: Optional[Path] = None, root=None) -> dict:
+def export_bundle(out: Optional[Path] = None, root=None,
+                  actor: Optional[str] = None) -> dict:
     """Export the investigation as a portable, digest-manifested bundle."""
     import hashlib
+    started = _now_pair()
     led = Ledger(resolve_root(root))
-    root_p = resolve_root(root)
+    try:
+        root_p = resolve_root(root)
+        preregs = []
+        for r in led.db.execute("SELECT * FROM prereg ORDER BY id").fetchall():
+            preregs.append({"id": r["id"], "status": r["status"],
+                            "doc": json.loads(r["doc"]),
+                            "created_at": r["created_at"],
+                            "locked_at": r["locked_at"]})
 
-    preregs = []
-    for r in led.db.execute("SELECT * FROM prereg ORDER BY id").fetchall():
-        preregs.append({"id": r["id"], "status": r["status"],
-                        "doc": json.loads(r["doc"]),
-                        "created_at": r["created_at"],
-                        "locked_at": r["locked_at"]})
+        challenges = []
+        for r in led.db.execute("SELECT * FROM challenges ORDER BY id").fetchall():
+            challenges.append({"id": r["id"], "doc": json.loads(r["doc"]),
+                               "created_at": r["created_at"]})
 
-    challenges = []
-    for r in led.db.execute("SELECT * FROM challenges ORDER BY id").fetchall():
-        challenges.append({"id": r["id"], "doc": json.loads(r["doc"]),
-                           "created_at": r["created_at"]})
+        hands = []
+        for r in led.db.execute("SELECT * FROM hands ORDER BY id").fetchall():
+            hands.append({"id": r["id"], "decision": r["decision"],
+                          "arm": r["arm"],
+                          "prompt": r["prompt"][:200] + "..." if len(r["prompt"]) > 200 else r["prompt"],
+                          "raw": (r["raw"] or "")[:500],
+                          "parsed": json.loads(r["parsed"]) if r["parsed"] else None,
+                          "wall_seconds": r["wall_seconds"],
+                          "created_at": r["created_at"]})
 
-    hands = []
-    for r in led.db.execute("SELECT * FROM hands ORDER BY id").fetchall():
-        hands.append({"id": r["id"], "decision": r["decision"],
-                      "arm": r["arm"],
-                      "prompt": r["prompt"][:200] + "..." if len(r["prompt"]) > 200 else r["prompt"],
-                      "raw": (r["raw"] or "")[:500],
-                      "parsed": json.loads(r["parsed"]) if r["parsed"] else None,
-                      "wall_seconds": r["wall_seconds"],
-                      "created_at": r["created_at"]})
+        # Extract the authoritative close bound to the active pre-registration.
+        close_data = C.current_records(led)["close_doc"] or {}
 
-    # Extract the authoritative close bound to the active pre-registration.
-    close_data = C.current_records(led)["close_doc"] or {}
-
-    # Extract evidence entries AND embed their actual contents
-    evidence = []
-    for e in led.entries():
-        if e["kind"] == "evidence":
-            try:
-                meta = json.loads(e.get("notes") or "{}")
-                if meta.get("superseded_by"):
-                    continue
-                ev = {"decision": e.get("decision", ""), "arm": e.get("arm", ""), **meta}
-                # Active evidence must be both present and byte-identical to
-                # the ingested digest. Never attach changed contents to an old
-                # hash or emit a bundle that only claims to carry a payload.
-                fname = meta.get("file", "")
-                if fname:
-                    found = False
-                    for search_dir in [root_p.parent,
-                                       root_p.parent / "arms" / (e.get("arm") or "")]:
-                        fpath = search_dir / fname
-                        if not fpath.exists():
-                            continue
-                        found = True
-                        try:
-                            raw = fpath.read_bytes()
-                            actual_sha = hashlib.sha256(raw).hexdigest()[:16]
-                            if meta.get("sha") and actual_sha != meta["sha"]:
+        # Extract evidence entries AND embed their actual contents
+        evidence = []
+        for e in led.entries():
+            if e["kind"] == "evidence":
+                try:
+                    meta = json.loads(e.get("notes") or "{}")
+                    if meta.get("superseded_by"):
+                        continue
+                    ev = {"decision": e.get("decision", ""), "arm": e.get("arm", ""), **meta}
+                    # Active evidence must be both present and byte-identical to
+                    # the ingested digest. Never attach changed contents to an old
+                    # hash or emit a bundle that only claims to carry a payload.
+                    fname = meta.get("file", "")
+                    if fname:
+                        found = False
+                        for search_dir in [root_p.parent,
+                                           root_p.parent / "arms" / (e.get("arm") or "")]:
+                            fpath = search_dir / fname
+                            if not fpath.exists():
+                                continue
+                            found = True
+                            try:
+                                raw = fpath.read_bytes()
+                                actual_sha = hashlib.sha256(raw).hexdigest()[:16]
+                                if meta.get("sha") and actual_sha != meta["sha"]:
+                                    raise InvestigateError(
+                                        f"export refused: evidence digest mismatch for {fname} "
+                                        f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it", 3)
+                                ev["data"] = json.loads(raw)
+                                ev["embedded"] = True
+                            except (json.JSONDecodeError, OSError) as exc:
                                 raise InvestigateError(
-                                    f"export refused: evidence digest mismatch for {fname} "
-                                    f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it", 3)
-                            ev["data"] = json.loads(raw)
-                            ev["embedded"] = True
-                        except (json.JSONDecodeError, OSError) as exc:
+                                    f"export refused: unreadable evidence {fname}: {exc}", 3)
+                            break
+                        if not found:
                             raise InvestigateError(
-                                f"export refused: unreadable evidence {fname}: {exc}", 3)
-                        break
-                    if not found:
-                        raise InvestigateError(
-                            f"export refused: active evidence file missing: {fname}", 3)
-                evidence.append(ev)
-            except json.JSONDecodeError:
-                pass
+                                f"export refused: active evidence file missing: {fname}", 3)
+                    evidence.append(ev)
+                except json.JSONDecodeError:
+                    pass
 
-    # Recorded expenditure, kept distinct from the budget ceiling: absent
-    # entries mean nothing was recorded, never that nothing was spent.
-    spend = sum(e["value"] or 0 for e in led.entries()
-                if e["kind"] == "acquisition_minutes")
+        # Recorded expenditure, kept distinct from the budget ceiling: absent
+        # entries mean nothing was recorded, never that nothing was spent.
+        spend = sum(e["value"] or 0 for e in led.entries()
+                    if e["kind"] == "acquisition_minutes")
 
-    bundle = {
-        "format": "investigate-bundle/v1",
-        "exported_at": utc_now(),
-        "close": close_data if close_data else None,
-        "evidence": evidence,
-        "recorded_acquisition_minutes": spend,
-        "execution_gate": led.gate_all(),
-        "skill": {
-            "name": "investigate",
-            "install": "pipx install investigate-cli[mcp]",
-            "register": "per-client setup: docs/verify-install.md in the repo",
-            "invoke": "/investigate <your engineering question>",
-            "method_cards": 7,
-            "cli": "pip install investigate-cli"
-        },
-        "question": led.meta("question"),
-        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
-        "preregistrations": preregs,
-        "challenges": challenges,
-        "arms": led.arms(),
-        "hands": hands,
-        "entries": led.entries(),
-        "gathered": led.gather_all(),
-    }
+        bundle = {
+            "format": "investigate-bundle/v1",
+            "exported_at": utc_now(),
+            "investigation_id": led.investigation_id(),
+            "schema_version": led.schema_version(),
+            "episodes": E.export_episodes(led),
+            "close": close_data if close_data else None,
+            "evidence": evidence,
+            "recorded_acquisition_minutes": spend,
+            "execution_gate": led.gate_all(),
+            "skill": {
+                "name": "investigate",
+                "install": "pipx install investigate-cli[mcp]",
+                "register": "per-client setup: docs/verify-install.md in the repo",
+                "invoke": "/investigate <your engineering question>",
+                "method_cards": 7,
+                "cli": "pip install investigate-cli"
+            },
+            "question": led.meta("question"),
+            "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
+            "preregistrations": preregs,
+            "challenges": challenges,
+            "arms": led.arms(),
+            "hands": hands,
+            "entries": led.entries(),
+            "gathered": led.gather_all(),
+        }
 
-    # digest manifest for integrity
-    canonical = json.dumps(bundle, sort_keys=True)
-    bundle["manifest"] = {
-        "digest": hashlib.sha256(canonical.encode()).hexdigest(),
-        "prereg_count": len(preregs),
-        "challenge_count": len(challenges),
-        "hand_count": len(hands),
-        "entry_count": len(bundle["entries"]),
-    }
+        # digest manifest for integrity
+        canonical = json.dumps(bundle, sort_keys=True)
+        bundle["manifest"] = {
+            "digest": hashlib.sha256(canonical.encode()).hexdigest(),
+            "prereg_count": len(preregs),
+            "challenge_count": len(challenges),
+            "hand_count": len(hands),
+            "entry_count": len(bundle["entries"]),
+        }
 
-    out_path = Path(out) if out else root_p.parent / "investigation_bundle.json"
-    out_path.write_text(json.dumps(bundle, indent=1, sort_keys=True))
-    return {"record_type": "export", "path": str(out_path),
-            "digest": bundle["manifest"]["digest"][:16],
-            "preregs": len(preregs), "challenges": len(challenges),
-            "hands": len(hands)}
+        out_path = Path(out) if out else root_p.parent / "investigation_bundle.json"
+        out_path.write_text(json.dumps(bundle, indent=1, sort_keys=True))
+        _finish_event(root_p, "export", started, str(out_path), "ok", actor)
+        return {"record_type": "export", "path": str(out_path),
+                "digest": bundle["manifest"]["digest"][:16],
+                "investigation_id": bundle["investigation_id"],
+                "preregs": len(preregs), "challenges": len(challenges),
+                "hands": len(hands)}
 
+
+    finally:
+        led.close()
 
 def share(publish_gist: bool = False, public: bool = False,
-          no_inline: bool = False, root=None) -> dict:
+          no_inline: bool = False, root=None,
+          actor: Optional[str] = None) -> dict:
     """Export, optionally inline the viewer, optionally upload a gist.
-    Local by default: nothing leaves the machine unless explicitly requested."""
+    Local by default: nothing leaves the machine unless explicitly requested.
+    Publishing is its own explicit intent and ALWAYS requires a locked
+    pre-registration — public visibility changes who can read a result, not
+    whether a draft counts as one (REMYX-424 share/publish lock)."""
     import os
     import subprocess as sp
-    import sys as _sys
+    started = _now_pair()
     led = Ledger(resolve_root(root))
-    root_p = resolve_root(root)
-    if not public:
+    try:
+        root_p = resolve_root(root)
         pr = led.prereg_latest()
-        if not pr or pr["status"] != "locked":
+        requires_lock = publish_gist or not public
+        if requires_lock and (not pr or pr["status"] != "locked"):
             raise InvestigateError(
                 "refused: share requires a locked pre-registration "
-                "(an unlocked investigation is a draft, not a result)", 3)
-    export_path = root_p.parent / "investigation_bundle.json"
-    record = export_bundle(export_path, root=root_p)
-    if record.get("record_type") == "error":
-        raise InvestigateError(record["message"], 3)
-    viewer_src = Path(__file__).parent / "viewer" / "view.html"
-    if not viewer_src.exists():
-        viewer_src = Path(__file__).parent.parent.parent / "viewer" / "view.html"
-    if not viewer_src.exists():
-        viewer_src = Path("viewer/view.html")
-    inline_html = None
-    if viewer_src.exists() and not no_inline:
-        vs = viewer_src.read_text()
-        bundle_json = export_path.read_text()
-        # The bundle is untrusted text: it goes in as a JSON-escaped string
-        # literal with every '<' escaped to <, so no '</script>'
-        # sequence can break out of the element, and JSON.parse restores it.
-        js_literal = json.dumps(bundle_json).replace("<", "\\u003c")
-        inline = vs.replace(
-            "<script>",
-            f'<script>window._embeddedBundle = JSON.parse({js_literal});</script>\n<script>')
-        inline_path = root_p.parent / "investigation.html"
-        inline_path.write_text(inline)
-        inline_html = str(inline_path)
+                "(an unlocked investigation is a draft, not a result; "
+                "publishing additionally requires it even when public)", 3)
+        export_path = root_p.parent / "investigation_bundle.json"
+        record = export_bundle(export_path, root=root_p)
+        if record.get("record_type") == "error":
+            raise InvestigateError(record["message"], 3)
+        viewer_src = Path(__file__).parent / "viewer" / "view.html"
+        if not viewer_src.exists():
+            viewer_src = Path(__file__).parent.parent.parent / "viewer" / "view.html"
+        if not viewer_src.exists():
+            viewer_src = Path("viewer/view.html")
+        inline_html = None
+        if viewer_src.exists() and not no_inline:
+            vs = viewer_src.read_text()
+            bundle_json = export_path.read_text()
+            # The bundle is untrusted text: it goes in as a JSON-escaped string
+            # literal with every '<' escaped to <, so no '</script>'
+            # sequence can break out of the element, and JSON.parse restores it.
+            js_literal = json.dumps(bundle_json).replace("<", "\\u003c")
+            inline = vs.replace(
+                "<script>",
+                f'<script>window._embeddedBundle = JSON.parse({js_literal});</script>\n<script>')
+            inline_path = root_p.parent / "investigation.html"
+            inline_path.write_text(inline)
+            inline_html = str(inline_path)
 
-    if not publish_gist:
-        return {"record_type": "share", "mode": "local",
-                "inline_html": inline_html,
-                "bundle_path": str(export_path),
-                "note": "local artifacts only; pass publish to "
-                        "upload the bundle as a (secret) GitHub gist"}
+        if not publish_gist:
+            _finish_event(root_p, "share", started, "local", "ok", actor)
+            return {"record_type": "share", "mode": "local",
+                    "inline_html": inline_html,
+                    "bundle_path": str(export_path),
+                    "note": "local artifacts only; pass publish to "
+                            "upload the bundle as a (secret) GitHub gist"}
 
-    gh = sp.run(["gh", "gist", "create", str(export_path),
-                 "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
-                 "--filename", "investigation_bundle.json"] +
-                (["--public"] if public else []),
-               capture_output=True, text=True,
-               env={k: v for k, v in os.environ.items()})
-    if gh.returncode != 0:
-        return {"record_type": "share", "mode": "local-only",
-                "bundle_path": str(export_path),
-                "note": "gist creation failed (gh auth?); share the file directly"}
-    gist_url = gh.stdout.strip().splitlines()[-1]
-    gist_id = gist_url.rstrip("/").split("/")[-1]
-    raw_url = None
-    detail = sp.run(["gh", "api", f"gists/{gist_id}"], capture_output=True,
-                    text=True, env={k: v for k, v in os.environ.items()})
-    if detail.returncode == 0:
-        try:
-            raw_url = json.loads(detail.stdout)["files"] \
-                ["investigation_bundle.json"]["raw_url"]
-        except (json.JSONDecodeError, KeyError):
-            raw_url = None
-    if not raw_url:
-        raw_url = f"{gist_url}#file-investigation_bundle-json"
-    viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
-    return {
-        "record_type": "share",
-        "mode": "gist",
-        "gist_url": gist_url,
-        "viewer_url": viewer_url,
-        "raw_bundle_url": raw_url,
-        "inline_html": inline_html,
-        "bundle_path": str(export_path),
-        "note": "viewer for humans; raw JSON for agents"
-    }
+        gh = sp.run(["gh", "gist", "create", str(export_path),
+                     "--desc", f"Investigation: {(led.meta('question') or 'untitled')[:60]}",
+                     "--filename", "investigation_bundle.json"] +
+                    (["--public"] if public else []),
+                   capture_output=True, text=True,
+                   env={k: v for k, v in os.environ.items()})
+        if gh.returncode != 0:
+            _finish_event(root_p, "share", started, "gist", "error", actor)
+            return {"record_type": "share", "mode": "local-only",
+                    "bundle_path": str(export_path),
+                    "note": "gist creation failed (gh auth?); share the file directly"}
+        gist_url = gh.stdout.strip().splitlines()[-1]
+        gist_id = gist_url.rstrip("/").split("/")[-1]
+        raw_url = None
+        detail = sp.run(["gh", "api", f"gists/{gist_id}"], capture_output=True,
+                        text=True, env={k: v for k, v in os.environ.items()})
+        if detail.returncode == 0:
+            try:
+                raw_url = json.loads(detail.stdout)["files"] \
+                    ["investigation_bundle.json"]["raw_url"]
+            except (json.JSONDecodeError, KeyError):
+                raw_url = None
+        if not raw_url:
+            raw_url = f"{gist_url}#file-investigation_bundle-json"
+        viewer_url = f"https://remyxai.github.io/investigate/viewer/view.html?gist={gist_id}"
+        _finish_event(root_p, "share", started, f"gist:{gist_id}", "ok", actor)
+        return {
+            "record_type": "share",
+            "mode": "gist",
+            "gist_url": gist_url,
+            "viewer_url": viewer_url,
+            "raw_bundle_url": raw_url,
+            "inline_html": inline_html,
+            "bundle_path": str(export_path),
+            "note": "viewer for humans; raw JSON for agents"
+        }
+    finally:
+        led.close()
 
 
 def ledger_summary(root=None) -> dict:
     led = Ledger(resolve_root(root))
-    pr = led.prereg_latest()
-    return {
-        "question": led.meta("question"),
-        "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
-        "prereg_status": pr["status"] if pr else None,
-        "arms": [a["name"] for a in led.arms()],
-        "entries": [{"kind": r["kind"], "value": r["value"], "arm": r["arm"],
-                     "decision": r["decision"]} for r in led.entries()],
-    }
+    try:
+        pr = led.prereg_latest()
+        return {
+            "investigation_id": led.investigation_id(),
+            "question": led.meta("question"),
+            "presentation": json.loads(led.meta("presentation")) if led.meta("presentation") else None,
+            "prereg_status": pr["status"] if pr else None,
+            "arms": [a["name"] for a in led.arms()],
+            "entries": [{"kind": r["kind"], "value": r["value"], "arm": r["arm"],
+                         "decision": r["decision"]} for r in led.entries()],
+        }
+    finally:
+        led.close()
 
 
 def context(ref: Optional[str] = None, fmt: str = "json", root=None) -> str:

@@ -5,6 +5,7 @@ import argparse
 import json
 import pathlib
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,27 @@ def cmd_import(args) -> int:
     led.set_meta("created_at", utc_now())
     led.set_meta("imported_from_digest",
                  (bundle.get("manifest") or {}).get("digest", ""))
+    # Stable identity travels with the bundle: a moved/imported investigation
+    # keeps the id its episodes were recorded under (REMYX-424). Bundles from
+    # before stable ids import without one and adopt one on first write.
+    if bundle.get("investigation_id"):
+        led.set_meta("investigation_id", bundle["investigation_id"])
+    if bundle.get("schema_version"):
+        led.set_meta("schema_version", bundle["schema_version"])
+    # The learning record is part of the portable state: episodes re-enter
+    # the append-only table with their original ids and timestamps.
+    for ep in (bundle.get("episodes") or {}).get("episodes", []):
+        doc = ep.get("doc") or {}
+        try:
+            led.db.execute(
+                "INSERT INTO episodes(id,kind,investigation_id,doc,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (ep.get("id"), ep.get("kind", "imported"),
+                 ep.get("investigation_id") or bundle.get("investigation_id"),
+                 json.dumps(doc, ensure_ascii=False, sort_keys=True),
+                 ep.get("created_at", utc_now())))
+        except sqlite3.IntegrityError:
+            pass
     # Preserve stable record IDs: presentation refs such as challenge:4 and
     # evidence provenance such as direct_execution:8 must still resolve after
     # a collaborator imports the bundle.
@@ -650,6 +672,30 @@ def cmd_predict(args) -> int:
     return 0
 
 
+def cmd_episodes(args) -> int:
+    """Export the learning record: versioned episode projection + eligibility
+    counts (REMYX-423). --jsonl writes one episode doc per line for
+    training/evaluation tooling; default prints the full JSON export."""
+    from .episodes import export_episodes
+    led = Ledger(K.resolve_root())
+    try:
+        export = export_episodes(led)
+    finally:
+        led.close()
+    if args.jsonl:
+        out = Path(args.jsonl)
+        with out.open("w") as fh:
+            for ep in export["episodes"]:
+                fh.write(json.dumps(ep, ensure_ascii=False,
+                                    sort_keys=True) + "\n")
+        _print_json({"record_type": "episodes_exported", "path": str(out),
+                     "episodes": len(export["episodes"]),
+                     "eligibility": export["eligibility"]})
+    else:
+        _print_json(export)
+    return 0
+
+
 # --- entrypoint ----------------------------------------------------------
 
 def main() -> int:
@@ -762,6 +808,13 @@ def main() -> int:
                    help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
+    s = sub.add_parser("episodes",
+                       help="export the learning record (episodes + "
+                            "eligibility counts)")
+    s.add_argument("--jsonl", default=None,
+                   help="write one episode per line to this path instead of "
+                        "printing the full JSON export")
+    s.set_defaults(func=cmd_episodes)
     s = sub.add_parser("context")
     s.add_argument("--format", choices=["json", "yaml", "markdown"],
                    default="json")

@@ -189,27 +189,32 @@ def test_full_lifecycle_over_mcp(tmp_path):
     """start -> decide -> challenge(render+submit) -> lock -> evaluate -> close."""
     async def go(srv):
         steps = {}
-        steps["start"] = await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        steps["start"] = await srv.call("investigate_start",
+                                        {"question": MIN_PREREG["question"]})
+        iid = steps["start"]["investigation_id"]
         steps["decide"] = await srv.call(
             "investigate_decide",
-            {"investigation_id": "inv_x", "design": MIN_PREREG})
-        rendered = await srv.call("investigate_challenge", {"investigation_id": "inv_x"})
+            {"investigation_id": iid, "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": iid})
         steps["rendered"] = rendered
         binding = rendered["review_binding"]
         steps["challenge"] = await srv.call(
             "investigate_challenge",
-            {"investigation_id": "inv_x",
+            {"investigation_id": iid,
              "challenge_doc": _verdict(binding), "actor": "reviewer"})
+        steps["lock"] = await srv.call(
+            "investigate_decide",
+            {"investigation_id": iid, "design": MIN_PREREG, "action": "lock"})
         steps["evaluate"] = await srv.call(
             "investigate_evaluate",
-            {"investigation_id": "inv_x", "fidelity": 1,
+            {"investigation_id": iid, "fidelity": 1,
              "evidence": {"p95_before_ms": 120, "p95_after_ms": 90}})
         steps["close"] = await srv.call(
             "investigate_close",
-            {"investigation_id": "inv_x", "outcome": "adopt",
+            {"investigation_id": iid, "outcome": "adopt",
              "decision": "enable cache"})
         steps["context"] = await srv.call(
-            "investigate_context", {"investigation_id": "inv_x", "format": "json"})
+            "investigate_context", {"investigation_id": iid, "format": "json"})
         return steps
 
     steps = _run_server(tmp_path, go)
@@ -227,12 +232,21 @@ def test_full_lifecycle_over_mcp(tmp_path):
 
 def test_close_refuses_unregistered_outcome(tmp_path):
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG})
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": iid})
+        await srv.call("investigate_challenge",
+                       {"investigation_id": iid,
+                        "challenge_doc": _verdict(rendered["review_binding"])})
+        await srv.call("investigate_decide",
+                       {"investigation_id": iid, "design": MIN_PREREG,
+                        "action": "lock"})
         return await srv.session.call_tool(
             "investigate_close",
-            {"investigation_id": "i", "outcome": "ship_it", "decision": "ship"})
+            {"investigation_id": iid, "outcome": "ship_it", "decision": "ship"})
 
     import asyncio
     result = asyncio.run(_wrap(tmp_path, go))
@@ -249,19 +263,21 @@ async def _wrap(cwd, coro_fn):
 def test_stale_challenge_binding_refused(tmp_path):
     """Submit a challenge bound to design v1 after the design was amended."""
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG})
-        first = await srv.call("investigate_challenge", {"investigation_id": "i"})
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        first = await srv.call("investigate_challenge", {"investigation_id": iid})
         # amend: resubmit the design with a changed budget
         amended = json.loads(json.dumps(MIN_PREREG))
         amended["budget"]["max_acquisition_minutes"] = 60
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": amended})
+                       {"investigation_id": iid, "design": amended})
         stale = dict(first["review_binding"])
         return await srv.session.call_tool(
             "investigate_challenge",
-            {"investigation_id": "i",
+            {"investigation_id": iid,
              "challenge_doc": {"_review_binding": stale, "verdict": "upheld"}})
 
     import asyncio
@@ -273,13 +289,15 @@ def test_stale_challenge_binding_refused(tmp_path):
 
 def test_shared_ledger_cli_writes_mcp_reads(tmp_path):
     """The success criterion: the CLI and the MCP server share one ledger."""
-    assert _cli(tmp_path, "init", "Does batching hurt throughput?").returncode == 0
+    init = _cli(tmp_path, "init", "Does batching hurt throughput?")
+    assert init.returncode == 0
+    iid = json.loads(init.stdout)["investigation_id"]
     assert _cli(tmp_path, "gather", "--kind", "internal-code",
                 "--ref", "src/batch.py").returncode == 0
 
     async def go(srv):
         return await srv.call("investigate_context",
-                              {"investigation_id": "i", "format": "json"})
+                              {"investigation_id": iid, "format": "json"})
 
     ctx = _run_server(tmp_path, go)
     assert ctx["investigation"]["question"] == "Does batching hurt throughput?"
@@ -288,7 +306,7 @@ def test_shared_ledger_cli_writes_mcp_reads(tmp_path):
     # and the reverse: MCP writes, CLI reads
     async def go3(srv):
         return await srv.call("investigate_evaluate",
-                              {"investigation_id": "i", "fidelity": 0,
+                              {"investigation_id": iid, "fidelity": 0,
                                "evidence": {"finding": "batching amortizes"}})
 
     _run_server(tmp_path, go3)
@@ -300,24 +318,26 @@ def test_shared_ledger_cli_writes_mcp_reads(tmp_path):
 
 def test_revise_two_phase_over_mcp(tmp_path):
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG})
-        rendered = await srv.call("investigate_challenge", {"investigation_id": "i"})
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": iid})
         await srv.call("investigate_challenge",
-                       {"investigation_id": "i",
+                       {"investigation_id": iid,
                         "challenge_doc": _verdict(rendered["review_binding"])})
         await srv.call("investigate_evaluate",
-                       {"investigation_id": "i", "fidelity": 1,
+                       {"investigation_id": iid, "fidelity": 1,
                         "evidence": {"p95_before_ms": 120, "p95_after_ms": 90}})
         await srv.call("investigate_close",
-                       {"investigation_id": "i", "outcome": "adopt",
+                       {"investigation_id": iid, "outcome": "adopt",
                         "decision": "enable cache"})
         # phase 1: corrected evidence -> brief
         corrected = tmp_path / "corrected.json"
         corrected.write_text(json.dumps({"p95_before_ms": 120, "p95_after_ms": 118}))
         brief = await srv.call("investigate_revise",
-                               {"investigation_id": "i",
+                               {"investigation_id": iid,
                                 "evidence_path": str(corrected)})
         # phase 2: bound apply with a re-authored presentation
         pres = tmp_path / "presentation.json"
@@ -335,7 +355,7 @@ def test_revise_two_phase_over_mcp(tmp_path):
         }))
         applied = await srv.call(
             "investigate_revise",
-            {"investigation_id": "i", "outcome": "adopt",
+            {"investigation_id": iid, "outcome": "adopt",
              "presentation_path": str(pres),
              "revision_sha": brief["expected_revision"]["sha"]})
         return brief, applied
@@ -349,23 +369,26 @@ def test_revise_two_phase_over_mcp(tmp_path):
 
 
 def test_published_fidelity_schema_has_bounds(tmp_path):
-    """Contract from the validated mock: fidelity is an integer 0..3."""
+    """Contract after the REMYX-424 reconciliation: designs register
+    F0-F4 rungs, so the evaluate schema bounds fidelity 0..4."""
     async def go(srv):
         tools = await srv.list_tools()
         return tools["investigate_evaluate"]
 
     schema = _run_server(tmp_path, go)
     fid = schema["properties"]["fidelity"]
-    assert fid.get("minimum") == 0 and fid.get("maximum") == 3
+    assert fid.get("minimum") == 0 and fid.get("maximum") == 4
 
 
 def test_evaluate_refuses_out_of_range_fidelity(tmp_path):
     import asyncio
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         return await srv.session.call_tool(
             "investigate_evaluate",
-            {"investigation_id": "i", "fidelity": 99, "evidence": {"x": 1}})
+            {"investigation_id": iid, "fidelity": 99, "evidence": {"x": 1}})
 
     result = asyncio.run(_wrap(tmp_path, go))
     assert result.isError
@@ -373,25 +396,27 @@ def test_evaluate_refuses_out_of_range_fidelity(tmp_path):
 
 def test_decide_lock_action_and_amendment_note(tmp_path):
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         sub1 = await srv.call("investigate_decide",
-                              {"investigation_id": "i", "design": MIN_PREREG})
-        rendered = await srv.call("investigate_challenge", {"investigation_id": "i"})
+                              {"investigation_id": iid, "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": iid})
         await srv.call("investigate_challenge",
-                       {"investigation_id": "i",
+                       {"investigation_id": iid,
                         "challenge_doc": _verdict(rendered["review_binding"])})
         locked = await srv.call("investigate_decide",
-                                {"investigation_id": "i", "design": MIN_PREREG,
+                                {"investigation_id": iid, "design": MIN_PREREG,
                                  "action": "lock"})
         amended = json.loads(json.dumps(MIN_PREREG))
         amended["budget"]["max_acquisition_minutes"] = 90
         resub = await srv.call(
             "investigate_decide",
-            {"investigation_id": "i", "design": amended,
+            {"investigation_id": iid, "design": amended,
              "amendment_note": "raised budget after the upheld challenge"})
         bad = await srv.session.call_tool(
             "investigate_decide",
-            {"investigation_id": "i", "design": MIN_PREREG, "action": "frobnicate"})
+            {"investigation_id": iid, "design": MIN_PREREG, "action": "frobnicate"})
         return sub1, locked, resub, bad
 
     sub1, locked, resub, bad = _run_server(tmp_path, go)
@@ -405,10 +430,12 @@ def test_decide_lock_action_and_amendment_note(tmp_path):
 def test_share_refuses_unlocked_prereg(tmp_path):
     import asyncio
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG})
-        return await srv.session.call_tool("investigate_share", {"investigation_id": "i"})
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        return await srv.session.call_tool("investigate_share", {"investigation_id": iid})
 
     result = asyncio.run(_wrap(tmp_path, go))
     body = json.loads(result.content[0].text)
@@ -421,23 +448,25 @@ def test_share_local_bundle_then_cli_import_round_trip(tmp_path):
     """REMYX-415 success criterion: what one agent exports, another agent
     imports from a fresh directory and continues."""
     async def go(srv):
-        await srv.call("investigate_start", {"question": MIN_PREREG["question"]})
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG})
-        rendered = await srv.call("investigate_challenge", {"investigation_id": "i"})
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        rendered = await srv.call("investigate_challenge", {"investigation_id": iid})
         await srv.call("investigate_challenge",
-                       {"investigation_id": "i",
+                       {"investigation_id": iid,
                         "challenge_doc": _verdict(rendered["review_binding"])})
         await srv.call("investigate_decide",
-                       {"investigation_id": "i", "design": MIN_PREREG,
+                       {"investigation_id": iid, "design": MIN_PREREG,
                         "action": "lock"})
         await srv.call("investigate_evaluate",
-                       {"investigation_id": "i", "fidelity": 1,
+                       {"investigation_id": iid, "fidelity": 1,
                         "evidence": {"p95_before_ms": 120, "p95_after_ms": 90}})
         await srv.call("investigate_close",
-                       {"investigation_id": "i", "outcome": "adopt",
+                       {"investigation_id": iid, "outcome": "adopt",
                         "decision": "enable cache"})
-        return await srv.call("investigate_share", {"investigation_id": "i"})
+        return await srv.call("investigate_share", {"investigation_id": iid})
 
     shared = _run_server(tmp_path, go)
     assert shared["mode"] == "local"
@@ -452,3 +481,80 @@ def test_share_local_bundle_then_cli_import_round_trip(tmp_path):
     ctx = _cli(collaborator, "context")
     assert "Does caching cut p95 latency?" in ctx.stdout
     assert imported.stdout.count("investigation_imported") == 1
+
+
+def test_unknown_investigation_id_refuses_including_reads(tmp_path):
+    """REMYX-424: every scoped tool (reads included) binds the claimed id
+    to the ledger; a mismatch refuses before any mutation."""
+    async def go(srv):
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
+        ghost = await srv.session.call_tool(
+            "investigate_context",
+            {"investigation_id": "inv_from_another_galaxy", "format": "json"})
+        ghost_eval = await srv.session.call_tool(
+            "investigate_evaluate",
+            {"investigation_id": "inv_from_another_galaxy", "fidelity": 0,
+             "evidence": {"x": 1}})
+        ok_ctx = await srv.call("investigate_context",
+                                {"investigation_id": iid, "format": "json"})
+        return iid, ghost, ghost_eval, ok_ctx
+
+    iid, ghost, ghost_eval, ok_ctx = _run_server(tmp_path, go)
+    for body_text in (ghost.content[0].text, ghost_eval.content[0].text):
+        body = json.loads(body_text)
+        assert body["record_type"] == "error"
+        assert "unknown investigation_id" in body["message"]
+        assert iid in body["message"]  # actionable: names the actual id
+    # nothing was written by the refused calls
+    assert not (tmp_path / "evidence_f0.json").exists()
+    ok = ok_ctx if isinstance(ok_ctx, dict) else json.loads(ok_ctx)
+    assert ok["investigation"]["investigation_id"] == iid
+
+
+def test_empty_id_targets_workspace_and_carries_stable_id(tmp_path):
+    async def go(srv):
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        ctx = await srv.call("investigate_context",
+                             {"investigation_id": "", "format": "json"})
+        return started, ctx
+
+    started, ctx = _run_server(tmp_path, go)
+    assert ctx["investigation"]["investigation_id"] == \
+        started["investigation_id"]
+
+
+def test_context_ref_resolves_a_stored_record(tmp_path):
+    async def go(srv):
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
+        await srv.call("investigate_decide",
+                       {"investigation_id": iid, "design": MIN_PREREG})
+        return await srv.call("investigate_context",
+                              {"investigation_id": iid,
+                               "format": "json", "ref": "preregistration:1"})
+
+    ref_doc = _run_server(tmp_path, go)
+    assert ref_doc["ref"] == "preregistration:1"
+    assert ref_doc["record"]["status"] == "draft"
+    assert ref_doc["record"]["question"] == MIN_PREREG["question"]
+
+
+def test_revise_refuses_paths_outside_workspace(tmp_path):
+    async def go(srv):
+        started = await srv.call("investigate_start",
+                                 {"question": MIN_PREREG["question"]})
+        iid = started["investigation_id"]
+        secret = tmp_path.parent / "outside.json"
+        secret.write_text(json.dumps({"v": 1}))
+        return await srv.session.call_tool(
+            "investigate_revise",
+            {"investigation_id": iid, "evidence_path": str(secret)})
+
+    result = _run_server(tmp_path, go)
+    body = json.loads(result.content[0].text)
+    assert body["record_type"] == "error"
+    assert "outside the investigation workspace" in body["message"]

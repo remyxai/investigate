@@ -44,22 +44,28 @@ KNOWN_PATTERNS: list[dict[str, Any]] = [
 def detect_novelty(question: str) -> dict[str, Any]:
     """Keyword routing: best keyword-hit count >= 1 means known type."""
     q = question.lower()
-    best_score = 0
-    best_type: Optional[str] = None
+    scored = []
     for pattern in KNOWN_PATTERNS:
-        score = sum(1 for kw in pattern["keywords"] if kw in q)
-        if score > best_score:
-            best_score = score
-            best_type = pattern["type"]
-    if best_score >= 1 and best_type:
-        return {"novelty": "known", "type": best_type,
-                "confidence": min(0.9, 0.5 + best_score * 0.15)}
-    return {"novelty": "novel", "type": "unknown", "confidence": 0.3}
+        hits = [kw for kw in pattern["keywords"] if kw in q]
+        if hits:
+            scored.append({"type": pattern["type"], "keyword_hits": len(hits),
+                           "matched": hits})
+    scored.sort(key=lambda c: (-c["keyword_hits"], c["type"]))
+    if scored:
+        return {"novelty": "known", "type": scored[0]["type"],
+                "confidence": min(0.9, 0.5 + scored[0]["keyword_hits"] * 0.15),
+                "matched_patterns": scored}
+    return {"novelty": "novel", "type": "unknown", "confidence": 0.3,
+            "matched_patterns": []}
 
 
 def predict(question: str) -> dict[str, Any]:
     """Assess a question before investigating: known/novel, predicted
-    fidelity, estimated cost, routing recommendation."""
+    fidelity, estimated cost, routing recommendation.
+
+    This is a read-only preview of the deterministic rung. Fields beyond
+    the original contract (model, candidates, reasons) are additive and
+    feed the prediction episode recorded at init (REMYX-423)."""
     det = detect_novelty(question)
     qtype = det["type"]
     if qtype in TAXONOMY:
@@ -87,4 +93,17 @@ def predict(question: str) -> dict[str, Any]:
         "confidence": det["confidence"],
         "estimated_cost_usd": cost,
         "recommendation": recommendation,
+        # additive (v2 learning contract): provenance + what was considered
+        "model": "deterministic-keyword",
+        "model_version": "1",
+        "candidates": [
+            {"type": c["type"], "keyword_hits": c["keyword_hits"]}
+            for c in det["matched_patterns"][:5]
+        ],
+        "reasons": [
+            ("keyword routing matched "
+             f"{det['matched_patterns'][0]['keyword_hits']} pattern term(s)"
+             if det["matched_patterns"]
+             else "no taxonomy pattern matched the question"),
+        ],
     }

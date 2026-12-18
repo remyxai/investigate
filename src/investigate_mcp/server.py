@@ -7,8 +7,11 @@ Node mock (REMYX-415 recovery comment); the implementation is Python end to
 end.
 
 Model: one investigation per working directory (``.investigate/`` beside the
-project). ``investigation_id`` is accepted for interface compatibility and
-resolves to the investigation in the server's working directory.
+project). Every scoped tool — reads included — authorizes the claimed
+``investigation_id`` against the ledger's stable id (REMYX-424): a mismatched
+or unknown id refuses before any mutation; an empty/unset id targets the
+workspace investigation (documented migration path for pre-id clients).
+``investigate_start`` returns the stable id; carry it in subsequent calls.
 
 The adversarial challenge is two-phase by design: ``investigate_challenge``
 returns the review prompt and the binding of the exact design version; a
@@ -28,14 +31,14 @@ from pydantic import Field
 from investigate import core as K
 from investigate.challenge_reviewer import reviewer_from_env
 from investigate.core import InvestigateError
-from investigate.intelligence import predict
 
 mcp = FastMCP("investigate", instructions=(
     "Engineering decision intelligence: pre-register an investigation design, "
     "challenge it adversarially, acquire evidence on the cheapest sufficient "
     "fidelity, and close under a pre-committed stopping rule. One "
-    "investigation per working directory; call investigate_start first, "
-    "investigate_predict to route a question before spending."))
+    "investigation per working directory; call investigate_start first "
+    "(it returns the stable investigation_id — pass it to every scoped "
+    "tool), investigate_predict to route a question before spending."))
 
 
 def _ok(record: dict) -> str:
@@ -50,31 +53,43 @@ def _guard(fn, *args, **kwargs) -> str:
                            "message": str(e)}, indent=1)
 
 
+def _auth(investigation_id: Optional[str]) -> Path:
+    """Bind the tool call to the ledger's stable investigation id before
+    anything runs. Raises InvestigateError on mismatch (no mutation)."""
+    _led, _iid = K.authorize(investigation_id)
+    _led.close()
+    return K.resolve_root()
+
+
 @mcp.tool(description=("Start a new engineering investigation. Records the "
-                       "question, creates the local ledger (.investigate/), "
-                       "and returns the routing prediction for the question."))
+                       "question, creates the local ledger (.investigate/) "
+                       "with a stable opaque investigation_id, and returns "
+                       "the routing prediction for the question — persisted "
+                       "immediately as the decision-time record. Pass the "
+                       "returned investigation_id to every subsequent tool."))
 def investigate_start(question: str) -> str:
-    record = K.init_investigation(Path.cwd(), question)
-    record["prediction"] = predict(question)
-    return _ok(record)
+    return _guard(K.init_investigation, Path.cwd(), question, "mcp")
 
 
 @mcp.tool(description=("Assess a question before investigating: known/novel, "
                        "predicted fidelity, estimated cost, recommendation. "
-                       "Known types route to cheap predicted fidelity; novel "
-                       "questions should run the full methodology."))
+                       "Read-only preview — nothing is recorded. Known types "
+                       "route to cheap predicted fidelity; novel questions "
+                       "should run the full methodology."))
 def investigate_predict(question: str) -> str:
+    from investigate.intelligence import predict
     record = predict(question)
-    record["similar_investigations"] = []  # cross-investigation index: later phase
+    record["similar_investigations"] = []  # cross-investigation index: REMYX-420
     return _ok(record)
 
 
 @mcp.tool(description=("Pre-register the investigation design. action='submit' "
                        "records a draft (does NOT lock); after a challenge is "
-                       "upheld, action='lock' locks it (dispatch and share "
-                       "refuse against unlocked designs). design is ignored "
-                       "for lock. When superseding a locked design, pass "
-                       "amendment_note. Design shape: alternatives: [{name, "
+                       "upheld, action='lock' locks it (evaluate rungs, close "
+                       "and share refuse against unlocked designs). design is "
+                       "ignored for lock. Amending a locked design requires "
+                       "amendment_note and invalidates the prior challenge "
+                       "and lock. Design shape: alternatives: [{name, "
                        "description}]; adversarial_baseline: {name, "
                        "description, why_strongest, rejected_candidates: "
                        "[{name, why_rejected}]}; critical_unknowns: [str]; "
@@ -86,12 +101,15 @@ def investigate_predict(question: str) -> str:
 def investigate_decide(investigation_id: str, design: dict[str, Any],
                        action: str = "submit",
                        amendment_note: Optional[str] = None) -> str:
-    if action == "lock":
-        return _guard(K.decide_lock)
-    if action != "submit":
-        return _ok({"record_type": "error", "code": 2,
-                    "message": "action must be 'submit' or 'lock'"})
-    return _guard(K.decide_submit, design, None, amendment_note)
+    def run():
+        root = _auth(investigation_id)
+        if action == "lock":
+            return K.decide_lock(root, "mcp")
+        if action != "submit":
+            return {"record_type": "error", "code": 2,
+                    "message": "action must be 'submit' or 'lock'"}
+        return K.decide_submit(design, "mcp", amendment_note, root)
+    return _guard(run)
 
 
 @mcp.tool(description=("Adversarial challenge. With no challenge_doc: if a "
@@ -102,64 +120,86 @@ def investigate_decide(investigation_id: str, design: dict[str, Any],
                        "version for a human or second agent to review. With "
                        "challenge_doc: records the verdict, which must cite "
                        "that binding; a submission bound to a stale design "
-                       "version is refused."))
+                       "version is refused. Refused against a closed "
+                       "investigation."))
 def investigate_challenge(investigation_id: str,
                           challenge_doc: Optional[dict[str, Any]] = None,
                           actor: Optional[str] = None) -> str:
-    if challenge_doc is None:
-        config = reviewer_from_env()
-        if config is not None:
-            return _guard(K.challenge_auto_review, config, actor)
-        return _guard(K.challenge_render_prompt)
-    return _guard(K.challenge_submit, challenge_doc, actor)
+    def run():
+        root = _auth(investigation_id)
+        if challenge_doc is None:
+            config = reviewer_from_env()
+            if config is not None:
+                return K.challenge_auto_review(config, actor, root)
+            return K.challenge_render_prompt(root)
+        return K.challenge_submit(challenge_doc, actor, root)
+    return _guard(run)
 
 
-@mcp.tool(description=("Record evidence at a fidelity level (F0 analytical, "
-                       "F1 probe, F2 benchmark). The evidence object is stored "
-                       "as a digest-ingested ledger record; one active payload "
-                       "per fidelity rung (re-recording supersedes the prior)."))
+@mcp.tool(description=("Record evidence at a design-registered fidelity rung "
+                       "(F0 analytical, F1 probe, F2 benchmark, F3-F4 higher-"
+                       "fidelity stages the design registered). The rung must "
+                       "be one the locked design registered; evidence recorded "
+                       "after the design locks is admissible for close, earlier "
+                       "records are kept as exploratory. The payload is stored "
+                       "atomically as a digest-ingested ledger record; one "
+                       "active payload per rung (re-recording supersedes the "
+                       "prior). Refused after close: corrections go through "
+                       "investigate_revise."))
 def investigate_evaluate(investigation_id: str,
-                         fidelity: Annotated[int, Field(ge=0, le=3)],
+                         fidelity: Annotated[int, Field(ge=0, le=4)],
                          evidence: dict[str, Any]) -> str:
-    root = K.resolve_root()
-    fname = f"evidence_f{fidelity}.json"
-    fpath = root.parent / fname
-    fpath.write_text(json.dumps(evidence, indent=1, sort_keys=True))
-    return _guard(K.ingest_evidence, fpath, f"f{fidelity}")
+    def run():
+        root = _auth(investigation_id)
+        return K.record_evidence(evidence, fidelity, "", root, "mcp")
+    return _guard(run)
 
 
 @mcp.tool(description=("Close the investigation under a pre-committed stopping "
                        "rule outcome. The outcome label must be one of the rows "
-                       "registered in the design's stopping_rule; the decision "
-                       "is the pre-committed decision of that row, never a "
-                       "post-hoc choice."))
+                       "registered in the design's stopping_rule; the design "
+                       "must be locked with its challenge upheld. decision must "
+                       "equal the pre-committed decision of that row, never a "
+                       "post-hoc choice. The close records its evidence basis; "
+                       "a confirmed/refuted label resting on zero admissible "
+                       "evidence is flagged as an explicit warning."))
 def investigate_close(investigation_id: str, outcome: str,
                       decision: str, rationale: Optional[str] = None,
                       limitations: Optional[str] = None) -> str:
-    return _guard(K.close, outcome, rationale, limitations)
+    def run():
+        root = _auth(investigation_id)
+        return K.close(outcome, rationale, limitations, decision, root, "mcp")
+    return _guard(run)
 
 
 @mcp.tool(description=("Continuation context for any agent: lifecycle state, "
-                       "active decision, evidence, gaps, reading order. Format: "
-                       "json or markdown."))
-def investigate_context(investigation_id: str,
-                        format: str = "json") -> str:
+                       "stable investigation id, active decision, evidence, "
+                       "gaps, reading order. Format: json or markdown. With "
+                       "ref: resolve one stored record instead (e.g. "
+                       "'evidence:3', 'preregistration:1', json only)."))
+def investigate_context(investigation_id: str, format: str = "json",
+                        ref: Optional[str] = None) -> str:
     if format not in ("json", "markdown"):
         return _ok({"record_type": "error", "code": 2,
                     "message": "format must be json or markdown"})
-    try:
-        return K.context(fmt=format)
-    except InvestigateError as e:
-        return json.dumps({"record_type": "error", "code": e.code,
-                           "message": str(e)}, indent=1)
+    if ref and format != "json":
+        return _ok({"record_type": "error", "code": 2,
+                    "message": "ref context currently supports json only"})
+    def run():
+        root = _auth(investigation_id)
+        return json.loads(K.context(ref=ref, fmt=format, root=root))
+    return _guard(run)
 
 
 @mcp.tool(description=("Compact correction workflow, two phases. Phase 1: pass "
-                       "evidence_path to re-ingest corrected evidence and get a "
-                       "revision brief (affected claims, expected revision sha). "
-                       "Phase 2: pass outcome + presentation_path + revision_sha "
-                       "to apply the revised close atomically; the sha binds the "
-                       "apply to the reviewed evidence state."))
+                       "evidence_path (inside the investigation workspace) to "
+                       "re-ingest corrected evidence and get a revision brief "
+                       "(affected claims, expected revision sha). Phase 2: pass "
+                       "outcome + presentation_path + revision_sha to apply the "
+                       "revised close atomically; the sha binds the apply to "
+                       "the reviewed evidence state. Paths must resolve inside "
+                       "the workspace; the server never reads caller files "
+                       "from arbitrary locations."))
 def investigate_revise(investigation_id: str,
                        evidence_path: Optional[str] = None,
                        outcome: Optional[str] = None,
@@ -167,25 +207,36 @@ def investigate_revise(investigation_id: str,
                        revision_sha: Optional[str] = None,
                        rationale: Optional[str] = None,
                        limitations: Optional[str] = None) -> str:
-    if evidence_path:
-        return _guard(K.revise_evidence_brief, evidence_path, "evidence")
-    if outcome:
-        return _guard(K.revise_apply, outcome,
-                      Path(presentation_path) if presentation_path else None,
-                      revision_sha, rationale, limitations)
-    return _ok({"record_type": "error", "code": 2,
+    def run():
+        root = _auth(investigation_id)
+        workspace = Path(root).parent
+        if evidence_path:
+            safe = K.contained_path(evidence_path, workspace, "evidence_path")
+            return K.revise_evidence_brief(safe, "evidence", "", root, "mcp")
+        if outcome:
+            safe_pres = (K.contained_path(presentation_path, workspace,
+                                          "presentation_path")
+                         if presentation_path else None)
+            return K.revise_apply(outcome, safe_pres, revision_sha,
+                                  rationale, limitations, root, "mcp")
+        return {"record_type": "error", "code": 2,
                 "message": "pass evidence_path (phase 1) or outcome + "
-                           "presentation_path + revision_sha (phase 2)"})
+                           "presentation_path + revision_sha (phase 2)"}
+    return _guard(run)
 
 
 @mcp.tool(description=("Export the investigation as a portable, "
                        "digest-manifested bundle (and self-contained viewer "
                        "HTML). Local by default: nothing leaves the machine "
                        "unless publish=true, which uploads a secret GitHub "
-                       "gist via the gh CLI."))
+                       "gist via the gh CLI and — like local share — requires "
+                       "a locked design."))
 def investigate_share(investigation_id: str, publish: bool = False,
                       public: bool = False, no_inline: bool = False) -> str:
-    return _guard(K.share, publish, public, no_inline)
+    def run():
+        root = _auth(investigation_id)
+        return K.share(publish, public, no_inline, root, "mcp")
+    return _guard(run)
 
 
 def main() -> int:
