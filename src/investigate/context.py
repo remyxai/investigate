@@ -332,7 +332,8 @@ def classify_source(ledger: Ledger, ref: str) -> dict:
         rows = ledger.gather_all() if kind == "gathered" else ledger.gate_all()
         if any(r["id"] == int(value) for r in rows):
             return {"status": "active", "ref": ref, "digest": None}
-    elif kind in {"close", "direct_execution"} and digit:
+    elif kind in {"close", "direct_execution", "external_execution",
+                  "receipt"} and digit:
         row = ledger.entry_get(int(value))
         if row and row["kind"] == kind:
             doc = _doc(row, "notes") or {}
@@ -360,9 +361,191 @@ def classify_source(ledger: Ledger, ref: str) -> dict:
     return {"status": "missing", "ref": ref, "digest": None}
 
 
+def _receipt_records(ledger: Ledger) -> list[dict]:
+    """Parsed receipt metadata from ledger entries, in entry order.
+
+    Receipts record claims, and (since capture grounding) the ladder rung
+    they ground, the conditions the claims hold under, what would warrant
+    revalidation, the committed design they were produced under, and the
+    execution that produced them. The entry carries the semantics so
+    derivation never needs to read the artifact.
+    """
+    out = []
+    for e in ledger.entries():
+        if e["kind"] != "receipt":
+            continue
+        try:
+            meta = json.loads(e["notes"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        meta["entry_id"] = e["id"]
+        out.append(meta)
+    return out
+
+
+def _external_executions(ledger: Ledger) -> list[dict]:
+    """Parsed external-execution metadata, in entry order: full argv,
+    actor, return code, rung tag, provenance vocabulary, design binding."""
+    out = []
+    for e in ledger.entries():
+        if e["kind"] != "external_execution":
+            continue
+        try:
+            meta = json.loads(e["notes"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        meta["entry_id"] = e["id"]
+        out.append(meta)
+    return out
+
+
+def _grounding(ledger: Ledger, prereg: Optional[dict],
+               presentation: Optional[dict], gaps: list) -> dict:
+    """Derive ladder grounding from captured records — mechanically, with
+    the three execution states kept distinct.
+
+    ATTEMPTED (any recorded execution) < COMPLETED (return code 0) <
+    SATISFIED (a receipt with claims reconciles to a completed execution).
+    A rung is ``done`` only at the third level. Design binding is checked
+    against the ACTIVE committed design: a rung tag from a superseded
+    design version, or with no binding at all, never grounds anything —
+    it raises a gap so the operator can re-bind deliberately.
+    """
+    active_ref = (f"preregistration:{prereg['id']}"
+                  if prereg and prereg.get("id") is not None else None)
+    receipts = _receipt_records(ledger)
+    execs = _external_executions(ledger)
+
+    # completed executions, by entry id, for receipt reconciliation
+    completed_execs: set[int] = set()
+    for e in ledger.entries():
+        if e["kind"] == "direct_execution":
+            try:
+                if json.loads(e["notes"] or "{}").get("returncode") == 0:
+                    completed_execs.add(e["id"])
+            except json.JSONDecodeError:
+                pass
+    for m in execs:
+        if m.get("returncode") == 0:
+            completed_execs.add(m["entry_id"])
+
+    states: dict[int, dict] = {}
+
+    def bind_check(meta: dict, kind: str) -> Optional[str]:
+        """Design binding gate; returns a gap kind if grounding must be
+        withheld, else None."""
+        rung = meta.get("ladder_rung")
+        if rung is None:
+            return None
+        if not meta.get("governing_design"):
+            gaps.append({
+                "kind": "capture_unbound_rung_record",
+                "summary": f"{kind} {meta['entry_id']} carries ladder_rung "
+                           f"{rung} but names no governing design — rung "
+                           "tagging without a design binding cannot ground "
+                           "the ladder",
+                "ref": f"{kind}:{meta['entry_id']}",
+            })
+            return "unbound"
+        if active_ref and meta["governing_design"] != active_ref:
+            gaps.append({
+                "kind": "capture_stale_design_binding",
+                "summary": f"{kind} {meta['entry_id']} is bound to "
+                           f"{meta['governing_design']}, not the active "
+                           f"committed design {active_ref} — historical "
+                           "rung tags do not satisfy amended requirements",
+                "ref": f"{kind}:{meta['entry_id']}",
+            })
+            return "stale"
+        return None
+
+    # receipts first: they carry the claims (the SATISFIED level)
+    for r in receipts:
+        rung = r.get("ladder_rung")
+        if rung is None:
+            continue
+        verdict = bind_check(r, "receipt")
+        if verdict:
+            continue
+        exec_ref = r.get("execution_ref")
+        if not exec_ref:
+            gaps.append({
+                "kind": "receipt_without_execution",
+                "summary": f"receipt {r['entry_id']} names no execution — "
+                           "the work that produced it is not reconciled, "
+                           "so it cannot mark the rung done",
+                "ref": f"receipt:{r['entry_id']}",
+            })
+            continue
+        try:
+            exec_id = int(str(exec_ref).split(":")[-1])
+        except ValueError:
+            exec_id = None
+        if exec_id not in completed_execs:
+            gaps.append({
+                "kind": "receipt_execution_unresolved",
+                "summary": f"receipt {r['entry_id']} cites execution "
+                           f"{exec_ref!r}, which is not a recorded "
+                           "completed execution — the rung stays open",
+                "ref": f"receipt:{r['entry_id']}",
+            })
+            continue
+        states[rung] = {"state": "done",
+                        "note": f"grounded by receipt:{r['entry_id']} "
+                                f"(execution {exec_ref})"}
+
+    # external executions: COMPLETED work, one level short of satisfied
+    rungs_with_receipts = {r.get("ladder_rung") for r in receipts
+                           if r.get("ladder_rung") is not None}
+    for m in execs:
+        rung = m.get("ladder_rung")
+        if rung is None:
+            continue
+        verdict = bind_check(m, "external_execution")
+        if verdict:
+            continue
+        if m.get("returncode") != 0:
+            gaps.append({
+                "kind": "rung_attempt_failed",
+                "summary": f"external execution {m['entry_id']} tagged "
+                           f"rung {rung} exited {m.get('returncode')} — "
+                           "an attempt, not a completion; the rung stays "
+                           "open",
+                "ref": f"external_execution:{m['entry_id']}",
+            })
+            continue
+        if rung not in states:
+            states[rung] = {"state": "executed",
+                            "note": f"completed by "
+                                    f"external_execution:{m['entry_id']} "
+                                    f"(rc=0); no receipt reconciles its "
+                                    f"evidence yet"}
+        if rung not in rungs_with_receipts:
+            gaps.append({
+                "kind": "rung_executed_without_evidence",
+                "summary": f"rung {rung} was completed (execution "
+                           f"{m['entry_id']}, rc=0) but no receipt or "
+                           "evidence record captures what it established "
+                           "— the evidence obligation is still open",
+                "ref": f"external_execution:{m['entry_id']}",
+            })
+    # validity conditions are part of the claim: a receipt that states
+    # claims without them is flagged live, not only at close
+    for r in receipts:
+        if r.get("claims") and not r.get("validity_conditions"):
+            gaps.append({
+                "kind": "claims_without_validity",
+                "summary": f"receipt {r['entry_id']} records claims with "
+                           "no validity conditions — the conditions under "
+                           "which they hold are part of the claim",
+                "ref": f"receipt:{r['entry_id']}",
+            })
+    return states
+
+
 def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
                        gaps: list) -> list:
-    if not presentation:
+    if not presentation and not _receipt_records(ledger):
         return []
     findings = []
 
@@ -391,7 +574,7 @@ def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
             })
         return resolved, invalid
 
-    for item in presentation.get("discoveries", []):
+    for item in (presentation or {}).get("discoveries", []):
         if not isinstance(item, dict):
             continue
         sources, invalid = classified_sources(item, "Presentation item")
@@ -408,7 +591,7 @@ def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
             finding["flagged"] = "partial_citations"
             finding["invalid_sources"] = invalid
         findings.append(finding)
-    for item in presentation.get("reused_knowledge", []):
+    for item in (presentation or {}).get("reused_knowledge", []):
         if not isinstance(item, dict):
             continue
         sources, invalid = classified_sources(item, "Reused knowledge")
@@ -425,11 +608,67 @@ def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
             finding["flagged"] = "partial_citations"
             finding["invalid_sources"] = invalid
         findings.append(finding)
+    # Receipt-derived findings: claims recorded at capture time, routed
+    # through the SAME source-classification logic as presentation items
+    # (availability, digest, supersession) — receipt findings do not get a
+    # trust bypass. Citations are typed: the receipt cites as receipt:<id>,
+    # any execution source as external_execution:<id>. Validity conditions
+    # and revalidation guidance are assessed independently — a receipt can
+    # state one without the other, and each absence is flagged on its own.
+    for r in _receipt_records(ledger):
+        claims = r.get("claims") or []
+        if not claims:
+            continue
+        typed_ref = f"receipt:{r['entry_id']}"
+        info = classify_source(ledger, typed_ref)
+        sources, invalid = [], []
+        if info["status"] in ("active", "historical"):
+            sources.append(info["ref"])
+        else:
+            invalid.append(typed_ref)
+        exec_ref = r.get("execution_ref")
+        if exec_ref:
+            exec_info = classify_source(ledger, exec_ref)
+            if exec_info["status"] in ("active", "historical"):
+                sources.append(exec_info["ref"])
+            else:
+                invalid.append(exec_ref)
+        finding = {
+            "kind": "receipt_finding",
+            "title": clean_text(claims[0], 300),
+            "finding": clean_text(" ".join(claims), 3000),
+            "sources": sources,
+        }
+        if r.get("validity_conditions"):
+            finding["validity_conditions"] = [
+                clean_text(c, 1000) for c in r["validity_conditions"] if c]
+        if r.get("revalidation_guidance"):
+            finding["revalidation_guidance"] = [
+                clean_text(c, 1000) for c in r["revalidation_guidance"] if c]
+        # independent flags: neither implies the other
+        if not finding.get("validity_conditions"):
+            finding["flagged"] = "no_validity_conditions"
+        if not finding.get("revalidation_guidance"):
+            finding["flagged"] = (
+                "no_validity_conditions_and_no_revalidation_guidance"
+                if finding.get("flagged")
+                else "no_revalidation_guidance")
+        if invalid:
+            finding["flagged"] = "partial_citations"
+            finding["invalid_sources"] = invalid
+            gaps.append({
+                "kind": "ungrounded_presentation_item",
+                "summary": clean_text(
+                    f"Receipt finding '{finding['title']}' has invalid "
+                    f"record citations: {', '.join(invalid)}.", 1000),
+                "ref": typed_ref,
+            })
+        findings.append(finding)
     return findings[:16]
 
 
 def _not_executed(prereg_doc: Optional[dict], presentation: Optional[dict],
-                  gaps: list) -> list:
+                  grounded_states: dict, has_close: bool, gaps: list) -> list:
     if not prereg_doc:
         return []
     statuses = {}
@@ -437,6 +676,12 @@ def _not_executed(prereg_doc: Optional[dict], presentation: Optional[dict],
         if not isinstance(status, dict) or "fidelity" not in status:
             continue
         statuses[status["fidelity"]] = status
+    # Mechanical grounding supplies statuses only where the presentation
+    # is silent (explicit presentation statuses keep priority), and only
+    # for records that passed the design-binding and completion gates.
+    for rung, info in grounded_states.items():
+        if not statuses.get(rung) or not statuses[rung].get("state"):
+            statuses[rung] = dict(info)
     ladder = prereg_doc.get("experiment_ladder") or []
     valid_fidelities = {step.get("fidelity") for step in ladder
                         if isinstance(step, dict)}
@@ -446,6 +691,20 @@ def _not_executed(prereg_doc: Optional[dict], presentation: Optional[dict],
             "summary": f"Presentation names fidelity {fidelity} outside the active ladder.",
             "ref": "presentation",
         })
+    if has_close:
+        # At close the capture state is final: a rung still ungrounded is
+        # either unexecuted or executed outside the recorded channels — an
+        # honest unknown, exposed rather than resolved.
+        ungrounded = [s["fidelity"] for s in ladder if isinstance(s, dict)
+                      and s.get("fidelity") not in statuses]
+        if ungrounded:
+            gaps.append({
+                "kind": "capture_ungrounded_rungs",
+                "summary": f"Ladder rung(s) {ungrounded} have no grounding "
+                           f"record at close — unexecuted, or executed "
+                           f"outside the recorded channels.",
+                "ref": None,
+            })
     pending = []
     for step in ladder:
         if not isinstance(step, dict):
@@ -538,7 +797,29 @@ def build_context(ledger: Ledger) -> dict:
         })
 
     evidence = _active_evidence(ledger, gaps)
-    not_executed = _not_executed(prereg_doc, presentation, gaps)
+    grounded_states = _grounding(ledger, prereg, presentation, gaps)
+    # Close-time capture gaps recorded by the shared-core audit surface in
+    # every later projection (missing capture must be visible, never
+    # silently absent). The audit and live grounding share one gap
+    # taxonomy, so propagation dedupes by (kind, ref) — the audit's record
+    # is historical, the live derivation is current, and a gap appears once.
+    existing = {(g["kind"], g.get("ref")) for g in gaps}
+    for gap in (close_doc or {}).get("capture_audit", {}).get("gaps", []):
+        if isinstance(gap, dict) and gap.get("kind"):
+            # dedupe on the audit gap's own record ref — the live
+            # derivation carries the same (kind, ref) pairs
+            key = (gap["kind"], gap.get("ref"))
+            if key in existing:
+                continue
+            existing.add(key)
+            gaps.append({
+                "kind": gap["kind"],
+                "summary": clean_text(gap.get("summary"), 1000),
+                "ref": gap.get("ref"),
+                "recorded_at": f"close:{close_row['id']}" if close_row else None,
+            })
+    not_executed = _not_executed(prereg_doc, presentation, grounded_states,
+                                 bool(close_doc), gaps)
     blocker = dispatch_blocker(ledger, records)
     challenge_doc = records["challenge_doc"]
     if not prereg:
@@ -555,7 +836,8 @@ def build_context(ledger: Ledger) -> dict:
         executed = bool(ledger.db.execute(
             "SELECT 1 FROM hands WHERE created_at>=? LIMIT 1", (prereg["created_at"],)
         ).fetchone()) or any(
-            e["kind"] in {"evidence", "direct_execution", "score"}
+            e["kind"] in {"evidence", "direct_execution",
+                          "external_execution", "score"}
             and e.get("created_at", "") >= prereg.get("created_at", "")
             for e in ledger.entries()
         )
@@ -773,13 +1055,27 @@ def render_markdown(context: dict) -> str:
         lines.append("No active evidence is recorded.")
 
     lines += ["", "## Reusable findings"]
+    FLAG_LABELS = {
+        "partial_citations": "partial citations",
+        "no_validity_conditions": "no validity conditions stated",
+        "no_revalidation_guidance": "no revalidation guidance stated",
+        "no_validity_conditions_and_no_revalidation_guidance":
+            "no validity conditions or revalidation guidance stated",
+    }
     if context["reusable_findings"]:
         for item in context["reusable_findings"]:
             refs = ", ".join(f"`{_md(ref)}`" for ref in item["sources"])
-            flag = " ⚠ partial citations" if item.get("flagged") == "partial_citations" else ""
+            flag = (f" ⚠ {FLAG_LABELS[item['flagged']]}"
+                    if item.get("flagged") in FLAG_LABELS else "")
             lines.append(f"- **{_md(item['title'])}:** {_md(item['finding'])}{flag}")
             if item.get("implication"):
                 lines.append(f"  - Implication: {_md(item['implication'])}")
+            if item.get("validity_conditions"):
+                lines.append("  - Holds when: " + "; ".join(
+                    _md(c) for c in item["validity_conditions"]))
+            if item.get("revalidation_guidance"):
+                lines.append("  - Revalidate when: " + "; ".join(
+                    _md(c) for c in item["revalidation_guidance"]))
             lines.append(f"  - Sources: {refs}")
     else:
         lines.append("No grounded reusable findings are recorded.")

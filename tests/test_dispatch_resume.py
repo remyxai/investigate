@@ -1,0 +1,217 @@
+"""Dispatch recovery regression tests (PR #15 integration, post-refactor).
+
+Covers the correctness blockers from review:
+- live vs interrupted dispatches are distinguished by pid/hostname liveness;
+  concurrent invocation must NOT reconcile live work or duplicate execution
+- failed / timed-out / unparseable hands are ATTEMPTS, not completions, and
+  ordinary re-dispatch is the recovery path (no --force)
+- completed hands still refuse re-dispatch without --force
+- interrupted-then-resumed ledgers end structurally equal to uninterrupted
+  ones, with the interruption visible as history
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from investigate import core as K
+from investigate.ledger import Ledger
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_context import init_with_prereg  # noqa: E402
+
+
+def run(*argv, cwd):
+    return subprocess.run(
+        [sys.executable, "-m", "investigate.cli", *argv],
+        cwd=str(cwd), capture_output=True, text=True,
+    )
+
+
+def ready_investigation(tmp_path):
+    init_with_prereg(tmp_path, lock=True)
+    led = Ledger(tmp_path / ".investigate")
+    led.arm_add("main", str(tmp_path / "arm"), "dir")
+    (tmp_path / "arm").mkdir(exist_ok=True)
+    led.db.commit()
+    return led
+
+
+def orphan_marker(led, arm="main", pid=None, hostname=None):
+    """Write a dispatch_started marker the way cmd_dispatch does."""
+    did = led.decision_add(f"hand-{time.time()}")
+    led.entry_add("dispatch_started", 0.0, decision=did, arm=arm,
+                  notes=json.dumps({
+                      "pid": pid if pid is not None else os.getpid(),
+                      "hostname": hostname or os.uname().nodename,
+                      "arm": arm, "started_at": "2026-01-01T00:00:00Z",
+                      "note": "hand spawning; outcome pending"}))
+    return did
+
+
+class TestLiveness:
+    def test_own_pid_is_live(self):
+        marker = json.dumps({"pid": os.getpid(),
+                             "hostname": os.uname().nodename})
+        assert K.dispatch_liveness(marker) == "live"
+
+    def test_dead_pid_is_dead(self):
+        # spawn and reap a real process so the pid is genuinely gone
+        p = subprocess.Popen(["true"])
+        p.wait()
+        marker = json.dumps({"pid": p.pid, "hostname": os.uname().nodename})
+        assert K.dispatch_liveness(marker) == "dead"
+
+    def test_foreign_host_is_foreign(self):
+        marker = json.dumps({"pid": os.getpid(), "hostname": "other-host"})
+        assert K.dispatch_liveness(marker) == "foreign"
+
+    def test_legacy_marker_without_pid_is_dead(self):
+        assert K.dispatch_liveness("prose note from the old format") == "dead"
+
+
+class TestConcurrentDispatch:
+    def test_live_orphan_refused_no_duplicate(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        orphan_marker(led, pid=os.getpid())  # OUR pid: genuinely live
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode == 3
+        assert "IN FLIGHT" in r.stderr
+        # the live dispatch was NOT reconciled and no new work spawned
+        assert len(led.orphan_decisions()) == 1
+        assert led.hands_since("2000-01-01") == []
+
+    def test_live_orphan_not_reconciled_by_reconcile_orphans(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        orphan_marker(led, pid=os.getpid())
+        out = K.reconcile_orphans(led)
+        assert out["reconciled"] == []
+        assert len(out["live"]) == 1
+        assert led.decision_failure(out["live"][0]["id"]) is None
+
+    def test_foreign_orphan_refused_without_override(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        orphan_marker(led, pid=os.getpid(), hostname="some-other-host")
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode == 3
+        assert "another host" in r.stderr
+
+    def test_foreign_orphan_reconciled_with_override(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        did = orphan_marker(led, pid=os.getpid(), hostname="some-other-host")
+        r = run("dispatch", "--arm", "main", "--reconcile", cwd=tmp_path)
+        assert r.returncode != 3  # reconciled, then proceeds (spawn may fail
+        # in CI without an agent, but the refusal must be gone)
+        assert led.decision_failure(did) is not None
+        assert "liveness" in led.decision_failure(did)["notes"]
+
+    def test_dead_orphan_reconciled_automatically(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        p = subprocess.Popen(["true"])
+        p.wait()
+        did = orphan_marker(led, pid=p.pid)
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert "reconciled interrupted dispatch" in r.stderr
+        assert led.decision_failure(did) is not None
+        assert "interrupted_dispatch" in led.decision_failure(did)["notes"]
+
+
+class TestAttemptVsCompletion:
+    def _completed_hand(self, led, tmp_path):
+        did = led.decision_add("hand-done")
+        led.hand_record(did, "main", "prompt", "raw",
+                        {"parse_ok": True, "phase1": {}, "phase2": {}}, 1.0)
+        return did
+
+    def _failed_hand(self, led, kind):
+        did = led.decision_add(f"hand-{kind}")
+        led.hand_record(did, "main", "prompt", "raw",
+                        {"parse_ok": kind == "timeout"}, 1.0)
+        if kind == "timeout":
+            notes = "hand x: __AGENT_TIMEOUT__ after 3600s"
+        elif kind == "agent_error":
+            notes = "hand x: __AGENT_ERROR__ crashed"
+        else:
+            notes = "hand x: unparseable hand — format miss, not agent failure"
+        led.entry_add("hand_failure", 1.0, decision=did, arm="main",
+                      notes=notes)
+        return did
+
+    def test_completed_hand_blocks_redispatch(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        self._completed_hand(led, tmp_path)
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode == 3
+        assert "completed hand" in r.stderr
+        assert "--force" in r.stderr
+
+    def test_timeout_does_not_block_redispatch(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        self._failed_hand(led, "timeout")
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode != 3
+        assert "ordinary recovery" in r.stderr
+        assert "completed hand" not in r.stderr
+
+    def test_agent_error_does_not_block_redispatch(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        self._failed_hand(led, "agent_error")
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode != 3
+
+    def test_unparseable_hand_does_not_block_redispatch(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        self._failed_hand(led, "unparseable")
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode != 3
+        assert "ordinary recovery" in r.stderr
+
+    def test_completed_vs_failed_classification(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        done = self._completed_hand(led, tmp_path)
+        failed = self._failed_hand(led, "timeout")
+        completed = K.completed_hands(led, "2000-01-01")
+        attempts = K.failed_attempts(led, "2000-01-01")
+        assert [h["decision"] for h in completed] == [done]
+        assert [h["decision"] for h in attempts] == [failed]
+
+
+class TestResumeEquivalence:
+    def test_interrupted_then_resumed_equals_uninterrupted(self, tmp_path):
+        """An interrupted-then-recovered ledger ends structurally equal to
+        an uninterrupted one: identical entry kinds plus exactly the
+        recovery records, zero orphans remaining."""
+        def build(interrupt: bool):
+            d = tmp_path / ("i" if interrupt else "c")
+            d.mkdir()
+            led = ready_investigation(d)
+            if interrupt:
+                p = subprocess.Popen(["true"])
+                p.wait()
+                orphan_marker(led, pid=p.pid)
+                K.reconcile_orphans(led)
+            did = led.decision_add("hand-final")
+            led.hand_record(did, "main", "prompt", "raw",
+                            {"parse_ok": True, "phase1": {}, "phase2": {}},
+                            1.0)
+            return led
+
+        clean, recovered = build(False), build(True)
+        clean_kinds = [e["kind"] for e in clean.entries()]
+        rec_kinds = [e["kind"] for e in recovered.entries()]
+        extra = [k for k in rec_kinds if k not in clean_kinds]
+        assert set(extra) <= {"dispatch_started", "hand_failure"}
+        assert len(rec_kinds) - len(clean_kinds) == 2  # marker + reconciliation
+        assert recovered.orphan_decisions() == []
+        assert clean.orphan_decisions() == []
+
+    def test_resume_surfaces_interrupted_hands_with_liveness(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        p = subprocess.Popen(["true"])
+        p.wait()
+        orphan_marker(led, pid=p.pid)
+        out = K.resume(root=tmp_path / ".investigate")
+        assert len(out["interrupted_hands"]) == 1
+        assert out["interrupted_hands"][0]["liveness"] == "dead"

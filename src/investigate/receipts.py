@@ -20,7 +20,12 @@ def digest(path: Path) -> str:
 
 def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
                  out_path: Optional[Path] = None,
-                 instrument_path: Optional[Path] = None) -> Path:
+                 instrument_path: Optional[Path] = None,
+                 rung: Optional[int] = None,
+                 validity: Optional[list[str]] = None,
+                 revalidate: Optional[list[str]] = None,
+                 governing_design: Optional[str] = None,
+                 execution_ref: Optional[str] = None) -> Path:
     doc = json.loads(Path(evidence_path).read_text())
     observations = doc.get("observations", [])
     values = {}
@@ -43,6 +48,29 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
         "evidence_file": str(evidence_path),
         "receipt_sha": digest(evidence_path),
     }
+    # Capture-side epistemic semantics, authored by the capturing agent
+    # (semantic judgment at capture time; storage here is mechanical):
+    #   ladder_rung       — which rung of the committed design this grounds
+    #   validity_conditions — the conditions under which the claims hold
+    #   revalidation_guidance — what would warrant re-doing this work
+    #   governing_design  — the committed design version (preregistration:<id>)
+    #                       the work was performed under; rung tags without
+    #                       this binding cannot ground the ladder
+    #   execution_ref     — the ledger execution (direct_execution:<id> or
+    #                       external_execution:<id>) that produced the
+    #                       evidence, so the audit reconciles per receipt
+    # Omitted fields stay omitted — the projection reports their absence,
+    # never invents them.
+    if rung is not None:
+        receipt["ladder_rung"] = rung
+    if validity:
+        receipt["validity_conditions"] = validity
+    if revalidate:
+        receipt["revalidation_guidance"] = revalidate
+    if governing_design:
+        receipt["governing_design"] = governing_design
+    if execution_ref:
+        receipt["execution_ref"] = execution_ref
     out = out_path or evidence_path.with_suffix(".receipt.yaml")
     # YAML via a stdlib-safe emitter (no hard dependency)
     lines = []

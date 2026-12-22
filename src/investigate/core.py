@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -883,6 +884,10 @@ def close(outcome: str, rationale: Optional[str] = None,
                              if e["kind"] == "acquisition_minutes")
         close_data["_recorded_spend_acquisition_minutes"] = (
             recorded_spend if recorded_spend else None)
+        # Close-time capture audit (shared core — CLI and MCP both close
+        # through here, so both surfaces see identical reconciliation).
+        audit = capture_audit(led, pr)
+        close_data["capture_audit"] = audit
         close_id = led.close_add(close_data)
         outcome_doc = E.make_outcome_episode(
             iid, close_id, close_data, pr, admissible,
@@ -899,6 +904,8 @@ def close(outcome: str, rationale: Optional[str] = None,
                 "pre_committed_decision": match.get("decision"),
                 "evidence_basis": evidence_basis,
                 "evidence_warning": evidence_warning,
+                "capture_audit": audit,
+                "capture_gaps": audit["gaps"],
                 "rationale": close_data.get("rationale", "")[:80],
                 "limitations": close_data.get("limitations", "")[:80]}
     finally:
@@ -1251,6 +1258,12 @@ def resume(root=None) -> dict:
     led = Ledger(resolve_root(root))
     ctx = C.build_context(led)
     pr = led.prereg_latest()
+    interrupted = []
+    for o in led.orphan_decisions():
+        state = dispatch_liveness(o["marker_notes"])
+        interrupted.append({"decision": o["id"], "arm": o["arm"],
+                            "started": o["created_at"], "label": o["label"],
+                            "liveness": state})
     return {
         "question": ctx["investigation"]["question"],
         "presentation": ctx.get("presentation_summary"),
@@ -1260,6 +1273,323 @@ def resume(root=None) -> dict:
         "gathered": ctx["counts"]["gathered"],
         "arms": [a["name"] for a in led.arms()],
         "hands": ctx["counts"]["hands"],
+        "interrupted_hands": interrupted,
         "lifecycle": ctx["lifecycle"]["state"],
         "context_digest": ctx["source"]["digest"],
     }
+
+
+# --- execution lifecycle: dispatch recovery --------------------------------
+# Three states a recorded execution attempt can occupy, kept distinct
+# throughout: ATTEMPTED (a dispatch started), COMPLETED (a hand was recorded
+# and is usable), and SATISFIED (the evidence obligation the work existed to
+# meet is met by captured evidence). Collapsing these is how failed or
+# insufficient work disappears from the outstanding-work list.
+
+EXECUTION_PROVENANCE = ("directly_observed", "tool_attested", "actor_reported")
+
+
+def dispatch_liveness(marker_notes: str) -> str:
+    """Classify a dispatch_started marker as live, dead, or foreign.
+
+    A marker without a hand is ambiguous by construction: it is both the
+    state of an interrupted dispatch and of one currently running. The
+    marker therefore carries the spawning process identity, and recovery
+    is decided by liveness, never by absence alone:
+      - live    same host, pid still running -> a concurrent invocation
+                must NOT reconcile it (that would mark active work failed
+                and launch duplicate execution)
+      - dead    same host, pid gone -> interrupted; reconciliation is the
+                correct recovery
+      - foreign different host -> unverifiable here; refuse and require
+                the explicit operator override (--reconcile), since a
+                dead remote process cannot be proven from this host
+    """
+    try:
+        meta = json.loads(marker_notes or "{}")
+    except json.JSONDecodeError:
+        return "dead"  # unparseable markers predate pid stamping: legacy
+    pid, host = meta.get("pid"), meta.get("hostname", "")
+    if not isinstance(pid, int):
+        return "dead"
+    if host and host != socket.gethostname():
+        return "foreign"
+    try:
+        os.kill(pid, 0)  # signal 0: existence probe, no signal delivered
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        return "live"  # exists, owned by someone else
+    else:
+        return "live"
+
+
+def reconcile_orphans(led: Ledger, arm: Optional[str] = None,
+                      force: bool = False) -> dict:
+    """Reconcile interrupted dispatches before a new one is spawned.
+
+    Dead orphans are marked hand_failure (outcome unknown) so the ledger
+    records the interruption instead of erasing it. Live orphans are
+    refused: concurrent invocations must not reconcile work that is still
+    running. Foreign orphans are refused without an explicit override,
+    because liveness cannot be verified from this host.
+    """
+    reconciled, live, foreign = [], [], []
+    for orphan in led.orphan_decisions(arm=arm):
+        state = dispatch_liveness(orphan["marker_notes"])
+        if state == "live" and not force:
+            live.append(orphan)
+        elif state == "foreign" and not force:
+            foreign.append(orphan)
+        else:
+            led.entry_add("hand_failure", 1.0, decision=orphan["id"],
+                          arm=orphan["arm"],
+                          notes=json.dumps({
+                              "reason": "interrupted_dispatch",
+                              "marker": orphan["marker_entry"],
+                              "started_at": orphan["created_at"],
+                              "liveness": state,
+                              "forced": bool(force),
+                              "note": "outcome unknown; reconciled on resume; "
+                                      "superseded by any hand this invocation "
+                                      "records"}))
+            reconciled.append(orphan)
+    return {"reconciled": reconciled, "live": live, "foreign": foreign}
+
+
+def completed_hands(led: Ledger, since_ts: str,
+                    arm: Optional[str] = None) -> list[dict]:
+    """Hands under the active design that COMPLETED: a hand row exists and
+    its decision carries no hand_failure. Timed-out, errored, and
+    unparseable attempts are recorded but not completed — they must not
+    block ordinary re-dispatch (that would turn every recovery into a
+    --force operation)."""
+    out = []
+    for h in led.hands_since(since_ts, arm=arm):
+        if led.decision_failure(h["decision"]) is None:
+            out.append(h)
+    return out
+
+
+def failed_attempts(led: Ledger, since_ts: str,
+                    arm: Optional[str] = None) -> list[dict]:
+    """Attempted-but-not-completed hands under the active design."""
+    out = []
+    for h in led.hands_since(since_ts, arm=arm):
+        if led.decision_failure(h["decision"]) is not None:
+            out.append(h)
+    return out
+
+
+# --- external execution ingestion ------------------------------------------
+
+def record_external_execution(command: list[str], actor: str,
+                              exit_code: int, rung: Optional[int] = None,
+                              execution_provenance: str = "actor_reported",
+                              governing_design: Optional[str] = None,
+                              wall_seconds: Optional[float] = None,
+                              note: str = "", root=None) -> dict:
+    """Record an execution that happened outside this process (the
+    developer's own pytest, a CI run, a wrapper script) as real ledger
+    work. Mechanically preserved with honest provenance:
+
+    - ``execution_provenance`` records HOW the facts are known
+      (directly_observed | tool_attested | actor_reported). Preserving
+      what was supplied is not the same as having observed it; the
+      knowledge layer's integrity depends on the distinction being data.
+    - ``command`` is preserved in full — every argument, quoted values
+      intact. Truncation is a display concern and belongs to display.
+    - ``exit_code`` is recorded, never normalized: a failed run is an
+      ATTEMPT, not a completion, and grounding logic treats it as such.
+    - ``governing_design`` binds the work to the committed design version
+      it was performed under (``preregistration:<id>``). A rung tag
+      without this binding cannot ground the ladder (historical tags
+      must not silently satisfy amended requirements).
+    """
+    if execution_provenance not in EXECUTION_PROVENANCE:
+        raise InvestigateError(
+            f"execution_provenance '{execution_provenance}' not in "
+            f"{list(EXECUTION_PROVENANCE)}", 2)
+    led = Ledger(resolve_root(root))
+    try:
+        pr = led.prereg_latest()
+        active_ref = f"preregistration:{pr['id']}" if pr else None
+        if governing_design is not None and pr is not None \
+                and governing_design != active_ref:
+            raise InvestigateError(
+                f"refused: governing_design '{governing_design}' is not the "
+                f"active committed design ({active_ref}); work is bound to "
+                "the design it was performed under, not re-attributed later",
+                3)
+        meta = {"command": [str(c) for c in command],
+                "actor": actor,
+                "returncode": int(exit_code),
+                "execution_provenance": execution_provenance,
+                "governing_design": governing_design}
+        if rung is not None:
+            meta["ladder_rung"] = int(rung)
+        if wall_seconds is not None:
+            meta["wall_seconds"] = round(float(wall_seconds), 3)
+        if note:
+            meta["note"] = note
+        eid = led.entry_add("external_execution", 0.0, notes=json.dumps(meta))
+        return {"record_type": "external_execution", "entry": eid,
+                "returncode": int(exit_code),
+                "execution_provenance": execution_provenance,
+                "governing_design": governing_design,
+                "ladder_rung": meta.get("ladder_rung"),
+                "active_design": active_ref}
+    finally:
+        led.close()
+
+
+# --- capture audit ----------------------------------------------------------
+
+def capture_audit(led: Ledger, pr: dict) -> dict:
+    """Close-time reconciliation of executed-vs-recorded work.
+
+    Mechanical, never semantic: it compares what the ledger says was
+    executed against what the ledger says was captured, and reports the
+    differences as gap kinds. It does not invent validity, does not
+    promote attempts to completions, and does not let one execution stand
+    proxy for every receipt — each receipt names the execution that
+    produced it, and an unreconciled receipt is a gap in its own right.
+    """
+    lock_at = pr["locked_at"] or pr["created_at"]
+    active_ref = f"preregistration:{pr['id']}"
+    hands = led.hands_since(lock_at)
+    entries = [e for e in led.entries() if e.get("created_at", "") >= lock_at]
+
+    direct_execs = [e for e in entries if e["kind"] == "direct_execution"]
+    ext_execs = []
+    for e in entries:
+        if e["kind"] != "external_execution":
+            continue
+        try:
+            meta = json.loads(e["notes"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        meta["entry_id"] = e["id"]
+        ext_execs.append(meta)
+    receipts = []
+    for e in entries:
+        if e["kind"] != "receipt":
+            continue
+        try:
+            meta = json.loads(e["notes"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        meta["entry_id"] = e["id"]
+        receipts.append(meta)
+
+    # execution ids available for receipt reconciliation, with completion
+    completed_exec_ids = set()
+    for e in direct_execs:
+        try:
+            rc = json.loads(e["notes"] or "{}").get("returncode")
+        except json.JSONDecodeError:
+            rc = None
+        if rc == 0:
+            completed_exec_ids.add(e["id"])
+    for m in ext_execs:
+        if m.get("returncode") == 0:
+            completed_exec_ids.add(m["entry_id"])
+
+    gaps: list[dict] = []
+
+    def gap(kind: str, summary: str, ref: Optional[str]) -> None:
+        gaps.append({"kind": kind, "summary": summary, "ref": ref})
+
+    # P3 distinction: attempted vs completed vs satisfied.
+    for m in ext_execs:
+        rung = m.get("ladder_rung")
+        if rung is None:
+            continue
+        if m.get("returncode") != 0:
+            gap("rung_attempt_failed",
+                f"external execution {m['entry_id']} tagged rung {rung} "
+                f"exited {m.get('returncode')} — an attempt, not a "
+                f"completion; it must not ground the rung",
+                f"external_execution:{m['entry_id']}")
+    for m in ext_execs:
+        if m.get("ladder_rung") is not None \
+                and not m.get("governing_design"):
+            gap("capture_unbound_rung_record",
+                f"external execution {m['entry_id']} carries ladder_rung "
+                f"{m['ladder_rung']} but names no governing design — rung "
+                "tagging without a design binding cannot ground the ladder",
+                f"external_execution:{m['entry_id']}")
+        elif m.get("ladder_rung") is not None \
+                and m.get("governing_design") != active_ref:
+            gap("capture_stale_design_binding",
+                f"external execution {m['entry_id']} is bound to "
+                f"{m['governing_design']}, not the active committed design "
+                f"{active_ref} — historical rung tags do not satisfy "
+                "amended requirements",
+                f"external_execution:{m['entry_id']}")
+
+    # Per-receipt execution reconciliation: one recorded execution does not
+    # satisfy the audit for all receipts.
+    for r in receipts:
+        rung = r.get("ladder_rung")
+        exec_ref = r.get("execution_ref")
+        if rung is None:
+            continue
+        if not r.get("validity_conditions"):
+            gap("claims_without_validity",
+                f"receipt {r['entry_id']} records claims with no validity "
+                "conditions — the conditions under which they hold are "
+                "part of the claim",
+                f"receipt:{r['entry_id']}")
+        if not r.get("governing_design"):
+            gap("capture_unbound_rung_record",
+                f"receipt {r['entry_id']} carries ladder_rung {rung} but "
+                "names no governing design",
+                f"receipt:{r['entry_id']}")
+        elif r.get("governing_design") != active_ref:
+            gap("capture_stale_design_binding",
+                f"receipt {r['entry_id']} is bound to "
+                f"{r.get('governing_design')}, not the active committed "
+                f"design {active_ref}",
+                f"receipt:{r['entry_id']}")
+        if exec_ref is None:
+            gap("receipt_without_execution",
+                f"receipt {r['entry_id']} names no execution — the work "
+                "that produced it is not reconciled",
+                f"receipt:{r['entry_id']}")
+        else:
+            try:
+                exec_id = int(str(exec_ref).split(":")[-1])
+            except ValueError:
+                exec_id = None
+            if exec_id not in completed_exec_ids:
+                gap("receipt_execution_unresolved",
+                    f"receipt {r['entry_id']} cites execution "
+                    f"{exec_ref!r}, which is not a recorded completed "
+                    "execution under this design",
+                    f"receipt:{r['entry_id']}")
+
+    # Ladder grounding summary against registered rungs.
+    ladder_rungs = {step.get("fidelity") for step in
+                    (json.loads(pr["doc"]).get("experiment_ladder") or [])
+                    if isinstance(step, dict)}
+    grounded = {r.get("ladder_rung") for r in receipts
+                if r.get("ladder_rung") is not None
+                and r.get("governing_design") == active_ref}
+    grounded |= {m.get("ladder_rung") for m in ext_execs
+                 if m.get("ladder_rung") is not None
+                 and m.get("returncode") == 0
+                 and m.get("governing_design") == active_ref}
+    ungrounded = sorted(r for r in ladder_rungs
+                        if r is not None and r not in grounded)
+    if ungrounded:
+        gap("capture_ungrounded_rungs",
+            f"ladder rung(s) {ungrounded} executed under no grounding "
+            "record — unexecuted, or executed outside the recorded "
+            "channels", None)
+
+    return {"executed_hands": len(hands),
+            "direct_executions": len(direct_execs),
+            "external_executions": len(ext_execs),
+            "receipts": len(receipts),
+            "gaps": gaps}

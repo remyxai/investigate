@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import pathlib
 import os
+import pathlib
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -162,7 +163,63 @@ def cmd_dispatch(args) -> int:
     if target not in arms:
         print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
         return 2
+    # Cross-session recovery, decided by liveness — never by absence alone.
+    # A dispatch_started marker without a hand is ambiguous (interrupted OR
+    # currently running), so the marker's pid/hostname decides: dead
+    # markers reconcile as failed-with-unknown-outcome; live markers are
+    # REFUSED (concurrent invocations must not mark active work failed and
+    # launch duplicate execution); foreign markers need the explicit
+    # --reconcile override because liveness cannot be verified from here.
+    recovery = K.reconcile_orphans(led, arm=target, force=args.reconcile)
+    for orphan in recovery["reconciled"]:
+        print(f"reconciled interrupted dispatch: decision {orphan['id']} "
+              f"({orphan['created_at']}) marked hand_failure "
+              f"(outcome unknown)", file=sys.stderr)
+    for orphan in recovery["live"]:
+        print(f"DISPATCH REFUSED: a dispatch to arm '{target}' appears "
+              f"IN FLIGHT (decision {orphan['id']}, started "
+              f"{orphan['created_at']}; pid stamped in its dispatch "
+              f"marker) — concurrent invocations must not reconcile live "
+              f"work; if the process is actually dead on another host, "
+              f"re-run with --reconcile to override", file=sys.stderr)
+        return 3
+    for orphan in recovery["foreign"]:
+        print(f"DISPATCH REFUSED: dispatch {orphan['id']} was started on "
+              f"another host — its liveness cannot be verified from here; "
+              f"re-run with --reconcile to record it as interrupted",
+              file=sys.stderr)
+        return 3
+    # Completed vs attempted: only a COMPLETED hand (recorded, no
+    # hand_failure) blocks re-dispatch. Failed, timed-out, and unparseable
+    # attempts are recorded but do not block — ordinary re-dispatch is the
+    # recovery path, not a --force operation.
+    lock = led.prereg_latest()
+    since = (lock or {}).get("locked_at") or (lock or {}).get("created_at") \
+        or ""
+    prior_done = K.completed_hands(led, since, arm=target) if since else []
+    prior_failed = K.failed_attempts(led, since, arm=target) if since else []
+    if prior_done and not args.force:
+        print(f"DISPATCH REFUSED: arm '{target}' already has "
+              f"{len(prior_done)} completed hand(s) under the active "
+              f"pre-registration (latest {prior_done[-1]['id']}); a "
+              f"completed hand is not re-run — use --force to dispatch "
+              f"another hand to this arm", file=sys.stderr)
+        return 3
+    if prior_failed:
+        print(f"note: {len(prior_failed)} failed/interrupted attempt(s) "
+              f"recorded for arm '{target}' under the active design — "
+              f"this dispatch is ordinary recovery", file=sys.stderr)
     did = led.decision_add(args.label or f"hand-{utc_now()}")
+    # write-ahead marker with process identity: attributes the in-flight
+    # hand to this arm AND makes liveness decidable (a session killed
+    # mid-spawn leaves a recoverable, disambiguable signature)
+    led.entry_add("dispatch_started", 0.0, decision=did, arm=target,
+                  notes=json.dumps({
+                      "pid": os.getpid(),
+                      "hostname": socket.gethostname(),
+                      "arm": target,
+                      "started_at": utc_now(),
+                      "note": "hand spawning; outcome pending"}))
     arm_note = (f"\nARM CONTEXT: work under {arms[target]['path']} (isolated "
                 f"{arms[target]['kind']}). " if arms[target]["kind"] != "dir" else "\n")
     prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],
@@ -176,9 +233,14 @@ def cmd_dispatch(args) -> int:
         led.entry_add("hand_failure", 1.0, decision=did, arm=target,
                       notes=f"hand {hid}: {text.splitlines()[0]}")
     if not parsed.get("parse_ok"):
-        print(f"note: hand {hid} return UNPARSEABLE — consider one re-dispatch "
-              f"with the same arm (format miss, not agent failure)",
-              file=sys.stderr)
+        # An unparseable hand is an attempt, not a completion: recorded as
+        # a failure so re-dispatch stays ordinary recovery.
+        led.entry_add("hand_failure", 1.0, decision=did, arm=target,
+                      notes=f"hand {hid}: unparseable hand — format miss, "
+                            f"not agent failure; re-dispatch normally")
+        print(f"note: hand {hid} return UNPARSEABLE — recorded as a failed "
+              f"attempt; a normal re-dispatch (no --force) is the recovery "
+              f"path", file=sys.stderr)
     led.entry_add("agent_wall_seconds", round(wall, 1), decision=did, arm=target,
                   notes=f"hand {hid}")
     if parsed.get("cost_minutes") not in (None, ""):
@@ -230,14 +292,68 @@ def cmd_score(args) -> int:
 
 def cmd_receipt(args) -> int:
     led = Ledger(find_root())
+    pr = led.prereg_latest()
+    active_ref = f"preregistration:{pr['id']}" if pr else None
+    if args.design is not None and active_ref is not None \
+            and args.design != active_ref:
+        print(f"refused: --design '{args.design}' is not the active "
+              f"committed design ({active_ref}); receipts bind to the "
+              f"design they were produced under", file=sys.stderr)
+        return 3
     out = emit_receipt(Path(args.evidence), args.claim,
                        json.loads(args.scope),
-                       instrument_path=Path(args.instrument) if args.instrument else None)
+                       instrument_path=Path(args.instrument) if args.instrument else None,
+                       rung=args.rung,
+                       validity=list(args.validity) if args.validity else None,
+                       revalidate=list(args.revalidate) if args.revalidate else None,
+                       governing_design=args.design if args.design is not None
+                       else active_ref,
+                       execution_ref=args.execution_ref)
     eid = led.entry_add("receipt", 0.0, notes=json.dumps(
         {"path": str(out), "claims": args.claim,
          "evidence_sha": __import__("hashlib").sha256(
-             Path(args.evidence).read_bytes()).hexdigest()[:16]}))
-    _print_json({"record_type": "receipt", "path": str(out), "ledger_entry": eid})
+             Path(args.evidence).read_bytes()).hexdigest()[:16],
+         **({"ladder_rung": args.rung} if args.rung is not None else {}),
+         **({"validity_conditions": list(args.validity)}
+            if args.validity else {}),
+         **({"revalidation_guidance": list(args.revalidate)}
+            if args.revalidate else {}),
+         **({"governing_design": args.design if args.design is not None
+             else active_ref} if active_ref else {}),
+         **({"execution_ref": args.execution_ref}
+            if args.execution_ref else {})}))
+    _print_json({"record_type": "receipt", "path": str(out), "ledger_entry": eid,
+                 "governing_design": args.design if args.design is not None
+                 else active_ref})
+    return 0
+
+
+def cmd_record_external(args) -> int:
+    """Record an execution that happened outside this process — the
+    developer's own pytest/CI run — as real ledger work with honest
+    provenance. Thin wrapper over the shared core (MCP parity: the audit
+    and grounding treat these identically regardless of surface)."""
+    import shlex
+    try:
+        argv = shlex.split(args.command)
+    except ValueError as e:
+        print(f"refused: --command does not parse: {e}", file=sys.stderr)
+        return 2
+    if not argv:
+        print("refused: --command required (full argv, quoted values "
+              "preserved)", file=sys.stderr)
+        return 2
+    try:
+        out = K.record_external_execution(
+            argv, args.actor, args.exit, rung=args.rung,
+            execution_provenance=args.execution_provenance,
+            governing_design=args.design,
+            wall_seconds=args.wall_seconds,
+            note=args.note or "")
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
     return 0
 
 
@@ -255,7 +371,7 @@ def cmd_run(args) -> int:
     eid = led.entry_add("direct_execution", round(wall / 60, 2),
                         decision="", arm="",
                         notes=json.dumps({"actor": args.actor or "orchestrator",
-                                          "argv": args.argv[:8],
+                                          "argv": args.argv,
                                           "returncode": proc.returncode,
                                           "stdout_tail": proc.stdout[-400:]}))
     _print_json({"record_type": "direct_execution", "entry": eid,
@@ -656,12 +772,17 @@ def cmd_resume(args) -> int:
 
 def cmd_close(args) -> int:
     try:
-        _print_json(K.close(args.outcome,
-                            getattr(args, "rationale", None),
-                            getattr(args, "limitations", None)))
+        out = K.close(args.outcome,
+                      getattr(args, "rationale", None),
+                      getattr(args, "limitations", None))
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
+    # Capture gaps are integrity warnings, not failures: the close stands,
+    # but every gap is surfaced where the operator cannot miss it.
+    for g in out.get("capture_gaps", []):
+        print(f"CAPTURE GAP [{g['kind']}] {g['summary']}", file=sys.stderr)
+    _print_json(out)
     return 0
 
 
@@ -738,6 +859,13 @@ def main() -> int:
 
     s = sub.add_parser("dispatch"); s.add_argument("--arm", required=True)
     s.add_argument("--label"); s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true",
+                   help="dispatch another hand even if the arm already has "
+                        "a completed hand under the active pre-registration")
+    s.add_argument("--reconcile", action="store_true",
+                   help="operator override: record dispatch(es) whose "
+                        "liveness cannot be verified here (foreign host, "
+                        "stale lock) as interrupted before dispatching")
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_dispatch)
 
@@ -748,7 +876,45 @@ def main() -> int:
     s.add_argument("--claim", action="append", required=True)
     s.add_argument("--scope", required=True)
     s.add_argument("--instrument")
+    s.add_argument("--rung", type=int, default=None,
+                   help="ladder rung this receipt grounds")
+    s.add_argument("--validity", action="append", default=None,
+                   help="condition under which the claims hold (repeatable)")
+    s.add_argument("--revalidate", action="append", default=None,
+                   help="what would warrant re-doing this work (repeatable)")
+    s.add_argument("--design", default=None,
+                   help="committed design version the work was performed "
+                        "under (default: the active locked prereg)")
+    s.add_argument("--execution-ref", dest="execution_ref", default=None,
+                   help="ledger execution that produced this evidence "
+                        "(direct_execution:<id> or external_execution:<id>)")
     s.set_defaults(func=cmd_receipt)
+
+    s = sub.add_parser("record-external",
+                       help="record an execution that happened outside this "
+                            "process (your own pytest/CI run) as ledger work")
+    s.add_argument("--command", required=True,
+                   help="full command line (shlex-parsed: quoted values "
+                        "preserved), e.g. --command \"pytest -q -k 'x y'\"")
+    s.add_argument("--actor", required=True,
+                   help="who ran it (e.g. developer, ci:github-actions)")
+    s.add_argument("--exit", type=int, required=True,
+                   help="exit code as observed — a failure is recorded as "
+                        "an attempt, never a completion")
+    s.add_argument("--rung", type=int, default=None)
+    s.add_argument("--execution-provenance", dest="execution_provenance",
+                   default="actor_reported",
+                   choices=["directly_observed", "tool_attested",
+                            "actor_reported"],
+                   help="how the recorded facts are known (default "
+                        "actor_reported: preserving what was supplied is "
+                        "not the same as having observed it)")
+    s.add_argument("--design", default=None,
+                   help="committed design version (preregistration:<id>) "
+                        "the work was performed under")
+    s.add_argument("--wall-seconds", type=float, default=None, dest="wall_seconds")
+    s.add_argument("--note", default=None)
+    s.set_defaults(func=cmd_record_external)
 
     s = sub.add_parser("run")
     s.add_argument("argv", nargs="+",
