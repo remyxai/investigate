@@ -274,6 +274,49 @@ class Ledger:
         self.db.commit()
         return did
 
+    def orphan_decisions(self, arm: Optional[str] = None) -> list[dict]:
+        """Decisions carrying a dispatch_started marker but no hand record
+        — the durable signature of a dispatch whose outcome is not yet
+        recorded. Liveness is NOT decided here: a marker without a hand is
+        also the state of a dispatch currently running, so callers must
+        check the lock (pid/hostname in the marker notes) before
+        reconciling. Decisions already resolved by a hand_failure entry
+        are terminal, not orphans."""
+        sql = ("SELECT DISTINCT d.id, d.label, d.status, d.created_at, e.arm, "
+               "e.notes AS marker_notes, e.id AS marker_entry "
+               "FROM decisions d JOIN entries e ON e.decision = d.id "
+               "WHERE e.kind = 'dispatch_started' AND d.id NOT IN "
+               "(SELECT decision FROM hands) AND d.id NOT IN "
+               "(SELECT decision FROM entries WHERE kind = 'hand_failure')")
+        params: tuple = ()
+        if arm is not None:
+            sql += " AND e.arm = ?"
+            params = (arm,)
+        sql += " ORDER BY d.created_at"
+        return [dict(r) for r in self.db.execute(sql, params)]
+
+    def hands_since(self, since_ts: str, arm: Optional[str] = None) -> list[dict]:
+        """Hands created after a timestamp — prereg binding is derived by
+        time (hands carry no prereg column), which keeps recovery a pure
+        derivation over existing tables."""
+        sql = "SELECT * FROM hands WHERE created_at >= ?"
+        params: list = [since_ts]
+        if arm is not None:
+            sql += " AND arm = ?"
+            params.append(arm)
+        sql += " ORDER BY id"
+        return [dict(r) for r in self.db.execute(sql, params)]
+
+    def decision_failure(self, decision: str) -> Optional[dict]:
+        """The terminal hand_failure entry for a decision, if any. A hand
+        whose decision carries this entry did not complete: it timed out,
+        errored, or produced an unparseable hand, and re-dispatching it is
+        ordinary recovery, not an idempotence violation."""
+        row = self.db.execute(
+            "SELECT * FROM entries WHERE kind='hand_failure' AND decision=? "
+            "ORDER BY id DESC LIMIT 1", (decision,)).fetchone()
+        return dict(row) if row else None
+
     def hand_record(self, decision: str, arm: str, prompt: str, raw: str,
                     parsed: dict, wall_seconds: float) -> int:
         cur = self.db.execute(
