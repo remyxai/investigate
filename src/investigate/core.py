@@ -17,6 +17,16 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import fcntl as _fcntl
+    _HAS_FLOCK = True
+except ImportError:
+    _HAS_FLOCK = False
+
+# (str(root), arm) → (os-level fd: int, stamp: dict).  Held for the
+# lifetime of a dispatch; released and cleared by release_dispatch_lock.
+_lock_fds: dict = {}
+
 from . import context as C
 from . import dispatch as D
 from . import episodes as E
@@ -1316,21 +1326,35 @@ def dispatch_liveness(marker_notes: str) -> str:
       - foreign different host -> unverifiable here; refuse and require
                 the explicit operator override (--reconcile), since a
                 dead remote process cannot be proven from this host
+
+    Lock-file holders that carry ``_flock_held`` are always live: the OS
+    flock being held is a stronger liveness signal than any pid check.
     """
     try:
         meta = json.loads(marker_notes or "{}")
     except json.JSONDecodeError:
         return "dead"  # unparseable markers predate pid stamping: legacy
+    if meta.get("_flock_held"):
+        return "live"  # OS flock is held: the holder is demonstrably alive
     pid, host = meta.get("pid"), meta.get("hostname", "")
     if not isinstance(pid, int):
         return "dead"
     if host and host != socket.gethostname():
         return "foreign"
+    # Platform-agnostic existence check (works on Linux, macOS, etc.).
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        pass  # process exists; we just lack permission to signal it
+    # Linux /proc start-ticks guard: verify the pid was not recycled.
+    # When /proc is unavailable (non-Linux) current is None; in that case
+    # we cannot verify recycling but os.kill already confirmed existence —
+    # stay conservative and do not declare the process dead.
     stamped = meta.get("start_ticks")
     current = _process_start_ticks(pid)
-    if current is None:
-        return "dead"
-    if stamped is not None and int(stamped) != current:
+    if current is not None and stamped is not None and int(stamped) != current:
         return "dead"  # pid recycled: the stamped process is gone
     return "live"
 
@@ -1340,33 +1364,88 @@ def dispatch_lock_path(root: Path, arm: str) -> Path:
 
 
 def acquire_dispatch_lock(root: Path, arm: str) -> Optional[dict]:
-    """Atomically reserve an arm for dispatch (O_CREAT|O_EXCL).
+    """Atomically reserve an arm for dispatch via an OS-backed flock.
 
-    Returns None on success (the lock is held, content stamped with this
-    process's identity) or the EXISTING holder's stamp if the arm is
-    already reserved — the reservation check and its registration are one
-    operation, so two simultaneous invocations cannot both pass preflight.
+    Uses ``fcntl.flock(LOCK_EX|LOCK_NB)`` when available (Linux, macOS):
+    the reservation and its liveness are one OS operation, so a dead
+    holder's lock is taken over immediately (the OS releases the flock on
+    process exit) and an unreadable or partially-written lock file cannot
+    be misclassified as dead — the flock being held is the definitive
+    signal regardless of file content.
+
+    Returns None on success (this process now holds the reservation) or
+    the existing holder's stamp if the arm is already reserved.  When the
+    flock fails and content is unreadable a ``_flock_held`` sentinel is
+    returned; ``dispatch_liveness`` maps this to ``"live"``, blocking
+    dispatch without attempting to unlink a reservation held by a live
+    process.
+
+    Falls back to ``O_CREAT|O_EXCL`` on platforms without ``fcntl``
+    (Windows); partial-write behaviour on that path is accepted.
     """
+    key = (str(root), arm)
+    if key in _lock_fds:
+        return _lock_fds[key][1]  # reentrancy: already held by this process
     path = dispatch_lock_path(root, arm)
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = {"pid": os.getpid(), "hostname": socket.gethostname(),
-             "start_ticks": _process_start_ticks(os.getpid()),
              "arm": arm, "started_at": utc_now()}
+    ticks = _process_start_ticks(os.getpid())
+    if ticks is not None:
+        stamp["start_ticks"] = ticks
+    if _HAS_FLOCK:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Lock is held by a live process (OS invariant: flocks are
+            # released on process exit, so EWOULDBLOCK means alive).
+            # Read content for the error message; if unreadable, return a
+            # sentinel that dispatch_liveness maps to "live" so the caller
+            # never unlinks a reservation held by a live process.
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                content = os.read(fd, 8192).decode("utf-8", errors="replace")
+                holder = json.loads(content)
+            except (OSError, json.JSONDecodeError, ValueError):
+                holder = {"_flock_held": True, "arm": arm}
+            os.close(fd)
+            return holder
+        # Acquired.  Overwrite content (handles dead-holder files).
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps(stamp).encode())
+        _lock_fds[key] = (fd, stamp)
+        return None
+    # Fallback: O_CREAT|O_EXCL (partial-write window exists on this path)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd2 = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         try:
             return json.loads(path.read_text())
         except (OSError, json.JSONDecodeError):
-            return {"hostname": "?", "pid": None}  # unreadable: treat as held
+            return {"hostname": "?", "pid": None}
     try:
-        os.write(fd, json.dumps(stamp).encode())
+        os.write(fd2, json.dumps(stamp).encode())
     finally:
-        os.close(fd)
+        os.close(fd2)
     return None
 
 
 def release_dispatch_lock(root: Path, arm: str) -> None:
+    key = (str(root), arm)
+    entry = _lock_fds.pop(key, None)
+    if entry is not None:
+        fd, _stamp = entry
+        if _HAS_FLOCK:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     try:
         dispatch_lock_path(root, arm).unlink()
     except OSError:

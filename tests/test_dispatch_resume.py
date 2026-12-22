@@ -337,3 +337,63 @@ class TestResumeEquivalence:
         out = K.resume(root=tmp_path / ".investigate")
         assert len(out["interrupted_hands"]) == 1
         assert out["interrupted_hands"][0]["liveness"] == "dead"
+
+
+class TestFlockLocking:
+    def test_partially_initialized_lock_not_classified_as_dead(self, tmp_path):
+        """An empty lock file (crash between file creation and metadata write)
+        must not block acquisition: no flock is held, so the next caller
+        takes it immediately via flock rather than classifying it as dead."""
+        ready_investigation(tmp_path)
+        root = tmp_path / ".investigate"
+        lock_path = K.dispatch_lock_path(root, "main")
+        lock_path.parent.mkdir(exist_ok=True)
+        lock_path.write_text("")  # simulate crash-between-create-and-write
+        result = K.acquire_dispatch_lock(root, "main")
+        assert result is None, "empty lock with no flock held must be acquirable"
+        K.release_dispatch_lock(root, "main")
+
+    def test_simultaneous_stale_lock_recovery(self, tmp_path):
+        """Two processes racing to take over a stale lock (no flock held)
+        produce exactly one winner: the OS flock arbitrates atomically and
+        the loser is refused before creating any duplicate work.
+
+        Uses sleep 2 to hold the flock long enough that both processes
+        genuinely overlap; without the overlap the second would still be
+        blocked by the 'completed hand' guard."""
+        ready_investigation(tmp_path)
+        p = subprocess.Popen(["true"])
+        p.wait()
+        root = tmp_path / ".investigate"
+        lock_path = K.dispatch_lock_path(root, "main")
+        lock_path.parent.mkdir(exist_ok=True)
+        lock_path.write_text(json.dumps({
+            "pid": p.pid, "hostname": os.uname().nodename,
+            "arm": "main", "started_at": "2026-01-01T00:00:00Z"}))
+        env = dict(os.environ)
+        env["EXPDESIGN_AGENT_CMD"] = "sleep 2"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-m", "investigate.cli", "dispatch",
+                 "--arm", "main"],
+                cwd=str(tmp_path), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        outs = [proc.communicate() for proc in procs]
+        rcs = [proc.returncode for proc in procs]
+        succeeded = [i for i, rc in enumerate(rcs) if rc != 3]
+        assert len(succeeded) == 1, \
+            f"exactly one recovery must win; got {rcs}: {[o[1] for o in outs]}"
+
+    def test_liveness_nonlinux_platform(self, monkeypatch):
+        """/proc is unavailable on non-Linux (os.kill(pid, 0) is the only
+        check): a live process on the same host must remain 'live' even
+        when start_ticks are stored but cannot be verified."""
+        monkeypatch.setattr(K, "_process_start_ticks", lambda pid: None)
+        # Marker carries start_ticks=1 (wrong value), but we cannot read
+        # /proc to verify it — conservative: do not declare the process dead.
+        marker = json.dumps({"pid": os.getpid(),
+                              "hostname": os.uname().nodename,
+                              "start_ticks": 1})
+        assert K.dispatch_liveness(marker) == "live"
