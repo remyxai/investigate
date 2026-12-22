@@ -163,13 +163,49 @@ def cmd_dispatch(args) -> int:
     if target not in arms:
         print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
         return 2
+    # Atomic reservation FIRST: the preflight check and its registration
+    # are one O_CREAT|O_EXCL operation, so two simultaneous invocations
+    # cannot both pass preflight and launch duplicate execution. The lock
+    # is held for the duration of the dispatch and removed when the hand
+    # is recorded (or the spawn fails).
+    holder = K.acquire_dispatch_lock(led.root, target)
+    if holder is not None:
+        state = K.dispatch_liveness(json.dumps(holder))
+        if state == "live":
+            print(f"DISPATCH REFUSED: arm '{target}' is reserved by an "
+                  f"in-flight dispatch (pid {holder.get('pid')}, started "
+                  f"{holder.get('started_at', '?')}) — concurrent "
+                  f"invocations must not reconcile live work or launch "
+                  f"duplicate execution", file=sys.stderr)
+            return 3
+        if state == "foreign" and not args.reconcile:
+            print(f"DISPATCH REFUSED: arm '{target}' is reserved by a "
+                  f"dispatch started on another host — its liveness cannot "
+                  f"be verified from here; re-run with --reconcile to "
+                  f"record it as interrupted and take over", file=sys.stderr)
+            return 3
+        # dead (or foreign + override): steal the stale reservation and
+        # reconcile whatever ledger signature it left behind
+        K.release_dispatch_lock(led.root, target)
+        holder = K.acquire_dispatch_lock(led.root, target)
+        if holder is not None:  # lost a re-roll: someone beat us to the steal
+            print(f"DISPATCH REFUSED: arm '{target}' reservation was taken "
+                  f"by a concurrent invocation during recovery",
+                  file=sys.stderr)
+            return 3
+    try:
+        return _dispatch_locked(led, args, target, doc)
+    finally:
+        K.release_dispatch_lock(led.root, target)
+
+
+def _dispatch_locked(led, args, target, doc) -> int:
+    """Dispatch body, run while holding the arm's reservation lock."""
     # Cross-session recovery, decided by liveness — never by absence alone.
     # A dispatch_started marker without a hand is ambiguous (interrupted OR
-    # currently running), so the marker's pid/hostname decides: dead
-    # markers reconcile as failed-with-unknown-outcome; live markers are
-    # REFUSED (concurrent invocations must not mark active work failed and
-    # launch duplicate execution); foreign markers need the explicit
-    # --reconcile override because liveness cannot be verified from here.
+    # currently running); live markers are REFUSED (the --reconcile
+    # override does NOT extend to known-live dispatches), dead markers
+    # reconcile as failed-with-unknown-outcome.
     recovery = K.reconcile_orphans(led, arm=target, force=args.reconcile)
     for orphan in recovery["reconciled"]:
         print(f"reconciled interrupted dispatch: decision {orphan['id']} "
@@ -178,10 +214,8 @@ def cmd_dispatch(args) -> int:
     for orphan in recovery["live"]:
         print(f"DISPATCH REFUSED: a dispatch to arm '{target}' appears "
               f"IN FLIGHT (decision {orphan['id']}, started "
-              f"{orphan['created_at']}; pid stamped in its dispatch "
-              f"marker) — concurrent invocations must not reconcile live "
-              f"work; if the process is actually dead on another host, "
-              f"re-run with --reconcile to override", file=sys.stderr)
+              f"{orphan['created_at']}) — concurrent invocations must not "
+              f"reconcile live work", file=sys.stderr)
         return 3
     for orphan in recovery["foreign"]:
         print(f"DISPATCH REFUSED: dispatch {orphan['id']} was started on "
@@ -189,7 +223,7 @@ def cmd_dispatch(args) -> int:
               f"re-run with --reconcile to record it as interrupted",
               file=sys.stderr)
         return 3
-    # Completed vs attempted: only a COMPLETED hand (recorded, no
+    # Completed vs attempted: only a COMPLETED hand (recorded, parsed, no
     # hand_failure) blocks re-dispatch. Failed, timed-out, and unparseable
     # attempts are recorded but do not block — ordinary re-dispatch is the
     # recovery path, not a --force operation.
@@ -217,9 +251,11 @@ def cmd_dispatch(args) -> int:
                   notes=json.dumps({
                       "pid": os.getpid(),
                       "hostname": socket.gethostname(),
+                      "start_ticks": K._process_start_ticks(os.getpid()),
                       "arm": target,
                       "started_at": utc_now(),
                       "note": "hand spawning; outcome pending"}))
+    arms = {a["name"]: a for a in led.arms()}
     arm_note = (f"\nARM CONTEXT: work under {arms[target]['path']} (isolated "
                 f"{arms[target]['kind']}). " if arms[target]["kind"] != "dir" else "\n")
     prompt = D.build_hand_prompt(doc["question"], doc["alternatives"],

@@ -207,6 +207,133 @@ class TestGroundingStates:
         assert rung0["state"] != "done"
 
 
+class TestReceiptExecutionRelationship:
+    """The complete receipt-to-execution relationship is validated: typed
+    reference, existing entry of the declared kind, completion, design
+    binding match, rung compatibility. A current-design receipt cannot
+    inherit a historical or unrelated execution."""
+
+    def receipt_citing(self, tmp_path, exec_ref, rung=0,
+                       design="preregistration:1"):
+        evidence_file(tmp_path)
+        r = run("receipt", str(tmp_path / "ev.json"), "--claim", "claims",
+                "--scope", "{}", "--rung", str(rung), "--design", design,
+                "--execution-ref", exec_ref, cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+
+    def test_stale_execution_reference_cannot_ground(self, tmp_path):
+        led = ready(tmp_path)
+        # a COMPLETED execution bound to a HISTORICAL design
+        stale = K.record_external_execution(
+            ["pytest"], "dev", 0, rung=0,
+            governing_design="preregistration:1",
+            root=led.root)["entry"]
+        # amend the design so preregistration:1 is superseded
+        amended = prereg("q?")
+        amended["_amendment_note"] = "amended"
+        (tmp_path / "p2.json").write_text(json.dumps(amended))
+        assert run("decide", "--submit", "p2.json", "--amendment-note",
+                   "amended", cwd=tmp_path).returncode == 0
+        rendered = run("challenge", "--render-prompt", cwd=tmp_path)
+        binding = json.loads(rendered.stdout)["review_binding"]
+        (tmp_path / "c2.json").write_text(json.dumps(
+            {"verdict": "upheld", "reasoning": "ok",
+             "_review_binding": binding}))
+        assert run("challenge", "--submit", "c2.json",
+                   cwd=tmp_path).returncode == 0
+        assert run("decide", "--lock", cwd=tmp_path).returncode == 0
+        # a receipt bound to the CURRENT design cites the stale execution
+        self.receipt_citing(tmp_path, f"external_execution:{stale}",
+                            design="preregistration:2")
+        c = ctx(tmp_path)
+        assert "receipt_execution_design_mismatch" in gap_kinds(c)
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+    def test_wrong_typed_reference_cannot_ground(self, tmp_path):
+        led = ready(tmp_path)
+        ext_exec(led, rc=0, rung=0)  # entry 1: an external_execution
+        # receipt cites "receipt:1" — wrong type for an execution
+        self.receipt_citing(tmp_path, "receipt:1")
+        c = ctx(tmp_path)
+        gap = next(g for g in c["validation_gaps"]
+                   if g["kind"] == "receipt_execution_unresolved")
+        assert ("external_execution record" in gap["summary"]
+                or "typed execution reference" in gap["summary"])
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+    def test_bare_numeric_reference_cannot_ground(self, tmp_path):
+        ready(tmp_path)
+        self.receipt_citing(tmp_path, "1")
+        c = ctx(tmp_path)
+        assert "receipt_execution_unresolved" in gap_kinds(c)
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+    def test_mismatched_rung_cannot_ground(self, tmp_path):
+        led = ready(tmp_path)
+        eid = ext_exec(led, rc=0, rung=1)  # completed, but for rung 1
+        self.receipt_citing(tmp_path, f"external_execution:{eid}",
+                            rung=0)  # receipt claims rung 0
+        c = ctx(tmp_path)
+        assert "receipt_execution_rung_mismatch" in gap_kinds(c)
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+    def test_untagged_execution_reference_cannot_ground(self, tmp_path):
+        led = ready(tmp_path)
+        eid = ext_exec(led, rc=0)  # completed but never tagged with a rung
+        self.receipt_citing(tmp_path, f"external_execution:{eid}", rung=0)
+        c = ctx(tmp_path)
+        assert "receipt_execution_rung_mismatch" in gap_kinds(c)
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+    def test_unbound_execution_cannot_ground_bound_receipt(self, tmp_path):
+        """A current-design receipt cannot inherit a completed execution
+        that has no governing_design (unbound/legacy) — the design-binding
+        check must be fail-closed, not short-circuit on a falsy exec_design."""
+        led = ready(tmp_path)
+        # completed execution recorded with NO governing_design
+        eid = K.record_external_execution(
+            ["pytest"], "dev", 0, rung=0,
+            governing_design=None,
+            root=led.root)["entry"]
+        # receipt bound to the CURRENT design cites the unbound execution
+        self.receipt_citing(tmp_path, f"external_execution:{eid}",
+                            design="preregistration:1")
+        c = ctx(tmp_path)
+        assert "receipt_execution_design_mismatch" in gap_kinds(c)
+        rung0 = next(i for i in c["not_executed"] if i["fidelity"] == 0)
+        assert rung0["state"] != "done"
+
+
+class TestAuditLiveConsistency:
+    def test_audit_and_live_grounding_agree(self, tmp_path):
+        """The close-time audit and the live derivation use the same
+        reconciliation module: they reject the same broken references."""
+        led = ready(tmp_path)
+        eid = ext_exec(led, rc=0, rung=0)
+        evidence_file(tmp_path)
+        run("receipt", str(tmp_path / "ev.json"), "--claim", "ok",
+            "--scope", "{}", "--rung", "0", "--design",
+            "preregistration:1", "--execution-ref",
+            f"external_execution:{eid}", cwd=tmp_path)
+        # a broken receipt the audit must reject exactly as the projection
+        evidence_file(tmp_path, name="ev2.json")
+        run("receipt", str(tmp_path / "ev2.json"), "--claim", "bad",
+            "--scope", "{}", "--rung", "1", "--design",
+            "preregistration:1", "--execution-ref", "receipt:1",
+            cwd=tmp_path)
+        pr = led.prereg_latest()
+        audit = K.capture_audit(led, pr)
+        audit_kinds = {g["kind"] for g in audit["gaps"]}
+        assert "receipt_execution_unresolved" in audit_kinds
+        c = ctx(tmp_path)
+        assert "receipt_execution_unresolved" in gap_kinds(c)
+
+
 class TestReceiptFindings:
     def receipt(self, tmp_path, rung=0, validity=None, revalidate=None,
                 exec_ref=None):

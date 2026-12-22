@@ -1289,6 +1289,17 @@ def resume(root=None) -> dict:
 EXECUTION_PROVENANCE = ("directly_observed", "tool_attested", "actor_reported")
 
 
+def _process_start_ticks(pid: int) -> Optional[int]:
+    """Linux /proc start time of a pid (field 22), for pid-reuse safety."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            # the comm field is parenthesised and may contain spaces
+            tail = f.read().rsplit(b")", 1)[1].split()
+        return int(tail[19])  # field 22 overall; 3 fields precede the comm
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def dispatch_liveness(marker_notes: str) -> str:
     """Classify a dispatch_started marker as live, dead, or foreign.
 
@@ -1296,11 +1307,12 @@ def dispatch_liveness(marker_notes: str) -> str:
     state of an interrupted dispatch and of one currently running. The
     marker therefore carries the spawning process identity, and recovery
     is decided by liveness, never by absence alone:
-      - live    same host, pid still running -> a concurrent invocation
-                must NOT reconcile it (that would mark active work failed
-                and launch duplicate execution)
-      - dead    same host, pid gone -> interrupted; reconciliation is the
-                correct recovery
+      - live    same host, pid still running AND its /proc start time
+                matches the stamp (a recycled pid of a different process
+                does not masquerade as live) -> a concurrent invocation
+                must NOT reconcile it
+      - dead    same host, pid gone or start time differs -> interrupted;
+                reconciliation is the correct recovery
       - foreign different host -> unverifiable here; refuse and require
                 the explicit operator override (--reconcile), since a
                 dead remote process cannot be proven from this host
@@ -1314,14 +1326,51 @@ def dispatch_liveness(marker_notes: str) -> str:
         return "dead"
     if host and host != socket.gethostname():
         return "foreign"
-    try:
-        os.kill(pid, 0)  # signal 0: existence probe, no signal delivered
-    except ProcessLookupError:
+    stamped = meta.get("start_ticks")
+    current = _process_start_ticks(pid)
+    if current is None:
         return "dead"
-    except PermissionError:
-        return "live"  # exists, owned by someone else
-    else:
-        return "live"
+    if stamped is not None and int(stamped) != current:
+        return "dead"  # pid recycled: the stamped process is gone
+    return "live"
+
+
+def dispatch_lock_path(root: Path, arm: str) -> Path:
+    return Path(root) / "locks" / f"dispatch-{arm}.lock"
+
+
+def acquire_dispatch_lock(root: Path, arm: str) -> Optional[dict]:
+    """Atomically reserve an arm for dispatch (O_CREAT|O_EXCL).
+
+    Returns None on success (the lock is held, content stamped with this
+    process's identity) or the EXISTING holder's stamp if the arm is
+    already reserved — the reservation check and its registration are one
+    operation, so two simultaneous invocations cannot both pass preflight.
+    """
+    path = dispatch_lock_path(root, arm)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = {"pid": os.getpid(), "hostname": socket.gethostname(),
+             "start_ticks": _process_start_ticks(os.getpid()),
+             "arm": arm, "started_at": utc_now()}
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            return json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return {"hostname": "?", "pid": None}  # unreadable: treat as held
+    try:
+        os.write(fd, json.dumps(stamp).encode())
+    finally:
+        os.close(fd)
+    return None
+
+
+def release_dispatch_lock(root: Path, arm: str) -> None:
+    try:
+        dispatch_lock_path(root, arm).unlink()
+    except OSError:
+        pass
 
 
 def reconcile_orphans(led: Ledger, arm: Optional[str] = None,
@@ -1330,14 +1379,15 @@ def reconcile_orphans(led: Ledger, arm: Optional[str] = None,
 
     Dead orphans are marked hand_failure (outcome unknown) so the ledger
     records the interruption instead of erasing it. Live orphans are
-    refused: concurrent invocations must not reconcile work that is still
-    running. Foreign orphans are refused without an explicit override,
-    because liveness cannot be verified from this host.
+    NEVER reconciled — not even by the override, which exists for
+    dispatches whose liveness cannot be verified (foreign hosts), not for
+    ones known to be running. Forcing reconciliation of a live dispatch
+    would mark active work failed and invite duplicate execution.
     """
     reconciled, live, foreign = [], [], []
     for orphan in led.orphan_decisions(arm=arm):
         state = dispatch_liveness(orphan["marker_notes"])
-        if state == "live" and not force:
+        if state == "live":
             live.append(orphan)
         elif state == "foreign" and not force:
             foreign.append(orphan)
@@ -1359,26 +1409,31 @@ def reconcile_orphans(led: Ledger, arm: Optional[str] = None,
 
 def completed_hands(led: Ledger, since_ts: str,
                     arm: Optional[str] = None) -> list[dict]:
-    """Hands under the active design that COMPLETED: a hand row exists and
-    its decision carries no hand_failure. Timed-out, errored, and
-    unparseable attempts are recorded but not completed — they must not
-    block ordinary re-dispatch (that would turn every recovery into a
-    --force operation)."""
+    """Hands under the active design that COMPLETED: a hand row exists,
+    its decision carries no hand_failure, AND the hand parsed. Legacy
+    unparseable hands that predate failure recording count as failed
+    attempts here — they must not block ordinary re-dispatch."""
     out = []
     for h in led.hands_since(since_ts, arm=arm):
-        if led.decision_failure(h["decision"]) is None:
+        if led.decision_failure(h["decision"]) is not None:
+            continue
+        try:
+            parsed = json.loads(h["parsed"] or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        if parsed.get("parse_ok"):
             out.append(h)
     return out
 
 
 def failed_attempts(led: Ledger, since_ts: str,
                     arm: Optional[str] = None) -> list[dict]:
-    """Attempted-but-not-completed hands under the active design."""
-    out = []
-    for h in led.hands_since(since_ts, arm=arm):
-        if led.decision_failure(h["decision"]) is not None:
-            out.append(h)
-    return out
+    """Attempted-but-not-completed hands under the active design: anything
+    recorded that is not in completed_hands — including legacy hands that
+    predate failure recording (unparseable, no hand_failure entry)."""
+    done = {h["id"] for h in completed_hands(led, since_ts, arm=arm)}
+    return [h for h in led.hands_since(since_ts, arm=arm)
+            if h["id"] not in done]
 
 
 # --- external execution ingestion ------------------------------------------
@@ -1450,11 +1505,14 @@ def capture_audit(led: Ledger, pr: dict) -> dict:
 
     Mechanical, never semantic: it compares what the ledger says was
     executed against what the ledger says was captured, and reports the
-    differences as gap kinds. It does not invent validity, does not
-    promote attempts to completions, and does not let one execution stand
-    proxy for every receipt — each receipt names the execution that
-    produced it, and an unreconciled receipt is a gap in its own right.
+    differences as gap kinds. Completion semantics are NOT re-derived
+    here — receipt-to-execution validation is the shared reconciliation
+    module (used identically by the live grounding derivation), so the
+    audit and the projection cannot disagree. It does not invent
+    validity, does not promote attempts to completions, and does not let
+    one execution stand proxy for every receipt.
     """
+    from . import reconciliation as R
     lock_at = pr["locked_at"] or pr["created_at"]
     active_ref = f"preregistration:{pr['id']}"
     hands = led.hands_since(lock_at)
@@ -1465,123 +1523,64 @@ def capture_audit(led: Ledger, pr: dict) -> dict:
     for e in entries:
         if e["kind"] != "external_execution":
             continue
-        try:
-            meta = json.loads(e["notes"] or "{}")
-        except json.JSONDecodeError:
-            meta = {}
+        meta = R._meta(e)
         meta["entry_id"] = e["id"]
         ext_execs.append(meta)
     receipts = []
     for e in entries:
         if e["kind"] != "receipt":
             continue
-        try:
-            meta = json.loads(e["notes"] or "{}")
-        except json.JSONDecodeError:
-            meta = {}
+        meta = R._meta(e)
         meta["entry_id"] = e["id"]
         receipts.append(meta)
-
-    # execution ids available for receipt reconciliation, with completion
-    completed_exec_ids = set()
-    for e in direct_execs:
-        try:
-            rc = json.loads(e["notes"] or "{}").get("returncode")
-        except json.JSONDecodeError:
-            rc = None
-        if rc == 0:
-            completed_exec_ids.add(e["id"])
-    for m in ext_execs:
-        if m.get("returncode") == 0:
-            completed_exec_ids.add(m["entry_id"])
 
     gaps: list[dict] = []
 
     def gap(kind: str, summary: str, ref: Optional[str]) -> None:
         gaps.append({"kind": kind, "summary": summary, "ref": ref})
 
-    # P3 distinction: attempted vs completed vs satisfied.
+    # Attempted vs completed vs satisfied — through the shared module.
+    satisfied_rungs: set = set()
     for m in ext_execs:
-        rung = m.get("ladder_rung")
-        if rung is None:
+        if m.get("ladder_rung") is None:
             continue
+        binding = R.rung_binding_check(m, "external_execution", active_ref)
+        if binding:
+            gap(binding[0], binding[1],
+                f"external_execution:{m['entry_id']}")
         if m.get("returncode") != 0:
             gap("rung_attempt_failed",
-                f"external execution {m['entry_id']} tagged rung {rung} "
-                f"exited {m.get('returncode')} — an attempt, not a "
-                f"completion; it must not ground the rung",
+                f"external execution {m['entry_id']} tagged rung "
+                f"{m['ladder_rung']} exited {m.get('returncode')} — an "
+                "attempt, not a completion; it must not ground the rung",
                 f"external_execution:{m['entry_id']}")
-    for m in ext_execs:
-        if m.get("ladder_rung") is not None \
-                and not m.get("governing_design"):
-            gap("capture_unbound_rung_record",
-                f"external execution {m['entry_id']} carries ladder_rung "
-                f"{m['ladder_rung']} but names no governing design — rung "
-                "tagging without a design binding cannot ground the ladder",
-                f"external_execution:{m['entry_id']}")
-        elif m.get("ladder_rung") is not None \
-                and m.get("governing_design") != active_ref:
-            gap("capture_stale_design_binding",
-                f"external execution {m['entry_id']} is bound to "
-                f"{m['governing_design']}, not the active committed design "
-                f"{active_ref} — historical rung tags do not satisfy "
-                "amended requirements",
-                f"external_execution:{m['entry_id']}")
-
-    # Per-receipt execution reconciliation: one recorded execution does not
-    # satisfy the audit for all receipts.
     for r in receipts:
-        rung = r.get("ladder_rung")
-        exec_ref = r.get("execution_ref")
-        if rung is None:
+        if r.get("ladder_rung") is None:
             continue
-        if not r.get("validity_conditions"):
+        binding = R.rung_binding_check(r, "receipt", active_ref)
+        if binding:
+            gap(binding[0], binding[1], f"receipt:{r['entry_id']}")
+        if r.get("claims") and not r.get("validity_conditions"):
             gap("claims_without_validity",
                 f"receipt {r['entry_id']} records claims with no validity "
                 "conditions — the conditions under which they hold are "
                 "part of the claim",
                 f"receipt:{r['entry_id']}")
-        if not r.get("governing_design"):
-            gap("capture_unbound_rung_record",
-                f"receipt {r['entry_id']} carries ladder_rung {rung} but "
-                "names no governing design",
-                f"receipt:{r['entry_id']}")
-        elif r.get("governing_design") != active_ref:
-            gap("capture_stale_design_binding",
-                f"receipt {r['entry_id']} is bound to "
-                f"{r.get('governing_design')}, not the active committed "
-                f"design {active_ref}",
-                f"receipt:{r['entry_id']}")
-        if exec_ref is None:
-            gap("receipt_without_execution",
-                f"receipt {r['entry_id']} names no execution — the work "
-                "that produced it is not reconciled",
-                f"receipt:{r['entry_id']}")
-        else:
-            try:
-                exec_id = int(str(exec_ref).split(":")[-1])
-            except ValueError:
-                exec_id = None
-            if exec_id not in completed_exec_ids:
-                gap("receipt_execution_unresolved",
-                    f"receipt {r['entry_id']} cites execution "
-                    f"{exec_ref!r}, which is not a recorded completed "
-                    "execution under this design",
-                    f"receipt:{r['entry_id']}")
+        ok, _exec, failure = R.receipt_execution_check(led, r, active_ref)
+        if ok:
+            satisfied_rungs.add(r.get("ladder_rung"))
+        elif failure:
+            gap(failure[0], failure[1], f"receipt:{r['entry_id']}")
 
-    # Ladder grounding summary against registered rungs.
+    # Ladder grounding summary against registered rungs. A rung counts as
+    # grounded only at the SATISFIED level here (receipt-reconciled); a
+    # completed-but-uncaptured execution is reported by the projection's
+    # live derivation as `executed`, and by the receipt-less case below.
     ladder_rungs = {step.get("fidelity") for step in
                     (json.loads(pr["doc"]).get("experiment_ladder") or [])
                     if isinstance(step, dict)}
-    grounded = {r.get("ladder_rung") for r in receipts
-                if r.get("ladder_rung") is not None
-                and r.get("governing_design") == active_ref}
-    grounded |= {m.get("ladder_rung") for m in ext_execs
-                 if m.get("ladder_rung") is not None
-                 and m.get("returncode") == 0
-                 and m.get("governing_design") == active_ref}
     ungrounded = sorted(r for r in ladder_rungs
-                        if r is not None and r not in grounded)
+                        if r is not None and r not in satisfied_rungs)
     if ungrounded:
         gap("capture_ungrounded_rungs",
             f"ladder rung(s) {ungrounded} executed under no grounding "

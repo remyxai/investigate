@@ -405,58 +405,35 @@ def _grounding(ledger: Ledger, prereg: Optional[dict],
     the three execution states kept distinct.
 
     ATTEMPTED (any recorded execution) < COMPLETED (return code 0) <
-    SATISFIED (a receipt with claims reconciles to a completed execution).
-    A rung is ``done`` only at the third level. Design binding is checked
-    against the ACTIVE committed design: a rung tag from a superseded
-    design version, or with no binding at all, never grounds anything —
-    it raises a gap so the operator can re-bind deliberately.
+    SATISFIED (a receipt with claims reconciles — by typed reference,
+    matching design binding, and compatible rung — to a completed
+    execution). A rung is ``done`` only at the third level. Design
+    binding is checked against the ACTIVE committed design: a rung tag
+    from a superseded design version, or with no binding at all, never
+    grounds anything — it raises a gap so the operator can re-bind
+    deliberately. Receipt-to-execution validation is the shared
+    reconciliation module (used identically by the close-time audit), so
+    the projection and the audit cannot disagree about completion.
     """
+    from . import reconciliation as R
     active_ref = (f"preregistration:{prereg['id']}"
                   if prereg and prereg.get("id") is not None else None)
     receipts = _receipt_records(ledger)
     execs = _external_executions(ledger)
 
-    # completed executions, by entry id, for receipt reconciliation
-    completed_execs: set[int] = set()
-    for e in ledger.entries():
-        if e["kind"] == "direct_execution":
-            try:
-                if json.loads(e["notes"] or "{}").get("returncode") == 0:
-                    completed_execs.add(e["id"])
-            except json.JSONDecodeError:
-                pass
-    for m in execs:
-        if m.get("returncode") == 0:
-            completed_execs.add(m["entry_id"])
-
     states: dict[int, dict] = {}
 
     def bind_check(meta: dict, kind: str) -> Optional[str]:
-        """Design binding gate; returns a gap kind if grounding must be
-        withheld, else None."""
-        rung = meta.get("ladder_rung")
-        if rung is None:
-            return None
-        if not meta.get("governing_design"):
+        """Design binding gate via the shared module; appends the gap and
+        returns the verdict string if grounding must be withheld."""
+        binding = R.rung_binding_check(meta, kind, active_ref)
+        if binding:
             gaps.append({
-                "kind": "capture_unbound_rung_record",
-                "summary": f"{kind} {meta['entry_id']} carries ladder_rung "
-                           f"{rung} but names no governing design — rung "
-                           "tagging without a design binding cannot ground "
-                           "the ladder",
+                "kind": binding[0],
+                "summary": binding[1],
                 "ref": f"{kind}:{meta['entry_id']}",
             })
-            return "unbound"
-        if active_ref and meta["governing_design"] != active_ref:
-            gaps.append({
-                "kind": "capture_stale_design_binding",
-                "summary": f"{kind} {meta['entry_id']} is bound to "
-                           f"{meta['governing_design']}, not the active "
-                           f"committed design {active_ref} — historical "
-                           "rung tags do not satisfy amended requirements",
-                "ref": f"{kind}:{meta['entry_id']}",
-            })
-            return "stale"
+            return binding[0]
         return None
 
     # receipts first: they carry the claims (the SATISFIED level)
@@ -467,32 +444,18 @@ def _grounding(ledger: Ledger, prereg: Optional[dict],
         verdict = bind_check(r, "receipt")
         if verdict:
             continue
-        exec_ref = r.get("execution_ref")
-        if not exec_ref:
+        ok, _exec, failure = R.receipt_execution_check(ledger, r, active_ref)
+        if ok:
+            exec_ref = r.get("execution_ref")
+            states[rung] = {"state": "done",
+                            "note": f"grounded by receipt:{r['entry_id']} "
+                                    f"(execution {exec_ref})"}
+        elif failure:
             gaps.append({
-                "kind": "receipt_without_execution",
-                "summary": f"receipt {r['entry_id']} names no execution — "
-                           "the work that produced it is not reconciled, "
-                           "so it cannot mark the rung done",
+                "kind": failure[0],
+                "summary": failure[1],
                 "ref": f"receipt:{r['entry_id']}",
             })
-            continue
-        try:
-            exec_id = int(str(exec_ref).split(":")[-1])
-        except ValueError:
-            exec_id = None
-        if exec_id not in completed_execs:
-            gaps.append({
-                "kind": "receipt_execution_unresolved",
-                "summary": f"receipt {r['entry_id']} cites execution "
-                           f"{exec_ref!r}, which is not a recorded "
-                           "completed execution — the rung stays open",
-                "ref": f"receipt:{r['entry_id']}",
-            })
-            continue
-        states[rung] = {"state": "done",
-                        "note": f"grounded by receipt:{r['entry_id']} "
-                                f"(execution {exec_ref})"}
 
     # external executions: COMPLETED work, one level short of satisfied
     rungs_with_receipts = {r.get("ladder_rung") for r in receipts

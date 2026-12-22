@@ -71,6 +71,128 @@ class TestLiveness:
     def test_legacy_marker_without_pid_is_dead(self):
         assert K.dispatch_liveness("prose note from the old format") == "dead"
 
+    def test_recycled_pid_with_mismatched_start_ticks_is_dead(self):
+        # our own pid, but stamped with a start time no live process has:
+        # a recycled pid must not masquerade as live
+        marker = json.dumps({"pid": os.getpid(),
+                             "hostname": os.uname().nodename,
+                             "start_ticks": 1})
+        assert K.dispatch_liveness(marker) == "dead"
+
+    def test_matching_start_ticks_is_live(self):
+        ticks = K._process_start_ticks(os.getpid())
+        marker = json.dumps({"pid": os.getpid(),
+                             "hostname": os.uname().nodename,
+                             "start_ticks": ticks})
+        assert K.dispatch_liveness(marker) == "live"
+
+
+class TestAtomicReservation:
+    def test_lock_is_exclusive(self, tmp_path):
+        ready_investigation(tmp_path)
+        root = tmp_path / ".investigate"
+        assert K.acquire_dispatch_lock(root, "main") is None
+        holder = K.acquire_dispatch_lock(root, "main")
+        assert holder is not None and holder.get("pid") == os.getpid()
+        K.release_dispatch_lock(root, "main")
+        assert K.acquire_dispatch_lock(root, "main") is None
+        K.release_dispatch_lock(root, "main")
+
+    def test_genuinely_concurrent_dispatch_spawns_once(self, tmp_path):
+        """Two dispatches started SIMULTANEOUSLY: exactly one reserves the
+        arm and spawns; the loser is refused before creating any decision
+        or marker (the reservation is atomic, not check-then-act)."""
+        ready_investigation(tmp_path)
+        env = dict(os.environ)
+        env["EXPDESIGN_AGENT_CMD"] = "sleep 3"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-m", "investigate.cli", "dispatch",
+                 "--arm", "main"],
+                cwd=str(tmp_path), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        outs = [p.communicate() for p in procs]
+        rcs = [p.returncode for p in procs]
+        led = Ledger(tmp_path / ".investigate")
+        spawned = [i for i, rc in enumerate(rcs) if rc != 3]
+        assert len(spawned) == 1, (rcs, [o[1] for o in outs])
+        refused = [outs[i][1] for i in range(2) if i not in spawned]
+        assert any("reserved" in e or "IN FLIGHT" in e for e in refused)
+        # the loser never registered: one decision, one marker, one attempt
+        markers = [e for e in led.entries()
+                   if e["kind"] == "dispatch_started"]
+        assert len(markers) == 1
+        # cleanup: the stale lock from the spawned process is gone or dead
+        # (the spawned dispatcher exits after its agent, releasing it)
+        deadline = time.time() + 15
+        while K.dispatch_lock_path(tmp_path / ".investigate",
+                                   "main").exists() \
+                and time.time() < deadline:
+            time.sleep(0.5)
+        assert not K.dispatch_lock_path(tmp_path / ".investigate",
+                                        "main").exists()
+
+    def test_reconcile_override_never_reconciles_live(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        orphan_marker(led, pid=os.getpid())  # OUR pid: genuinely live
+        out = K.reconcile_orphans(led, force=True)
+        assert out["reconciled"] == []
+        assert len(out["live"]) == 1
+
+    def test_reconcile_flag_does_not_bypass_live_cli(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        orphan_marker(led, pid=os.getpid())
+        r = run("dispatch", "--arm", "main", "--reconcile", cwd=tmp_path)
+        assert r.returncode == 3
+        # the live dispatch was not reconciled despite the override
+        orphan_id = led.orphan_decisions()[0]["id"]
+        assert led.decision_failure(orphan_id) is None
+
+    def test_lock_takeover_on_dead_holder(self, tmp_path):
+        ready_investigation(tmp_path)
+        root = tmp_path / ".investigate"
+        p = subprocess.Popen(["true"])
+        p.wait()
+        (root / "locks").mkdir(exist_ok=True)
+        (root / "locks" / "dispatch-main.lock").write_text(json.dumps(
+            {"pid": p.pid, "hostname": os.uname().nodename,
+             "arm": "main", "started_at": "2026-01-01T00:00:00Z"}))
+        # a dead holder is stolen by the next dispatcher (its ledger
+        # signature is reconciled by the orphan path if one exists)
+        env = dict(os.environ)
+        env["EXPDESIGN_AGENT_CMD"] = "true"
+        r = subprocess.run(
+            [sys.executable, "-m", "investigate.cli", "dispatch",
+             "--arm", "main"],
+            cwd=str(tmp_path), env=env, capture_output=True, text=True,
+            timeout=60)
+        assert r.returncode != 3, r.stderr
+        assert not K.dispatch_lock_path(root, "main").exists()
+
+
+class TestLegacyHands:
+    def test_legacy_unparseable_hand_is_not_completed(self, tmp_path):
+        """A pre-failure-recording hand with parse_ok=false must not count
+        as completed (no hand_failure entry exists to exclude it)."""
+        led = ready_investigation(tmp_path)
+        did = led.decision_add("hand-legacy")
+        led.hand_record(did, "main", "prompt", "raw",
+                        {"parse_ok": False}, 1.0)
+        assert K.completed_hands(led, "2000-01-01") == []
+        assert len(K.failed_attempts(led, "2000-01-01")) == 1
+        # and it does not block ordinary re-dispatch
+        r = run("dispatch", "--arm", "main", cwd=tmp_path)
+        assert r.returncode != 3
+
+    def test_legacy_parsed_hand_is_completed(self, tmp_path):
+        led = ready_investigation(tmp_path)
+        did = led.decision_add("hand-legacy-ok")
+        led.hand_record(did, "main", "prompt", "raw",
+                        {"parse_ok": True, "phase1": {}, "phase2": {}}, 1.0)
+        assert len(K.completed_hands(led, "2000-01-01")) == 1
+
 
 class TestConcurrentDispatch:
     def test_live_orphan_refused_no_duplicate(self, tmp_path):
