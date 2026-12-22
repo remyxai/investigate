@@ -9,6 +9,7 @@ Covers the correctness blockers from review:
 - interrupted-then-resumed ledgers end structurally equal to uninterrupted
   ones, with the interruption visible as history
 """
+import fcntl
 import json
 import os
 import subprocess
@@ -18,6 +19,30 @@ from pathlib import Path
 
 from investigate import core as K
 from investigate.ledger import Ledger
+
+
+def lock_is_held(root, arm) -> bool:
+    """Return True if the flock on the dispatch lock file is currently held.
+
+    Uses a non-blocking exclusive attempt: success means no holder; failure
+    (BlockingIOError) means a live process holds the flock.  The file must
+    already exist — if it does not, no flock can be held.
+    """
+    path = K.dispatch_lock_path(root, arm)
+    if not path.exists():
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_context import init_with_prereg  # noqa: E402
@@ -124,15 +149,13 @@ class TestAtomicReservation:
         markers = [e for e in led.entries()
                    if e["kind"] == "dispatch_started"]
         assert len(markers) == 1
-        # cleanup: the stale lock from the spawned process is gone or dead
-        # (the spawned dispatcher exits after its agent, releasing it)
+        # cleanup: the spawned dispatcher exits after its agent, releasing
+        # the flock (file remains on disk — that is correct).
         deadline = time.time() + 15
-        while K.dispatch_lock_path(tmp_path / ".investigate",
-                                   "main").exists() \
+        while lock_is_held(tmp_path / ".investigate", "main") \
                 and time.time() < deadline:
             time.sleep(0.5)
-        assert not K.dispatch_lock_path(tmp_path / ".investigate",
-                                        "main").exists()
+        assert not lock_is_held(tmp_path / ".investigate", "main")
 
     def test_reconcile_override_never_reconciles_live(self, tmp_path):
         led = ready_investigation(tmp_path)
@@ -169,7 +192,8 @@ class TestAtomicReservation:
             cwd=str(tmp_path), env=env, capture_output=True, text=True,
             timeout=60)
         assert r.returncode != 3, r.stderr
-        assert not K.dispatch_lock_path(root, "main").exists()
+        assert not lock_is_held(root, "main"), \
+            "flock must be released after dispatch exits"
 
 
 class TestLegacyHands:

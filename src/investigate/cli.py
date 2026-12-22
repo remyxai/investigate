@@ -163,36 +163,20 @@ def cmd_dispatch(args) -> int:
     if target not in arms:
         print(f"unknown arm '{target}'; known: {sorted(arms)}", file=sys.stderr)
         return 2
-    # Atomic reservation FIRST: the preflight check and its registration
-    # are one O_CREAT|O_EXCL operation, so two simultaneous invocations
-    # cannot both pass preflight and launch duplicate execution. The lock
-    # is held for the duration of the dispatch and removed when the hand
-    # is recorded (or the spawn fails).
+    # Atomic reservation FIRST: flock(LOCK_EX|LOCK_NB) on a permanent lock
+    # file.  A held flock is authoritative evidence of contention regardless
+    # of file content; the metadata is diagnostic only.  Dead holders are
+    # handled by the OS: their flock is released on exit, so the next
+    # acquire succeeds against the same inode without any unlink step.
     holder = K.acquire_dispatch_lock(led.root, target)
     if holder is not None:
-        state = K.dispatch_liveness(json.dumps(holder))
-        if state == "live":
-            print(f"DISPATCH REFUSED: arm '{target}' is reserved by an "
-                  f"in-flight dispatch (pid {holder.get('pid')}, started "
-                  f"{holder.get('started_at', '?')}) — concurrent "
-                  f"invocations must not reconcile live work or launch "
-                  f"duplicate execution", file=sys.stderr)
-            return 3
-        if state == "foreign" and not args.reconcile:
-            print(f"DISPATCH REFUSED: arm '{target}' is reserved by a "
-                  f"dispatch started on another host — its liveness cannot "
-                  f"be verified from here; re-run with --reconcile to "
-                  f"record it as interrupted and take over", file=sys.stderr)
-            return 3
-        # dead (or foreign + override): steal the stale reservation and
-        # reconcile whatever ledger signature it left behind
-        K.release_dispatch_lock(led.root, target)
-        holder = K.acquire_dispatch_lock(led.root, target)
-        if holder is not None:  # lost a re-roll: someone beat us to the steal
-            print(f"DISPATCH REFUSED: arm '{target}' reservation was taken "
-                  f"by a concurrent invocation during recovery",
-                  file=sys.stderr)
-            return 3
+        pid = holder.get("pid") if isinstance(holder, dict) else None
+        started = holder.get("started_at", "?") if isinstance(holder, dict) else "?"
+        print(f"DISPATCH REFUSED: arm '{target}' is reserved by an "
+              f"in-flight dispatch (pid {pid}, started {started}) — "
+              f"concurrent invocations must not launch duplicate execution",
+              file=sys.stderr)
+        return 3
     try:
         return _dispatch_locked(led, args, target, doc)
     finally:
