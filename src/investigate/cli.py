@@ -637,9 +637,17 @@ def cmd_import(args) -> int:
         parts = PurePosixPath(fname.replace("\\", "/")).parts
         if ".." in parts or any(p.startswith("/") for p in parts):
             raise ValueError(f"unsafe evidence path: {fname}")
+        # Prevent evidence from overwriting reserved investigation state
+        if parts and parts[0] == ".investigate":
+            raise ValueError(f"evidence path targets reserved .investigate/: {fname}")
         fpath = (base / fname).resolve()
         if not fpath.is_relative_to(base):
             raise ValueError(f"evidence path escapes base: {fname}")
+        # Double-check: resolved path must not land inside .investigate/
+        invest_dir = (base / ".investigate").resolve()
+        if fpath == invest_dir or (invest_dir.exists() and
+                                    fpath.is_relative_to(invest_dir)):
+            raise ValueError(f"evidence path targets reserved .investigate/: {fname}")
         if create_parent:
             fpath.parent.mkdir(parents=True, exist_ok=True)
         return fpath
@@ -765,18 +773,29 @@ def cmd_import(args) -> int:
         if fname and not is_external and (has_json_data or has_b64_data):
             fpath = _evidence_path(ev, create_parent=True)
             if has_b64_data:
-                # Native artifact: restore original bytes from base64
                 import base64
                 raw_bytes = base64.b64decode(ev["data_b64"])
-                fpath.write_bytes(raw_bytes)
             else:
-                # JSON artifact: serialize back
-                fpath.write_text(json.dumps(ev["data"], indent=1))
+                raw_bytes = json.dumps(ev["data"], indent=1).encode()
+            # Validate decoded bytes BEFORE materializing: a digest mismatch
+            # means the payload was corrupted or tampered in transit.
+            # For JSON payloads, re-serialization legitimately changes bytes,
+            # so we compare against source_sha (the original ingest digest)
+            # only for base64 (native) payloads where the bytes are preserved
+            # exactly. JSON payloads get a fresh digest after materialization.
             import hashlib
-            materialized_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()[:16]
-            meta["sha"] = materialized_sha
+            decoded_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+            if has_b64_data and source_sha and decoded_sha != source_sha:
+                print(f"refused: evidence '{fname}' digest mismatch "
+                      f"(recorded {source_sha}, decoded {decoded_sha}); "
+                      f"the payload is corrupted or was modified after "
+                      f"export", file=sys.stderr)
+                return 3
+            fpath.write_bytes(raw_bytes)
+            meta["sha"] = decoded_sha
             meta["materialized"] = True
-            if source_sha and source_sha != materialized_sha:
+            # For JSON payloads, preserve the original ingest digest as provenance
+            if has_json_data and source_sha and source_sha != decoded_sha:
                 meta["source_sha"] = source_sha
         elif is_external:
             # External registration: preserve without materializing

@@ -191,24 +191,24 @@ class TestD3PortableEvidence:
         assert meta["sha"]  # digest is the portable identity
 
     def test_two_external_artifacts_same_basename_distinct(self, tmp_path):
-        """Two different external files named results.json must NOT
-        supersede each other — their digests distinguish them."""
+        """Two different external files BOTH named results.json must NOT
+        supersede each other — their full digests distinguish them."""
         ready(tmp_path)
+        # create two different files with IDENTICAL basenames in /tmp
         for i, content in enumerate([{"run": 1}, {"run": 2}]):
-            p = Path(f"/tmp/ext_distinct_test_{i}.json")
+            p = Path(f"/tmp/ext_same_base_{i}/results.json")
+            p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(content))
-            # rename to same basename via a temp symlink
-            link = Path(f"/tmp/results_{i}_alias.json")
-            link.unlink(missing_ok=True)
-            os.symlink(p, link)
-            run("ingest", str(link), cwd=tmp_path)
+            run("ingest", str(p), cwd=tmp_path)
         led = Ledger(tmp_path / ".investigate")
         ext_evs = [e for e in led.entries() if e["kind"] == "evidence"]
         metas = [json.loads(e["notes"]) for e in ext_evs]
         files = [m["file"] for m in metas]
-        # the two external files have different identity paths
+        # both are [external]/<full_digest>/results.json with different digests
+        assert all("[external]/" in f for f in files)
+        assert all("results.json" in f for f in files)
         assert len(set(files)) == 2, \
-            f"external artifacts should have distinct identities: {files}"
+            f"external artifacts with same basename should have distinct identities: {files}"
 
 
 class TestRoundTrip:
@@ -309,7 +309,75 @@ class TestRoundTrip:
         assert any("run.log" in f for f in files)
         assert any("sub/data.json" in f or "sub\\data.json" in f for f in files)
 
+        # Re-export from the imported destination and verify evidence integrity
+        r3 = run("export", cwd=dest)
+        assert r3.returncode == 0, r3.stderr
+        reexport_path = json.loads(r3.stdout)["path"]
+        reexport = json.loads(Path(reexport_path).read_text())
+        orig = json.loads(Path(bundle_path).read_text())
+        # same number of evidence records survived the round-trip
+        assert len(reexport["evidence"]) == len(orig["evidence"])
+        # every native (base64) evidence payload's digest matches between
+        # export and re-export; JSON payloads may differ due to serialization
+        orig_by_file = {e.get("file"): e for e in orig["evidence"]}
+        for ev in reexport["evidence"]:
+            orig_ev = orig_by_file.get(ev.get("file"))
+            if orig_ev and orig_ev.get("encoding") == "base64":
+                # native artifacts: bytes must be identical
+                assert ev.get("sha") == orig_ev.get("sha"), \
+                    f"native artifact digest mismatch on re-export: {ev['file']}"
+            # JSON payloads: semantic equivalence (data matches)
+            if orig_ev and orig_ev.get("encoding") == "json":
+                assert ev.get("data") == orig_ev.get("data"), \
+                    f"JSON payload content changed on re-export: {ev['file']}"
 
+    def test_import_rejects_investigate_path(self, tmp_path):
+        """Evidence targeting .investigate/ must be refused."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        (src / "safe.json").write_text(json.dumps({"v": 1}))
+        run("ingest", str(src / "safe.json"), cwd=src)
+        r = run("export", cwd=src)
+        bundle_path = json.loads(r.stdout)["path"]
+        # tamper: change the evidence file path to target .investigate/
+        bundle = json.loads(Path(bundle_path).read_text())
+        for ev in bundle.get("evidence", []):
+            if ev.get("file"):
+                ev["file"] = ".investigate/ledger.db"
+        # remove the manifest so the tampered bundle isn't rejected on digest
+        bundle.pop("manifest", None)
+        tampered = tmp_path / "tampered.json"
+        tampered.write_text(json.dumps(bundle))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", str(tampered), cwd=dest)
+        assert r2.returncode == 3
+        assert ".investigate" in r2.stderr
+
+    def test_import_rejects_digest_mismatch(self, tmp_path):
+        """A corrupted native payload must be rejected on import."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        (src / "data.log").write_text("original content\n")
+        run("ingest", str(src / "data.log"), cwd=src)
+        r = run("export", cwd=src)
+        bundle_path = json.loads(r.stdout)["path"]
+        bundle = json.loads(Path(bundle_path).read_text())
+        # tamper: corrupt the base64 payload but keep the original sha
+        import base64
+        for ev in bundle.get("evidence", []):
+            if ev.get("data_b64"):
+                ev["data_b64"] = base64.b64encode(b"CORRUPTED").decode()
+        bundle.pop("manifest", None)
+        tampered = tmp_path / "tampered.json"
+        tampered.write_text(json.dumps(bundle))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", str(tampered), cwd=dest)
+        assert r2.returncode == 3
+        assert "digest mismatch" in r2.stderr
 class TestD2NativeArtifacts:
     """D2: non-JSON files register without conversion."""
 
