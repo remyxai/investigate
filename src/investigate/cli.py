@@ -380,23 +380,134 @@ def cmd_record_external(args) -> int:
 def cmd_run(args) -> int:
     """Direct recorded execution — the sanctioned path when the orchestrator
     must run an experiment itself (hands unavailable, timeout, permissions).
-    Records actor provenance and cost; there is no unrecorded way to spend."""
+    Records actor provenance and cost; there is no unrecorded way to spend.
+
+    With --rung and --design, the execution satisfies the receipt-to-execution
+    reconciliation requirements (PR #15 / D1 fix): a receipt citing this
+    execution can ground the corresponding ladder rung.
+
+    Commitment validation: --rung requires a locked design (exploratory
+    work without a committed design stays unbound — it is preserved but
+    cannot ground a ladder rung). --design, when explicit, must name a
+    locked preregistration. When omitted, the active locked prereg is used
+    if one exists; otherwise the execution is recorded without a design
+    binding.
+    """
     led = Ledger(find_root())
+    pr = led.prereg_latest()
+    active_ref = f"preregistration:{pr['id']}" if pr else None
+    active_locked = pr is not None and pr.get("status") == "locked"
+
+    # D1 commitment validation: rung binding requires a committed design
+    # AND the rung must be a registered fidelity in that design's ladder
+    if args.rung is not None:
+        if args.design is not None:
+            # explicit --design: must be the active LOCKED prereg
+            if not active_locked or args.design != active_ref:
+                print(f"refused: --rung {args.rung} requires a locked design; "
+                      f"{'no locked design exists' if not active_locked else f'{args.design!r} is not the active locked design ({active_ref})'} "
+                      f"— exploratory work is preserved unbound (omit --rung "
+                      f"to record without a rung binding)", file=sys.stderr)
+                return 3
+        elif not active_locked:
+            print(f"refused: --rung {args.rung} requires a locked design but "
+                  f"the latest preregistration is "
+                  f"{'not present' if pr is None else pr.get('status', 'unknown')} "
+                  f"— omit --rung to record an unbound exploratory execution",
+                  file=sys.stderr)
+            return 3
+        # Rung membership: the supplied rung must be registered in the
+        # locked design's experiment ladder (reuses the MCP evaluate
+        # validation semantics)
+        registered = set()
+        try:
+            ladder = json.loads(pr["doc"]).get("experiment_ladder") or []
+            registered = {step.get("fidelity") for step in ladder
+                          if isinstance(step, dict)}
+        except (json.JSONDecodeError, TypeError):
+            pass
+        if args.rung not in registered:
+            print(f"refused: rung {args.rung} is not registered in the "
+                  f"locked design's ladder ({sorted(r for r in registered if r is not None)}); "
+                  f"register the rung in the design or omit --rung",
+                  file=sys.stderr)
+            return 3
+    elif args.design is not None:
+        # explicit --design without --rung: must still name the active locked
+        if not active_locked or args.design != active_ref:
+            print(f"refused: --design '{args.design}' is not the active "
+                  f"locked design ({active_ref if active_locked else 'none locked'})",
+                  file=sys.stderr)
+            return 3
+
     import subprocess as sp
     import time as _t
     t0 = _t.time()
-    proc = sp.run(args.argv, cwd=str(find_root().parent), capture_output=True,
-                  text=True, timeout=args.timeout)
+    try:
+        proc = sp.run(args.argv, cwd=str(find_root().parent),
+                      capture_output=True, text=True, timeout=args.timeout)
+    except sp.TimeoutExpired as e:
+        wall = _t.time() - t0
+        # D4: record the failed attempt with measured expenditure
+        partial_out = (e.stdout or b"").decode("utf-8", "replace") \
+            if isinstance(e.stdout, bytes) else (e.stdout or "")
+        notes = {"actor": args.actor or "orchestrator",
+                 "argv": args.argv,
+                 "returncode": None,
+                 "timeout": True,
+                 "wall_seconds": round(wall, 3),
+                 "stdout_tail": partial_out[-400:]}
+        if args.rung is not None:
+            notes["ladder_rung"] = args.rung
+        design = args.design if args.design is not None \
+            else (active_ref if active_locked else None)
+        if design:
+            notes["governing_design"] = design
+        eid = led.entry_add("direct_execution", round(wall / 60, 4),
+                            decision="", arm="",
+                            notes=json.dumps(notes))
+        _print_json({"record_type": "direct_execution", "entry": eid,
+                     "returncode": None, "timeout": True,
+                     "wall_seconds": round(wall, 3),
+                     "governing_design": design,
+                     "actor": args.actor or "orchestrator"})
+        print(f"TIMEOUT after {round(wall, 1)}s — execution recorded as "
+              f"a failed attempt (entry {eid})", file=sys.stderr)
+        return 124  # standard timeout exit code
+    except OSError as e:
+        wall = _t.time() - t0
+        notes = {"actor": args.actor or "orchestrator",
+                 "argv": args.argv, "returncode": None,
+                 "launch_error": str(e),
+                 "wall_seconds": round(wall, 3)}
+        eid = led.entry_add("direct_execution", round(wall / 60, 4),
+                            decision="", arm="",
+                            notes=json.dumps(notes))
+        print(f"LAUNCH ERROR: {e} — execution attempt recorded (entry {eid})",
+              file=sys.stderr)
+        return 1
     wall = _t.time() - t0
-    eid = led.entry_add("direct_execution", round(wall / 60, 2),
+    notes = {"actor": args.actor or "orchestrator",
+             "argv": args.argv,
+             "returncode": proc.returncode,
+             "stdout_tail": proc.stdout[-400:],
+             "wall_seconds": round(wall, 3)}
+    if args.rung is not None:
+        notes["ladder_rung"] = args.rung
+    # Design binding: use explicit --design, else active locked prereg,
+    # else nothing (exploratory). Never auto-bind to a draft.
+    design = args.design if args.design is not None \
+        else (active_ref if active_locked else None)
+    if design:
+        notes["governing_design"] = design
+    eid = led.entry_add("direct_execution", round(wall / 60, 4),
                         decision="", arm="",
-                        notes=json.dumps({"actor": args.actor or "orchestrator",
-                                          "argv": args.argv,
-                                          "returncode": proc.returncode,
-                                          "stdout_tail": proc.stdout[-400:]}))
+                        notes=json.dumps(notes))
     _print_json({"record_type": "direct_execution", "entry": eid,
                  "returncode": proc.returncode,
-                 "wall_min": round(wall / 60, 2),
+                 "wall_seconds": round(wall, 3),
+                 "governing_design": design,
+                 "ladder_rung": args.rung,
                  "actor": args.actor or "orchestrator"})
     return proc.returncode
 
@@ -505,28 +616,68 @@ def cmd_import(args) -> int:
     cwd = Path.cwd().resolve()
 
     def _evidence_path(ev: dict, *, create_parent: bool = False) -> Path:
-        """Resolve a bundle evidence destination without leaving cwd."""
+        """Resolve a bundle evidence destination without leaving cwd.
+
+        Permits safe nested relative paths (baseline/results.json) while
+        rejecting path traversal (..) and symlink escapes."""
         fname = ev.get("file") or ""
         arm = ev.get("arm") or ""
+        # External artifacts are registrations without local payloads;
+        # they never materialize, so path resolution returns None.
+        if fname.startswith("[external]/"):
+            return None
         base = cwd
         if arm:
             arms_root = (cwd / "arms").resolve()
             base = (arms_root / arm).resolve()
             if not base.is_relative_to(arms_root):
                 raise ValueError(f"unsafe arm path: {arm}")
-        fpath = (base / fname).resolve()
-        if fpath.parent != base:
+        # Reject traversal components but permit nested subdirectories
+        from pathlib import PurePosixPath
+        parts = PurePosixPath(fname.replace("\\", "/")).parts
+        if ".." in parts or any(p.startswith("/") for p in parts):
             raise ValueError(f"unsafe evidence path: {fname}")
+        # Prevent evidence from overwriting reserved investigation state
+        if parts and parts[0] == ".investigate":
+            raise ValueError(f"evidence path targets reserved .investigate/: {fname}")
+        fpath = (base / fname).resolve()
+        if not fpath.is_relative_to(base):
+            raise ValueError(f"evidence path escapes base: {fname}")
+        # Double-check: resolved path must not land inside .investigate/
+        invest_dir = (base / ".investigate").resolve()
+        if fpath == invest_dir or (invest_dir.exists() and
+                                    fpath.is_relative_to(invest_dir)):
+            raise ValueError(f"evidence path targets reserved .investigate/: {fname}")
         if create_parent:
-            base.mkdir(parents=True, exist_ok=True)
+            fpath.parent.mkdir(parents=True, exist_ok=True)
         return fpath
 
     for ev in bundle.get("evidence", []):
-        if ev.get("file") and ev.get("data") is not None:
+        fname = ev.get("file") or ""
+        has_payload = ev.get("data") is not None or ev.get("data_b64") is not None
+        if fname and has_payload and not fname.startswith("[external]/"):
             try:
                 _evidence_path(ev)
             except ValueError as exc:
                 print(f"refused {exc}", file=sys.stderr)
+                return 3
+        # Preflight: decode and verify native payloads BEFORE creating any
+        # local state, so a corrupted bundle leaves a clean destination.
+        if ev.get("data_b64") is not None and ev.get("sha"):
+            import base64 as _b64
+            import hashlib as _hl
+            try:
+                decoded = _b64.b64decode(ev["data_b64"])
+            except Exception as exc:
+                print(f"refused: evidence '{fname}' has invalid base64 "
+                      f"encoding: {exc}", file=sys.stderr)
+                return 3
+            decoded_sha = _hl.sha256(decoded).hexdigest()[:16]
+            if decoded_sha != ev["sha"]:
+                print(f"refused: evidence '{fname}' digest mismatch "
+                      f"(recorded {ev['sha']}, decoded {decoded_sha}); "
+                      f"the payload is corrupted or was modified after "
+                      f"export", file=sys.stderr)
                 return 3
 
     root = Path.cwd() / ".investigate"
@@ -630,18 +781,34 @@ def cmd_import(args) -> int:
         if fname and last_for_key[key] != i:
             continue
         meta = {k: v for k, v in ev.items()
-                if k not in {"data", "embedded", "decision", "arm"}}
+                if k not in {"data", "data_b64", "embedded", "encoding",
+                             "content_type", "availability", "decision", "arm"}}
         meta["imported"] = True
         source_sha = ev.get("sha")
-        if fname and ev.get("data") is not None:
+        is_external = (fname or "").startswith("[external]/")
+        has_json_data = ev.get("data") is not None
+        has_b64_data = ev.get("data_b64") is not None
+        if fname and not is_external and (has_json_data or has_b64_data):
             fpath = _evidence_path(ev, create_parent=True)
-            fpath.write_text(json.dumps(ev["data"], indent=1))
+            if has_b64_data:
+                import base64
+                raw_bytes = base64.b64decode(ev["data_b64"])
+            else:
+                raw_bytes = json.dumps(ev["data"], indent=1).encode()
             import hashlib
-            materialized_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()[:16]
-            meta["sha"] = materialized_sha
+            decoded_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+            fpath.write_bytes(raw_bytes)
+            meta["sha"] = decoded_sha
             meta["materialized"] = True
-            if source_sha and source_sha != materialized_sha:
+            # For JSON payloads, preserve the original ingest digest as provenance
+            if has_json_data and source_sha and source_sha != decoded_sha:
                 meta["source_sha"] = source_sha
+        elif is_external:
+            # External registration: preserve without materializing
+            if source_sha:
+                meta["sha"] = source_sha
+            meta["materialized"] = False
+            meta["availability"] = ev.get("availability", "external_unavailable")
         else:
             if source_sha:
                 meta["sha"] = source_sha
@@ -849,7 +1016,9 @@ def main() -> int:
     s = sub.add_parser("predict"); s.add_argument("question"); s.set_defaults(func=cmd_predict)
     s = sub.add_parser("gather")
     s.add_argument("--kind", required=True,
-                   choices=["internal-code", "internal-history", "external"])
+                   choices=["internal-code", "internal-history", "external",
+                            "ci-log", "pr-state", "test-output",
+                            "dependency-state"])
     s.add_argument("--ref", required=True); s.add_argument("--note", default="")
     s.set_defaults(func=cmd_gather)
 
@@ -940,6 +1109,10 @@ def main() -> int:
     s.add_argument("argv", nargs="+",
                    help="exact argv to execute (recorded with provenance)")
     s.add_argument("--actor", default=None)
+    s.add_argument("--rung", type=int, default=None,
+                   help="ladder rung this execution satisfies")
+    s.add_argument("--design", default=None,
+                   help="committed design version (default: active locked prereg)")
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)

@@ -199,17 +199,49 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
                          provenance: str) -> dict:
     """Shared ingest: record the payload, supersede prior active same-name rows."""
     import hashlib
-    doc = json.loads(path.read_text())
+    # D2 fix: register native artifacts (logs, YAML, text) without
+    # requiring JSON conversion. JSON payloads are still parsed for key
+    # extraction; non-JSON files are registered with their digest and an
+    # empty key list. The file content is never altered.
+    try:
+        raw = path.read_bytes()
+        # strip UTF-8 BOM if present (common in Windows-generated files
+        # and some CI log downloads — the D2 friction class)
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        doc = None  # non-JSON artifact: registered by digest only
     sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    # Store a portable relative path (relative to the investigation root's
+    # parent = the working directory) rather than just the basename, so the
+    # projection can resolve "file not present" correctly and exported
+    # bundles carry a resolvable reference (D3 fix).
+    try:
+        rel = str(path.resolve().relative_to(led.root.parent))
+    except ValueError:
+        # Outside the investigation tree: record as an external reference
+        # with the full content digest in the path to distinguish artifacts
+        # sharing a basename. The digest IS the portable identity.
+        rel = f"[external]/{sha}/{path.name}"
     eid = led.entry_add("evidence", 0.0,
-                        notes=json.dumps({"file": path.name, "sha": sha,
+                        notes=json.dumps({"file": rel, "sha": sha,
+                                          "source_sha": sha,
                                           "type": ev_type,
                                           "provenance": provenance or "",
                                           "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
     # One filename names one active evidence payload. Preserve old ledger rows
     # as history, but mark them superseded so export cannot attach today's file
     # contents to yesterday's digest.
+    #
+    # Supersession matching (D3 fix, corrected per review):
+    #   - Full relative paths match exactly (new-to-new).
+    #   - Basename fallback applies ONLY to legacy records that stored a bare
+    #     name (no "/" in the stored path) AND the basename is unambiguous
+    #     (at most one unsuperseded legacy record matches). Ambiguous legacy
+    #     matches are left alone with a warning rather than silently resolved.
     superseded = []
+    legacy_basename_candidates = []
     for prior in led.entries():
         if prior["id"] == eid or prior["kind"] != "evidence":
             continue
@@ -218,14 +250,32 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
         except json.JSONDecodeError:
             continue
         if (prior.get("arm") or prior.get("decision") or
-                meta.get("file") != path.name or meta.get("superseded_by")):
+                meta.get("superseded_by")):
             continue
+        prior_file = meta.get("file", "")
+        # Exact full-path match (new records with relative paths)
+        if prior_file == rel:
+            meta["superseded_by"] = eid
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(meta), prior["id"]))
+            superseded.append(prior["id"])
+        # Legacy basename fallback: prior stored a bare name, not a path
+        elif "/" not in prior_file and prior_file == os.path.basename(rel):
+            legacy_basename_candidates.append((prior["id"], meta))
+    # Resolve unambiguous legacy matches only
+    if len(legacy_basename_candidates) == 1:
+        pid, meta = legacy_basename_candidates[0]
         meta["superseded_by"] = eid
         led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                       (json.dumps(meta), prior["id"]))
-        superseded.append(prior["id"])
+                       (json.dumps(meta), pid))
+        superseded.append(pid)
+    elif len(legacy_basename_candidates) > 1:
+        import sys
+        print(f"warning: {len(legacy_basename_candidates)} legacy evidence "
+              f"records match basename '{os.path.basename(rel)}' — none "
+              f"superseded (ambiguous); resolve manually", file=sys.stderr)
     led.db.commit()
-    return {"entry": eid, "file": path.name, "sha": sha,
+    return {"entry": eid, "file": rel, "sha": sha,
             "superseded_entries": superseded}
 
 
@@ -1014,6 +1064,16 @@ def gate_list(root=None) -> dict:
             "conditions": led.gate_all()}
 
 
+def _guess_content_type(fname: str) -> str:
+    """Best-effort content type for native (non-JSON) evidence artifacts."""
+    ext = os.path.splitext(fname)[1].lower()
+    return {".yaml": "text/yaml", ".yml": "text/yaml",
+            ".log": "text/plain", ".txt": "text/plain",
+            ".md": "text/markdown", ".csv": "text/csv",
+            ".xml": "text/xml", ".html": "text/html",
+            }.get(ext, "application/octet-stream")
+
+
 def export_bundle(out: Optional[Path] = None, root=None,
                   actor: Optional[str] = None) -> dict:
     """Export the investigation as a portable, digest-manifested bundle."""
@@ -1059,14 +1119,30 @@ def export_bundle(out: Optional[Path] = None, root=None,
                     # Active evidence must be both present and byte-identical to
                     # the ingested digest. Never attach changed contents to an old
                     # hash or emit a bundle that only claims to carry a payload.
+                    #
+                    # Evidence types handled:
+                    #   Local JSON  → verify digest, embed as parsed JSON
+                    #   Local native (log/YAML/text) → verify digest, embed as
+                    #     base64 (preserving original bytes)
+                    #   External ([external]/ prefix) → preserve registration,
+                    #     explicitly mark unavailable
+                    #   Missing local file → refuse (digest integrity broken)
                     fname = meta.get("file", "")
-                    if fname:
+                    if fname.startswith("[external]/"):
+                        # External artifact: registered but payload was never
+                        # local. The registration is evidence; the bytes are not.
+                        ev["embedded"] = False
+                        ev["availability"] = "external_unavailable"
+                    elif fname:
                         found = False
                         for search_dir in [root_p.parent,
                                            root_p.parent / "arms" / (e.get("arm") or "")]:
                             fpath = search_dir / fname
                             if not fpath.exists():
-                                continue
+                                # also try basename for legacy records
+                                fpath = search_dir / os.path.basename(fname)
+                                if not fpath.exists():
+                                    continue
                             found = True
                             try:
                                 raw = fpath.read_bytes()
@@ -1075,9 +1151,18 @@ def export_bundle(out: Optional[Path] = None, root=None,
                                     raise InvestigateError(
                                         f"export refused: evidence digest mismatch for {fname} "
                                         f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it", 3)
-                                ev["data"] = json.loads(raw)
-                                ev["embedded"] = True
-                            except (json.JSONDecodeError, OSError) as exc:
+                                # Try JSON first; fall back to base64 for native artifacts
+                                try:
+                                    ev["data"] = json.loads(raw)
+                                    ev["embedded"] = True
+                                    ev["encoding"] = "json"
+                                except json.JSONDecodeError:
+                                    import base64
+                                    ev["data_b64"] = base64.b64encode(raw).decode("ascii")
+                                    ev["embedded"] = True
+                                    ev["encoding"] = "base64"
+                                    ev["content_type"] = _guess_content_type(fname)
+                            except OSError as exc:
                                 raise InvestigateError(
                                     f"export refused: unreadable evidence {fname}: {exc}", 3)
                             break

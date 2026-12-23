@@ -206,6 +206,17 @@ def dispatch_blocker(ledger: Ledger, records: Optional[dict] = None) -> Optional
     return None
 
 
+def _evidence_identity(meta: dict) -> str:
+    """Portable identity for evidence deduplication: use the full relative
+    path when available (new records), fall back to basename for legacy
+    records. Two files with the same basename in different directories have
+    different identities (D3 fix for projection)."""
+    raw = meta.get("file", "")
+    if "/" in raw or "\\" in raw:
+        return raw  # new-style: full relative path is the identity
+    return _safe_filename(raw)  # legacy: bare basename
+
+
 def _active_evidence(ledger: Ledger, gaps: list) -> list:
     active = {}
     malformed = []
@@ -220,7 +231,7 @@ def _active_evidence(ledger: Ledger, gaps: list) -> list:
         if meta.get("superseded_by"):
             continue
         key = (entry.get("decision") or "", entry.get("arm") or "",
-               _safe_filename(meta.get("file")))
+               _evidence_identity(meta))
         if key in active:
             duplicates.add(key)
         active[key] = (entry, meta)
@@ -257,7 +268,7 @@ def _active_evidence(ledger: Ledger, gaps: list) -> list:
                 )
         item = {
             "ref": f"evidence:{entry['id']}",
-            "file": name,
+            "file": clean_text(raw_file, 240),  # portable relative path
             "available": available,
             "digest": digest or None,
             "type": clean_text(meta.get("type") or "evidence", 120),
