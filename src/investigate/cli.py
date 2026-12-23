@@ -906,6 +906,8 @@ def cmd_export_lc(args) -> int:
     if summary["validation_problems"]:
         for p in summary["validation_problems"]:
             print(f"VALIDATION: {p}", file=sys.stderr)
+        _print_json(summary)
+        return 3  # validation failure — do not let invalid exports pass silently
     _print_json(summary)
     return 0
 
