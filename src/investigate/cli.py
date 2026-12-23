@@ -380,23 +380,44 @@ def cmd_record_external(args) -> int:
 def cmd_run(args) -> int:
     """Direct recorded execution — the sanctioned path when the orchestrator
     must run an experiment itself (hands unavailable, timeout, permissions).
-    Records actor provenance and cost; there is no unrecorded way to spend."""
+    Records actor provenance and cost; there is no unrecorded way to spend.
+
+    With --rung and --design, the execution satisfies the receipt-to-execution
+    reconciliation requirements (PR #15 / D1 fix): a receipt citing this
+    execution can ground the corresponding ladder rung.
+    """
     led = Ledger(find_root())
+    pr = led.prereg_latest()
+    active_ref = f"preregistration:{pr['id']}" if pr else None
+    if args.design is not None and active_ref is not None \
+            and args.design != active_ref:
+        print(f"refused: --design '{args.design}' is not the active "
+              f"committed design ({active_ref})", file=sys.stderr)
+        return 3
     import subprocess as sp
     import time as _t
     t0 = _t.time()
     proc = sp.run(args.argv, cwd=str(find_root().parent), capture_output=True,
                   text=True, timeout=args.timeout)
     wall = _t.time() - t0
-    eid = led.entry_add("direct_execution", round(wall / 60, 2),
+    notes = {"actor": args.actor or "orchestrator",
+             "argv": args.argv,
+             "returncode": proc.returncode,
+             "stdout_tail": proc.stdout[-400:],
+             "wall_seconds": round(wall, 3)}
+    if args.rung is not None:
+        notes["ladder_rung"] = args.rung
+    design = args.design if args.design is not None else active_ref
+    if design:
+        notes["governing_design"] = design
+    eid = led.entry_add("direct_execution", round(wall, 3),
                         decision="", arm="",
-                        notes=json.dumps({"actor": args.actor or "orchestrator",
-                                          "argv": args.argv,
-                                          "returncode": proc.returncode,
-                                          "stdout_tail": proc.stdout[-400:]}))
+                        notes=json.dumps(notes))
     _print_json({"record_type": "direct_execution", "entry": eid,
                  "returncode": proc.returncode,
-                 "wall_min": round(wall / 60, 2),
+                 "wall_seconds": round(wall, 3),
+                 "governing_design": design,
+                 "ladder_rung": args.rung,
                  "actor": args.actor or "orchestrator"})
     return proc.returncode
 
@@ -849,7 +870,9 @@ def main() -> int:
     s = sub.add_parser("predict"); s.add_argument("question"); s.set_defaults(func=cmd_predict)
     s = sub.add_parser("gather")
     s.add_argument("--kind", required=True,
-                   choices=["internal-code", "internal-history", "external"])
+                   choices=["internal-code", "internal-history", "external",
+                            "ci-log", "pr-state", "test-output",
+                            "dependency-state"])
     s.add_argument("--ref", required=True); s.add_argument("--note", default="")
     s.set_defaults(func=cmd_gather)
 
@@ -940,6 +963,10 @@ def main() -> int:
     s.add_argument("argv", nargs="+",
                    help="exact argv to execute (recorded with provenance)")
     s.add_argument("--actor", default=None)
+    s.add_argument("--rung", type=int, default=None,
+                   help="ladder rung this execution satisfies")
+    s.add_argument("--design", default=None,
+                   help="committed design version (default: active locked prereg)")
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)

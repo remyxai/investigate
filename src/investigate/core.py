@@ -199,10 +199,31 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
                          provenance: str) -> dict:
     """Shared ingest: record the payload, supersede prior active same-name rows."""
     import hashlib
-    doc = json.loads(path.read_text())
+    # D2 fix: register native artifacts (logs, YAML, text) without
+    # requiring JSON conversion. JSON payloads are still parsed for key
+    # extraction; non-JSON files are registered with their digest and an
+    # empty key list. The file content is never altered.
+    try:
+        raw = path.read_bytes()
+        # strip UTF-8 BOM if present (common in Windows-generated files
+        # and some CI log downloads — the D2 friction class)
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        doc = None  # non-JSON artifact: registered by digest only
     sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    # Store a portable relative path (relative to the investigation root's
+    # parent = the working directory) rather than just the basename, so the
+    # projection can resolve "file not present" correctly and exported
+    # bundles carry a resolvable reference (D3 fix).
+    try:
+        rel = str(path.resolve().relative_to(led.root.parent))
+    except ValueError:
+        rel = path.name  # outside the investigation tree: fall back to basename
     eid = led.entry_add("evidence", 0.0,
-                        notes=json.dumps({"file": path.name, "sha": sha,
+                        notes=json.dumps({"file": rel, "sha": sha,
+                                          "source_sha": sha,
                                           "type": ev_type,
                                           "provenance": provenance or "",
                                           "keys": list(doc)[:12] if isinstance(doc, dict) else []}))
@@ -218,7 +239,12 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
         except json.JSONDecodeError:
             continue
         if (prior.get("arm") or prior.get("decision") or
-                meta.get("file") != path.name or meta.get("superseded_by")):
+                meta.get("superseded_by")):
+            continue
+        # Match on the basename for backward compat (old records stored
+        # basename only); match on the full relative path for new records.
+        prior_file = meta.get("file", "")
+        if prior_file != rel and os.path.basename(prior_file) != os.path.basename(rel):
             continue
         meta["superseded_by"] = eid
         led.db.execute("UPDATE entries SET notes=? WHERE id=?",
