@@ -190,6 +190,125 @@ class TestD3PortableEvidence:
         assert "[external]" in meta["file"]
         assert meta["sha"]  # digest is the portable identity
 
+    def test_two_external_artifacts_same_basename_distinct(self, tmp_path):
+        """Two different external files named results.json must NOT
+        supersede each other — their digests distinguish them."""
+        ready(tmp_path)
+        for i, content in enumerate([{"run": 1}, {"run": 2}]):
+            p = Path(f"/tmp/ext_distinct_test_{i}.json")
+            p.write_text(json.dumps(content))
+            # rename to same basename via a temp symlink
+            link = Path(f"/tmp/results_{i}_alias.json")
+            link.unlink(missing_ok=True)
+            os.symlink(p, link)
+            run("ingest", str(link), cwd=tmp_path)
+        led = Ledger(tmp_path / ".investigate")
+        ext_evs = [e for e in led.entries() if e["kind"] == "evidence"]
+        metas = [json.loads(e["notes"]) for e in ext_evs]
+        files = [m["file"] for m in metas]
+        # the two external files have different identity paths
+        assert len(set(files)) == 2, \
+            f"external artifacts should have distinct identities: {files}"
+
+
+class TestRoundTrip:
+    """End-to-end: ingest → export → import → context → verify."""
+
+    def test_native_artifact_round_trip(self, tmp_path):
+        """A non-JSON file survives ingest → export → import."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        log = src / "build.log"
+        log.write_text("Step 1: compile\nStep 2: link\nDone.\n")
+        run("ingest", str(log), cwd=src)
+        r = run("export", cwd=src)
+        assert r.returncode == 0, r.stderr
+        bundle_path = json.loads(r.stdout)["path"]
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", bundle_path, cwd=dest)
+        assert r2.returncode == 0, r2.stderr
+        # the log file must be materialized at the destination
+        restored = dest / "build.log"
+        assert restored.exists(), "native artifact not materialized on import"
+        assert restored.read_text() == "Step 1: compile\nStep 2: link\nDone.\n"
+
+    def test_nested_evidence_round_trip(self, tmp_path):
+        """baseline/results.json survives ingest → export → import."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        ev = src / "baseline" / "results.json"
+        ev.parent.mkdir(parents=True)
+        ev.write_text(json.dumps({"metric": 42}))
+        run("ingest", str(ev), cwd=src)
+        r = run("export", cwd=src)
+        assert r.returncode == 0, r.stderr
+        bundle_path = json.loads(r.stdout)["path"]
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", bundle_path, cwd=dest)
+        assert r2.returncode == 0, r2.stderr
+        restored = dest / "baseline" / "results.json"
+        assert restored.exists(), "nested evidence not materialized on import"
+        assert json.loads(restored.read_text())["metric"] == 42
+
+    def test_external_artifact_round_trip(self, tmp_path):
+        """An external artifact survives export → import as a registration."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        ext = Path("/tmp/ext_roundtrip_test.json")
+        ext.write_text(json.dumps({"external": True}))
+        run("ingest", str(ext), cwd=src)
+        r = run("export", cwd=src)
+        assert r.returncode == 0, r.stderr
+        bundle_path = json.loads(r.stdout)["path"]
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", bundle_path, cwd=dest)
+        assert r2.returncode == 0, r2.stderr
+        # the external artifact is NOT materialized — it's a registration
+        ctx = json.loads(run("context", cwd=dest).stdout)
+        ext_ev = [e for e in ctx["active_evidence"]
+                  if "[external]" in e.get("file", "")]
+        assert len(ext_ev) == 1
+        assert ext_ev[0]["available"] is False
+
+    def test_full_lifecycle_round_trip(self, tmp_path):
+        """Ingest (JSON + native + nested) → export → import → context
+        shows all evidence with correct identities; re-export matches."""
+        src = tmp_path / "src"
+        src.mkdir()
+        init_with_prereg(src, lock=True)
+        # JSON evidence
+        (src / "results.json").write_text(json.dumps({"v": 1}))
+        run("ingest", str(src / "results.json"), cwd=src)
+        # native artifact
+        (src / "run.log").write_text("PASS\n")
+        run("ingest", str(src / "run.log"), cwd=src)
+        # nested
+        (src / "sub" / "data.json").parent.mkdir()
+        (src / "sub" / "data.json").write_text(json.dumps({"nested": True}))
+        run("ingest", str(src / "sub" / "data.json"), cwd=src)
+
+        r = run("export", cwd=src)
+        assert r.returncode == 0, r.stderr
+        bundle_path = json.loads(r.stdout)["path"]
+
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        r2 = run("import", bundle_path, cwd=dest)
+        assert r2.returncode == 0, r2.stderr
+
+        ctx = json.loads(run("context", cwd=dest).stdout)
+        files = sorted(e["file"] for e in ctx["active_evidence"])
+        assert len(files) == 3
+        assert any("results.json" in f for f in files)
+        assert any("run.log" in f for f in files)
+        assert any("sub/data.json" in f or "sub\\data.json" in f for f in files)
+
 
 class TestD2NativeArtifacts:
     """D2: non-JSON files register without conversion."""

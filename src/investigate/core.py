@@ -221,9 +221,10 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
         rel = str(path.resolve().relative_to(led.root.parent))
     except ValueError:
         # Outside the investigation tree: record as an external reference
-        # rather than manufacturing a resolvable path that won't work
-        # after export. The sha is the portable identity.
-        rel = f"[external]/{path.name}"
+        # with the content digest in the path to distinguish artifacts that
+        # share a basename (two different external results.json files get
+        # different identities: [external]/ab12/results.json vs [external]/cd34/results.json).
+        rel = f"[external]/{sha[:4]}/{path.name}"
     eid = led.entry_add("evidence", 0.0,
                         notes=json.dumps({"file": rel, "sha": sha,
                                           "source_sha": sha,

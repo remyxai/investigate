@@ -616,24 +616,38 @@ def cmd_import(args) -> int:
     cwd = Path.cwd().resolve()
 
     def _evidence_path(ev: dict, *, create_parent: bool = False) -> Path:
-        """Resolve a bundle evidence destination without leaving cwd."""
+        """Resolve a bundle evidence destination without leaving cwd.
+
+        Permits safe nested relative paths (baseline/results.json) while
+        rejecting path traversal (..) and symlink escapes."""
         fname = ev.get("file") or ""
         arm = ev.get("arm") or ""
+        # External artifacts are registrations without local payloads;
+        # they never materialize, so path resolution returns None.
+        if fname.startswith("[external]/"):
+            return None
         base = cwd
         if arm:
             arms_root = (cwd / "arms").resolve()
             base = (arms_root / arm).resolve()
             if not base.is_relative_to(arms_root):
                 raise ValueError(f"unsafe arm path: {arm}")
-        fpath = (base / fname).resolve()
-        if fpath.parent != base:
+        # Reject traversal components but permit nested subdirectories
+        from pathlib import PurePosixPath
+        parts = PurePosixPath(fname.replace("\\", "/")).parts
+        if ".." in parts or any(p.startswith("/") for p in parts):
             raise ValueError(f"unsafe evidence path: {fname}")
+        fpath = (base / fname).resolve()
+        if not fpath.is_relative_to(base):
+            raise ValueError(f"evidence path escapes base: {fname}")
         if create_parent:
-            base.mkdir(parents=True, exist_ok=True)
+            fpath.parent.mkdir(parents=True, exist_ok=True)
         return fpath
 
     for ev in bundle.get("evidence", []):
-        if ev.get("file") and ev.get("data") is not None:
+        fname = ev.get("file") or ""
+        has_payload = ev.get("data") is not None or ev.get("data_b64") is not None
+        if fname and has_payload and not fname.startswith("[external]/"):
             try:
                 _evidence_path(ev)
             except ValueError as exc:
@@ -741,18 +755,35 @@ def cmd_import(args) -> int:
         if fname and last_for_key[key] != i:
             continue
         meta = {k: v for k, v in ev.items()
-                if k not in {"data", "embedded", "decision", "arm"}}
+                if k not in {"data", "data_b64", "embedded", "encoding",
+                             "content_type", "availability", "decision", "arm"}}
         meta["imported"] = True
         source_sha = ev.get("sha")
-        if fname and ev.get("data") is not None:
+        is_external = (fname or "").startswith("[external]/")
+        has_json_data = ev.get("data") is not None
+        has_b64_data = ev.get("data_b64") is not None
+        if fname and not is_external and (has_json_data or has_b64_data):
             fpath = _evidence_path(ev, create_parent=True)
-            fpath.write_text(json.dumps(ev["data"], indent=1))
+            if has_b64_data:
+                # Native artifact: restore original bytes from base64
+                import base64
+                raw_bytes = base64.b64decode(ev["data_b64"])
+                fpath.write_bytes(raw_bytes)
+            else:
+                # JSON artifact: serialize back
+                fpath.write_text(json.dumps(ev["data"], indent=1))
             import hashlib
             materialized_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()[:16]
             meta["sha"] = materialized_sha
             meta["materialized"] = True
             if source_sha and source_sha != materialized_sha:
                 meta["source_sha"] = source_sha
+        elif is_external:
+            # External registration: preserve without materializing
+            if source_sha:
+                meta["sha"] = source_sha
+            meta["materialized"] = False
+            meta["availability"] = ev.get("availability", "external_unavailable")
         else:
             if source_sha:
                 meta["sha"] = source_sha
