@@ -45,6 +45,24 @@ def _evidence_kind(ev_type: str) -> str:
     return mapping.get(ev_type, "source_document")
 
 
+def _design_at_time(led, design_ev_ids: dict, timestamp: str,
+                    iid: str) -> Optional[str]:
+    """Return the LC evidence id of the committed design that was active
+    at the given timestamp. The active design is the latest locked prereg
+    whose locked_at ≤ timestamp. Returns None if no design was locked yet."""
+    best = None
+    for p in led.preregs():
+        if p.get("status") != "locked":
+            continue
+        lock_time = p.get("locked_at") or p.get("created_at", "")
+        if lock_time and lock_time <= timestamp and p["id"] in design_ev_ids:
+            if best is None or lock_time > (best[1] or ""):
+                best = (p["id"], lock_time)
+    if best is None:
+        return None
+    return design_ev_ids[best[0]]
+
+
 def export_to_lc(root: Path, dest: Path) -> dict:
     """Export an investigate ledger into a learning-contract store.
 
@@ -99,9 +117,16 @@ def export_to_lc(root: Path, dest: Path) -> dict:
             continue
         lc_id = f"lc_ev_{iid}_{e['id']}"
         ev_id_map[e["id"]] = lc_id
-        superseded_by = None
-        if meta.get("superseded_by") and meta["superseded_by"] in ev_id_map:
-            pass  # will be set after we see the superseding entry
+    # Now write with superseded_by already resolved (all IDs are known)
+    for e in led.entries():
+        if e["kind"] != "evidence":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = ev_id_map[e["id"]]
+        sup_id = meta.get("superseded_by")
+        superseded_lc = ev_id_map.get(sup_id) if sup_id else None
         store.add("evidence",
                   id=lc_id,
                   investigation_id=iid,
@@ -109,20 +134,8 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   ref=f"sha256:{meta.get('sha', meta.get('source_sha', 'unknown'))}",
                   description=f"{meta.get('type', 'evidence')}: {meta.get('file', 'unknown')}",
                   registered_by="investigate",
-                  registered_at=e.get("created_at", ""))
-    # Second pass: set superseded_by now that all evidence IDs are known
-    for e in led.entries():
-        if e["kind"] != "evidence":
-            continue
-        meta = _doc(e)
-        if meta and meta.get("superseded_by"):
-            sup_id = meta["superseded_by"]
-            if sup_id in ev_id_map and e["id"] in ev_id_map:
-                # Update the already-written record (Contract stores in JSONL,
-                # so we update the in-memory cache)
-                rec = store.get("evidence", ev_id_map[e["id"]])
-                if rec:
-                    rec["superseded_by"] = ev_id_map[sup_id]
+                  registered_at=e.get("created_at", ""),
+                  **({"superseded_by": superseded_lc} if superseded_lc else {}))
 
     # --- Evidence: receipts (carry validity conditions) ---------------------
     receipt_id_map = {}
@@ -144,13 +157,16 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   registered_at=e.get("created_at", ""))
 
     # --- Interventions: hands -----------------------------------------------
+    # Historical design binding: each hand was dispatched under the design
+    # that was locked at the time, NOT necessarily the latest. The
+    # dispatch_started entry carries the governing design; fall back to the
+    # design locked at or before the hand's timestamp.
     iv_id_map = {}  # investigate decision id -> LC intervention id
     for hand in led.db.execute("SELECT * FROM hands ORDER BY id"):
         hand = dict(hand)
         lc_id = f"lc_iv_{iid}_hand_{hand['id']}"
         iv_id_map[hand["decision"]] = lc_id
         parsed = json.loads(hand.get("parsed") or "{}") if hand.get("parsed") else {}
-        # Check for hand_failure to determine execution status
         failure = led.decision_failure(hand["decision"])
         if failure:
             exec_status = "failed"
@@ -161,7 +177,9 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         else:
             exec_status = "failed"
             result = {"status": "unknown"}
-
+        # Resolve the governing design that was active when this hand ran
+        hand_time = hand.get("created_at", "")
+        gov_design = _design_at_time(led, design_ev_ids, hand_time, iid)
         store.add("intervention",
                   id=lc_id,
                   investigation_id=iid,
@@ -172,9 +190,9 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   actual_result=result if exec_status == "executed" else {"status": "unknown"},
                   actual_cost={"wall_seconds": hand.get("wall_seconds")},
                   execution_provenance="tool_attested",
-                  governing_design=design_ev_id,
-                  created_at=hand.get("created_at", ""),
-                  outcome_available_at=hand.get("created_at", ""))
+                  governing_design=gov_design,
+                  created_at=hand_time,
+                  outcome_available_at=hand_time)
 
     # --- Interventions: direct and external executions ----------------------
     for e in led.entries():
@@ -226,8 +244,11 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         d = dict(d)
         lc_id = f"lc_dp_{iid}_{d['id']}"
         dp_id_map[d["id"]] = lc_id
-        # Only the committed design is genuinely known at every decision
-        evidence_known = [design_ev_id] if design_ev_id else []
+        # Only the committed design ACTIVE AT THIS DECISION'S TIME is
+        # genuinely known context — not the latest design overall
+        d_time = d.get("created_at", "")
+        gov_at_time = _design_at_time(led, design_ev_ids, d_time, iid)
+        evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
             evidence_known = ["no_evidence_registered"]
         # Selected action
@@ -307,23 +328,34 @@ def export_to_lc(root: Path, dest: Path) -> dict:
             if not isinstance(item, dict):
                 continue
             # Map actual source references from the presentation item,
-            # not arbitrary evidence entries. If sources cite evidence
-            # refs, map them; otherwise record as unsourced.
+            # preserving typed references (evidence:<id>, receipt:<id>).
+            # Unresolved refs are reported, never substituted.
             sources = item.get("sources") or item.get("refs") or []
             mapped_refs = []
+            unresolved = []
             for src in sources:
-                if isinstance(src, str):
-                    # Try to resolve as evidence:<id> or receipt:<id>
+                if isinstance(src, str) and ":" in src:
+                    kind_prefix, _, num = src.partition(":")
                     try:
-                        src_id = int(src.split(":")[-1])
-                        if src_id in ev_id_map:
+                        src_id = int(num)
+                        if kind_prefix in ("evidence",) and src_id in ev_id_map:
                             mapped_refs.append(ev_id_map[src_id])
-                        elif src_id in receipt_id_map:
+                        elif kind_prefix in ("receipt",) and src_id in receipt_id_map:
                             mapped_refs.append(receipt_id_map[src_id])
-                    except (ValueError, IndexError):
-                        pass
+                        else:
+                            unresolved.append(src)
+                    except ValueError:
+                        unresolved.append(src)
+                elif isinstance(src, str):
+                    unresolved.append(src)
+            if unresolved:
+                summary.setdefault("unresolved_refs", []).extend(unresolved)
             if not mapped_refs:
-                mapped_refs = [design_ev_id] if design_ev_id else ["unsourced"]
+                # Honestly report as unsourced — do NOT substitute the
+                # design evidence for missing finding support
+                summary.setdefault("unsourced_claims", []).append(
+                    item.get("title", "untitled")[:80])
+                continue  # skip this claim rather than fabricate a ref
             store.add("knowledge_claim",
                       id=f"lc_kc_{iid}_discovery_{i}",
                       version="1",

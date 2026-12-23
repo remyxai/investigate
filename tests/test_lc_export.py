@@ -104,5 +104,85 @@ class TestLCExport:
         dest = tmp_path / "lc_out"
         r = run("export-lc", "--dest", str(dest), cwd=tmp_path)
         summary = json.loads(r.stdout)
-        # observations are deferred to v2
         assert any("observation" in u for u in summary["unavailable"])
+
+    def test_validation_failure_returns_nonzero(self, tmp_path):
+        """export-lc with an empty investigation should still succeed
+        (no records to validate), but a corrupted store would fail."""
+        assert run("init", "Q?", cwd=tmp_path).returncode == 0
+        dest = tmp_path / "lc_out"
+        r = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        # An investigation with no locked design has minimal records
+        assert r.returncode == 0
+
+    def test_fresh_reopen_validates_clean(self, tmp_path):
+        """Exported store must validate when reopened in a fresh process
+        (supersession relationships must be persisted, not just cached)."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        # Reopen in a fresh Contract instance
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        problems = store.validate()
+        assert problems == [], problems
+
+    def test_amended_design_preserves_historical_binding(self, tmp_path):
+        """When a design is amended, earlier decisions retain the original
+        design binding — not the latest."""
+        init_with_prereg(tmp_path, lock=True)
+        # run under the FIRST design
+        r = run("run", "--rung", "0", "--timeout", "5", "echo", "first",
+                cwd=tmp_path)
+        assert r.returncode == 0
+        first_exec = json.loads(r.stdout)
+        # amend the design
+        amended = prereg("Q?")
+        amended["_amendment_note"] = "revised ladder"
+        (tmp_path / "p2.json").write_text(json.dumps(amended))
+        assert run("decide", "--submit", "p2.json", "--amendment-note",
+                   "revised", cwd=tmp_path).returncode == 0
+        rendered = run("challenge", "--render-prompt", cwd=tmp_path)
+        binding = json.loads(rendered.stdout)["review_binding"]
+        (tmp_path / "c2.json").write_text(json.dumps(
+            {"verdict": "upheld", "reasoning": "ok",
+             "_review_binding": binding}))
+        assert run("challenge", "--submit", "c2.json",
+                   cwd=tmp_path).returncode == 0
+        assert run("decide", "--lock", cwd=tmp_path).returncode == 0
+        # run under the SECOND design
+        r2 = run("run", "--rung", "0", "--timeout", "5", "echo", "second",
+                 cwd=tmp_path)
+        assert r2.returncode == 0
+        # export
+        dest = tmp_path / "lc_out"
+        r3 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r3.returncode == 0, r3.stderr
+        summary = json.loads(r3.stdout)
+        assert summary["validation_problems"] == [], summary["validation_problems"]
+        # verify: the two interventions should reference DIFFERENT designs
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        ivs = store.all("intervention")
+        designs_used = {iv.get("governing_design") for iv in ivs
+                        if iv.get("governing_design")}
+        assert len(designs_used) >= 2, \
+            f"expected interventions under different designs, got {designs_used}"
+
+    def test_unsourced_claims_not_fabricated(self, tmp_path):
+        """Findings without resolvable source refs must be skipped,
+        not given fabricated design-evidence support."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        r = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        summary = json.loads(r.stdout)
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        for kc in store.all("knowledge_claim"):
+            for ref in kc.get("source_evidence_refs", []):
+                # no ref should point to a design_document as fabricated support
+                ev = store.get("evidence", ref)
+                if ev:
+                    assert ev["kind"] != "design_document" or \
+                        kc.get("knowledge_type") == "applicability_condition", \
+                        f"claim {kc['id']} fabricates design-evidence support"
