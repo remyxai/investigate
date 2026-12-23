@@ -356,7 +356,8 @@ class TestRoundTrip:
         assert ".investigate" in r2.stderr
 
     def test_import_rejects_digest_mismatch(self, tmp_path):
-        """A corrupted native payload must be rejected on import."""
+        """A corrupted native payload must be rejected on import AND
+        leave the destination directory clean (no partial .investigate/)."""
         src = tmp_path / "src"
         src.mkdir()
         init_with_prereg(src, lock=True)
@@ -378,6 +379,9 @@ class TestRoundTrip:
         r2 = run("import", str(tampered), cwd=dest)
         assert r2.returncode == 3
         assert "digest mismatch" in r2.stderr
+        # the destination must remain clean — no partial .investigate/
+        assert not (dest / ".investigate").exists(), \
+            "corrupted bundle left partial .investigate/ state behind"
 class TestD2NativeArtifacts:
     """D2: non-JSON files register without conversion."""
 

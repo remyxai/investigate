@@ -661,6 +661,24 @@ def cmd_import(args) -> int:
             except ValueError as exc:
                 print(f"refused {exc}", file=sys.stderr)
                 return 3
+        # Preflight: decode and verify native payloads BEFORE creating any
+        # local state, so a corrupted bundle leaves a clean destination.
+        if ev.get("data_b64") is not None and ev.get("sha"):
+            import base64 as _b64
+            import hashlib as _hl
+            try:
+                decoded = _b64.b64decode(ev["data_b64"])
+            except Exception as exc:
+                print(f"refused: evidence '{fname}' has invalid base64 "
+                      f"encoding: {exc}", file=sys.stderr)
+                return 3
+            decoded_sha = _hl.sha256(decoded).hexdigest()[:16]
+            if decoded_sha != ev["sha"]:
+                print(f"refused: evidence '{fname}' digest mismatch "
+                      f"(recorded {ev['sha']}, decoded {decoded_sha}); "
+                      f"the payload is corrupted or was modified after "
+                      f"export", file=sys.stderr)
+                return 3
 
     root = Path.cwd() / ".investigate"
     if root.exists():
@@ -777,20 +795,8 @@ def cmd_import(args) -> int:
                 raw_bytes = base64.b64decode(ev["data_b64"])
             else:
                 raw_bytes = json.dumps(ev["data"], indent=1).encode()
-            # Validate decoded bytes BEFORE materializing: a digest mismatch
-            # means the payload was corrupted or tampered in transit.
-            # For JSON payloads, re-serialization legitimately changes bytes,
-            # so we compare against source_sha (the original ingest digest)
-            # only for base64 (native) payloads where the bytes are preserved
-            # exactly. JSON payloads get a fresh digest after materialization.
             import hashlib
             decoded_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
-            if has_b64_data and source_sha and decoded_sha != source_sha:
-                print(f"refused: evidence '{fname}' digest mismatch "
-                      f"(recorded {source_sha}, decoded {decoded_sha}); "
-                      f"the payload is corrupted or was modified after "
-                      f"export", file=sys.stderr)
-                return 3
             fpath.write_bytes(raw_bytes)
             meta["sha"] = decoded_sha
             meta["materialized"] = True
