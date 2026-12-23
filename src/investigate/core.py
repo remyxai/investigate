@@ -220,7 +220,10 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
     try:
         rel = str(path.resolve().relative_to(led.root.parent))
     except ValueError:
-        rel = path.name  # outside the investigation tree: fall back to basename
+        # Outside the investigation tree: record as an external reference
+        # rather than manufacturing a resolvable path that won't work
+        # after export. The sha is the portable identity.
+        rel = f"[external]/{path.name}"
     eid = led.entry_add("evidence", 0.0,
                         notes=json.dumps({"file": rel, "sha": sha,
                                           "source_sha": sha,
@@ -230,7 +233,15 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
     # One filename names one active evidence payload. Preserve old ledger rows
     # as history, but mark them superseded so export cannot attach today's file
     # contents to yesterday's digest.
+    #
+    # Supersession matching (D3 fix, corrected per review):
+    #   - Full relative paths match exactly (new-to-new).
+    #   - Basename fallback applies ONLY to legacy records that stored a bare
+    #     name (no "/" in the stored path) AND the basename is unambiguous
+    #     (at most one unsuperseded legacy record matches). Ambiguous legacy
+    #     matches are left alone with a warning rather than silently resolved.
     superseded = []
+    legacy_basename_candidates = []
     for prior in led.entries():
         if prior["id"] == eid or prior["kind"] != "evidence":
             continue
@@ -241,17 +252,30 @@ def ingest_evidence_rows(led: Ledger, path: Path, ev_type: str,
         if (prior.get("arm") or prior.get("decision") or
                 meta.get("superseded_by")):
             continue
-        # Match on the basename for backward compat (old records stored
-        # basename only); match on the full relative path for new records.
         prior_file = meta.get("file", "")
-        if prior_file != rel and os.path.basename(prior_file) != os.path.basename(rel):
-            continue
+        # Exact full-path match (new records with relative paths)
+        if prior_file == rel:
+            meta["superseded_by"] = eid
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(meta), prior["id"]))
+            superseded.append(prior["id"])
+        # Legacy basename fallback: prior stored a bare name, not a path
+        elif "/" not in prior_file and prior_file == os.path.basename(rel):
+            legacy_basename_candidates.append((prior["id"], meta))
+    # Resolve unambiguous legacy matches only
+    if len(legacy_basename_candidates) == 1:
+        pid, meta = legacy_basename_candidates[0]
         meta["superseded_by"] = eid
         led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                       (json.dumps(meta), prior["id"]))
-        superseded.append(prior["id"])
+                       (json.dumps(meta), pid))
+        superseded.append(pid)
+    elif len(legacy_basename_candidates) > 1:
+        import sys
+        print(f"warning: {len(legacy_basename_candidates)} legacy evidence "
+              f"records match basename '{os.path.basename(rel)}' — none "
+              f"superseded (ambiguous); resolve manually", file=sys.stderr)
     led.db.commit()
-    return {"entry": eid, "file": path.name, "sha": sha,
+    return {"entry": eid, "file": rel, "sha": sha,
             "superseded_entries": superseded}
 
 

@@ -385,20 +385,90 @@ def cmd_run(args) -> int:
     With --rung and --design, the execution satisfies the receipt-to-execution
     reconciliation requirements (PR #15 / D1 fix): a receipt citing this
     execution can ground the corresponding ladder rung.
+
+    Commitment validation: --rung requires a locked design (exploratory
+    work without a committed design stays unbound — it is preserved but
+    cannot ground a ladder rung). --design, when explicit, must name a
+    locked preregistration. When omitted, the active locked prereg is used
+    if one exists; otherwise the execution is recorded without a design
+    binding.
     """
     led = Ledger(find_root())
     pr = led.prereg_latest()
     active_ref = f"preregistration:{pr['id']}" if pr else None
-    if args.design is not None and active_ref is not None \
-            and args.design != active_ref:
-        print(f"refused: --design '{args.design}' is not the active "
-              f"committed design ({active_ref})", file=sys.stderr)
-        return 3
+    active_locked = pr is not None and pr.get("status") == "locked"
+
+    # D1 commitment validation: rung binding requires a committed design
+    if args.rung is not None:
+        if args.design is not None:
+            # explicit --design: must be the active LOCKED prereg
+            if not active_locked or args.design != active_ref:
+                print(f"refused: --rung {args.rung} requires a locked design; "
+                      f"{'no locked design exists' if not active_locked else f'{args.design!r} is not the active locked design ({active_ref})'} "
+                      f"— exploratory work is preserved unbound (omit --rung "
+                      f"to record without a rung binding)", file=sys.stderr)
+                return 3
+        elif not active_locked:
+            print(f"refused: --rung {args.rung} requires a locked design but "
+                  f"the latest preregistration is "
+                  f"{'not present' if pr is None else pr.get('status', 'unknown')} "
+                  f"— omit --rung to record an unbound exploratory execution",
+                  file=sys.stderr)
+            return 3
+    elif args.design is not None:
+        # explicit --design without --rung: must still name the active locked
+        if not active_locked or args.design != active_ref:
+            print(f"refused: --design '{args.design}' is not the active "
+                  f"locked design ({active_ref if active_locked else 'none locked'})",
+                  file=sys.stderr)
+            return 3
+
     import subprocess as sp
     import time as _t
     t0 = _t.time()
-    proc = sp.run(args.argv, cwd=str(find_root().parent), capture_output=True,
-                  text=True, timeout=args.timeout)
+    try:
+        proc = sp.run(args.argv, cwd=str(find_root().parent),
+                      capture_output=True, text=True, timeout=args.timeout)
+    except sp.TimeoutExpired as e:
+        wall = _t.time() - t0
+        # D4: record the failed attempt with measured expenditure
+        partial_out = (e.stdout or b"").decode("utf-8", "replace") \
+            if isinstance(e.stdout, bytes) else (e.stdout or "")
+        notes = {"actor": args.actor or "orchestrator",
+                 "argv": args.argv,
+                 "returncode": None,
+                 "timeout": True,
+                 "wall_seconds": round(wall, 3),
+                 "stdout_tail": partial_out[-400:]}
+        if args.rung is not None:
+            notes["ladder_rung"] = args.rung
+        design = args.design if args.design is not None \
+            else (active_ref if active_locked else None)
+        if design:
+            notes["governing_design"] = design
+        eid = led.entry_add("direct_execution", round(wall, 3),
+                            decision="", arm="",
+                            notes=json.dumps(notes))
+        _print_json({"record_type": "direct_execution", "entry": eid,
+                     "returncode": None, "timeout": True,
+                     "wall_seconds": round(wall, 3),
+                     "governing_design": design,
+                     "actor": args.actor or "orchestrator"})
+        print(f"TIMEOUT after {round(wall, 1)}s — execution recorded as "
+              f"a failed attempt (entry {eid})", file=sys.stderr)
+        return 124  # standard timeout exit code
+    except OSError as e:
+        wall = _t.time() - t0
+        notes = {"actor": args.actor or "orchestrator",
+                 "argv": args.argv, "returncode": None,
+                 "launch_error": str(e),
+                 "wall_seconds": round(wall, 3)}
+        eid = led.entry_add("direct_execution", round(wall, 3),
+                            decision="", arm="",
+                            notes=json.dumps(notes))
+        print(f"LAUNCH ERROR: {e} — execution attempt recorded (entry {eid})",
+              file=sys.stderr)
+        return 1
     wall = _t.time() - t0
     notes = {"actor": args.actor or "orchestrator",
              "argv": args.argv,
@@ -407,7 +477,10 @@ def cmd_run(args) -> int:
              "wall_seconds": round(wall, 3)}
     if args.rung is not None:
         notes["ladder_rung"] = args.rung
-    design = args.design if args.design is not None else active_ref
+    # Design binding: use explicit --design, else active locked prereg,
+    # else nothing (exploratory). Never auto-bind to a draft.
+    design = args.design if args.design is not None \
+        else (active_ref if active_locked else None)
     if design:
         notes["governing_design"] = design
     eid = led.entry_add("direct_execution", round(wall, 3),
