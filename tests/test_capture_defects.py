@@ -55,8 +55,9 @@ class TestD1CommitmentValidation:
         assert out.get("governing_design") is None
         assert out.get("ladder_rung") is None
 
-    def test_receipt_can_cite_direct_execution(self, tmp_path):
-        """Full D1 integration: run + receipt = grounded rung."""
+    def test_receipt_can_cite_direct_execution_and_ground_rung(self, tmp_path):
+        """Full D1 integration: run + receipt = grounded rung (verified
+        through context projection, not just receipt creation)."""
         ready(tmp_path)
         r = run("run", "--rung", "0", "--timeout", "5",
                 "echo", "probe", cwd=tmp_path)
@@ -67,12 +68,73 @@ class TestD1CommitmentValidation:
                  "--scope", "{}", "--rung", "0",
                  "--design", "preregistration:1",
                  "--execution-ref", f"direct_execution:{exec_out['entry']}",
+                 "--validity", "holds at this head",
                  cwd=tmp_path)
         assert r2.returncode == 0, r2.stderr
+        # the rung must actually be grounded in the context projection
+        ctx = json.loads(run("context", cwd=tmp_path).stdout)
+        assert not any(i["fidelity"] == 0 for i in ctx["not_executed"]), \
+            "rung 0 should be grounded (done) after run + receipt"
+
+    def test_unregistered_rung_refused(self, tmp_path):
+        """--rung must name a fidelity that exists in the locked ladder."""
+        ready(tmp_path)
+        r = run("run", "--rung", "99", "--timeout", "5",
+                "echo", "hello", cwd=tmp_path)
+        assert r.returncode == 3
+        assert "not registered" in r.stderr
 
 
 class TestD3PortableEvidence:
     """D3: portable paths, correct supersession, external artifacts."""
+
+    def test_duplicate_basenames_survive_projection(self, tmp_path):
+        """baseline/results.json and candidate/results.json must BOTH appear
+        in the projected context (not collapsed by basename)."""
+        ready(tmp_path)
+        for d in ("baseline", "candidate"):
+            p = tmp_path / d / "results.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"source": d}))
+            run("ingest", str(p), cwd=tmp_path)
+        ctx = json.loads(run("context", cwd=tmp_path).stdout)
+        evidence_files = [e["file"] for e in ctx["active_evidence"]]
+        assert any("baseline" in f for f in evidence_files), \
+            f"baseline evidence missing from projection: {evidence_files}"
+        assert any("candidate" in f for f in evidence_files), \
+            f"candidate evidence missing from projection: {evidence_files}"
+
+    def test_native_artifact_survives_export(self, tmp_path):
+        """A non-JSON file must round-trip through export without error."""
+        ready(tmp_path)
+        log = tmp_path / "build.log"
+        log.write_text("Step 1: compile\nStep 2: link\nDone.\n")
+        run("ingest", str(log), cwd=tmp_path)
+        r = run("export", cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        export_meta = json.loads(r.stdout)
+        bundle = json.loads(Path(export_meta["path"]).read_text())
+        log_ev = [e for e in bundle.get("evidence", [])
+                  if "build.log" in e.get("file", "")]
+        assert len(log_ev) == 1
+        assert log_ev[0]["embedded"] is True
+        assert log_ev[0]["encoding"] == "base64"
+
+    def test_external_artifact_exports_as_unavailable(self, tmp_path):
+        """An [external]/ artifact exports without pretending it's embedded."""
+        ready(tmp_path)
+        ev = Path("/tmp/external_export_test.json")
+        ev.write_text(json.dumps({"external": True}))
+        run("ingest", str(ev), cwd=tmp_path)
+        r = run("export", cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        export_meta = json.loads(r.stdout)
+        bundle = json.loads(Path(export_meta["path"]).read_text())
+        ext_ev = [e for e in bundle.get("evidence", [])
+                  if "[external]" in e.get("file", "")]
+        assert len(ext_ev) == 1
+        assert ext_ev[0]["embedded"] is False
+        assert ext_ev[0]["availability"] == "external_unavailable"
 
     def test_relative_path_stored(self, tmp_path):
         ready(tmp_path)
@@ -170,6 +232,20 @@ class TestD4CostAccounting:
         # wall_seconds, not wall_min
         assert "wall_seconds" in out
         assert out["wall_seconds"] < 5
+
+    def test_ledger_value_in_minutes_for_compat(self, tmp_path):
+        """The generic entry.value stays in minutes for backward compat;
+        precise wall_seconds lives in the notes metadata."""
+        ready(tmp_path)
+        r = run("run", "--timeout", "5", "echo", "fast", cwd=tmp_path)
+        out = json.loads(r.stdout)
+        led = Ledger(tmp_path / ".investigate")
+        entry = led.entry_get(out["entry"])
+        # value should be small (< 1 minute for a sub-second echo)
+        assert entry["value"] < 1.0, \
+            f"entry.value {entry['value']} looks like seconds, not minutes"
+        meta = json.loads(entry["notes"])
+        assert meta["wall_seconds"] < 5  # precise seconds in metadata
 
     def test_timeout_records_attempt(self, tmp_path):
         ready(tmp_path)

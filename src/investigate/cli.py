@@ -399,6 +399,7 @@ def cmd_run(args) -> int:
     active_locked = pr is not None and pr.get("status") == "locked"
 
     # D1 commitment validation: rung binding requires a committed design
+    # AND the rung must be a registered fidelity in that design's ladder
     if args.rung is not None:
         if args.design is not None:
             # explicit --design: must be the active LOCKED prereg
@@ -413,6 +414,22 @@ def cmd_run(args) -> int:
                   f"the latest preregistration is "
                   f"{'not present' if pr is None else pr.get('status', 'unknown')} "
                   f"— omit --rung to record an unbound exploratory execution",
+                  file=sys.stderr)
+            return 3
+        # Rung membership: the supplied rung must be registered in the
+        # locked design's experiment ladder (reuses the MCP evaluate
+        # validation semantics)
+        registered = set()
+        try:
+            ladder = json.loads(pr["doc"]).get("experiment_ladder") or []
+            registered = {step.get("fidelity") for step in ladder
+                          if isinstance(step, dict)}
+        except (json.JSONDecodeError, TypeError):
+            pass
+        if args.rung not in registered:
+            print(f"refused: rung {args.rung} is not registered in the "
+                  f"locked design's ladder ({sorted(r for r in registered if r is not None)}); "
+                  f"register the rung in the design or omit --rung",
                   file=sys.stderr)
             return 3
     elif args.design is not None:
@@ -446,7 +463,7 @@ def cmd_run(args) -> int:
             else (active_ref if active_locked else None)
         if design:
             notes["governing_design"] = design
-        eid = led.entry_add("direct_execution", round(wall, 3),
+        eid = led.entry_add("direct_execution", round(wall / 60, 4),
                             decision="", arm="",
                             notes=json.dumps(notes))
         _print_json({"record_type": "direct_execution", "entry": eid,
@@ -463,7 +480,7 @@ def cmd_run(args) -> int:
                  "argv": args.argv, "returncode": None,
                  "launch_error": str(e),
                  "wall_seconds": round(wall, 3)}
-        eid = led.entry_add("direct_execution", round(wall, 3),
+        eid = led.entry_add("direct_execution", round(wall / 60, 4),
                             decision="", arm="",
                             notes=json.dumps(notes))
         print(f"LAUNCH ERROR: {e} — execution attempt recorded (entry {eid})",
@@ -483,7 +500,7 @@ def cmd_run(args) -> int:
         else (active_ref if active_locked else None)
     if design:
         notes["governing_design"] = design
-    eid = led.entry_add("direct_execution", round(wall, 3),
+    eid = led.entry_add("direct_execution", round(wall / 60, 4),
                         decision="", arm="",
                         notes=json.dumps(notes))
     _print_json({"record_type": "direct_execution", "entry": eid,

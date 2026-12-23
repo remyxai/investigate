@@ -1064,6 +1064,16 @@ def gate_list(root=None) -> dict:
             "conditions": led.gate_all()}
 
 
+def _guess_content_type(fname: str) -> str:
+    """Best-effort content type for native (non-JSON) evidence artifacts."""
+    ext = os.path.splitext(fname)[1].lower()
+    return {".yaml": "text/yaml", ".yml": "text/yaml",
+            ".log": "text/plain", ".txt": "text/plain",
+            ".md": "text/markdown", ".csv": "text/csv",
+            ".xml": "text/xml", ".html": "text/html",
+            }.get(ext, "application/octet-stream")
+
+
 def export_bundle(out: Optional[Path] = None, root=None,
                   actor: Optional[str] = None) -> dict:
     """Export the investigation as a portable, digest-manifested bundle."""
@@ -1109,14 +1119,30 @@ def export_bundle(out: Optional[Path] = None, root=None,
                     # Active evidence must be both present and byte-identical to
                     # the ingested digest. Never attach changed contents to an old
                     # hash or emit a bundle that only claims to carry a payload.
+                    #
+                    # Evidence types handled:
+                    #   Local JSON  → verify digest, embed as parsed JSON
+                    #   Local native (log/YAML/text) → verify digest, embed as
+                    #     base64 (preserving original bytes)
+                    #   External ([external]/ prefix) → preserve registration,
+                    #     explicitly mark unavailable
+                    #   Missing local file → refuse (digest integrity broken)
                     fname = meta.get("file", "")
-                    if fname:
+                    if fname.startswith("[external]/"):
+                        # External artifact: registered but payload was never
+                        # local. The registration is evidence; the bytes are not.
+                        ev["embedded"] = False
+                        ev["availability"] = "external_unavailable"
+                    elif fname:
                         found = False
                         for search_dir in [root_p.parent,
                                            root_p.parent / "arms" / (e.get("arm") or "")]:
                             fpath = search_dir / fname
                             if not fpath.exists():
-                                continue
+                                # also try basename for legacy records
+                                fpath = search_dir / os.path.basename(fname)
+                                if not fpath.exists():
+                                    continue
                             found = True
                             try:
                                 raw = fpath.read_bytes()
@@ -1125,9 +1151,18 @@ def export_bundle(out: Optional[Path] = None, root=None,
                                     raise InvestigateError(
                                         f"export refused: evidence digest mismatch for {fname} "
                                         f"(recorded {meta['sha']}, actual {actual_sha}); re-ingest it", 3)
-                                ev["data"] = json.loads(raw)
-                                ev["embedded"] = True
-                            except (json.JSONDecodeError, OSError) as exc:
+                                # Try JSON first; fall back to base64 for native artifacts
+                                try:
+                                    ev["data"] = json.loads(raw)
+                                    ev["embedded"] = True
+                                    ev["encoding"] = "json"
+                                except json.JSONDecodeError:
+                                    import base64
+                                    ev["data_b64"] = base64.b64encode(raw).decode("ascii")
+                                    ev["embedded"] = True
+                                    ev["encoding"] = "base64"
+                                    ev["content_type"] = _guess_content_type(fname)
+                            except OSError as exc:
                                 raise InvestigateError(
                                     f"export refused: unreadable evidence {fname}: {exc}", 3)
                             break
