@@ -1,15 +1,18 @@
 # investigate
 
-**Turn engineering questions into evidence-backed decisions.**
+**Turn engineering questions into evidence-backed decisions — and a knowledge base that compounds.**
 
-Investigate is an open-source skill, local-first CLI, and MCP server that helps
-your coding agent systematically investigate engineering tradeoffs, run
-targeted experiments, and preserve what it learns. It works with any MCP
+Investigate is an open-source skill, local-first CLI, and MCP server that
+helps your coding agent systematically investigate engineering tradeoffs and
+run targeted experiments. Every investigation is captured as structured,
+reusable knowledge — what was tested, what was established, what remains
+uncertain, and why the decision was made — so the next developer or agent
+can build on it instead of rediscovering the answer. It works with any MCP
 agent.
 
 Use it when reading the code or generating a solution isn't enough to know
-what actually works. Every investigation leaves behind knowledge that future
-developers and agents can build on rather than having to rediscover.
+what actually works — or when the answer may already exist in work you have
+already done.
 
 ```bash
 /investigate Can we reduce CI runtime without losing regression coverage?
@@ -168,6 +171,33 @@ investigate share                 # local artifacts only; nothing uploads
 investigate share --publish-gist  # additionally upload a gist (unlisted,
                                   # not access-controlled)
 ```
+
+## Knowledge that outlives the investigation
+
+Findings do not stay trapped in one investigation. Record them explicitly,
+with the scope and provenance that make them safe to reuse:
+
+```bash
+investigate observe 3 --property sequential_coverage \
+  --conditions "cli suite, python 3.10" --instrument "pytest timing" \
+  --scope "this suite on this runner"
+investigate claim "Flock-based dispatch prevents duplicate work" \
+  --type mechanism --sources execution:2 --scope "single-writer workflows"
+investigate apply --claim claim:1 --decision d1 --applicability applicable \
+  --rationale "same reservation pattern" --influenced "chose flock over polling" \
+  --revalidation "any change to the dispatch path"
+investigate registry --query "which reservation pattern resolved this?"
+investigate export-lc --dest ./learning_contract/   # portable Learning Contract store
+investigate episodes --jsonl episodes.jsonl         # append-only learning record
+```
+
+Observations carry provenance and scope, claims cite their supporting
+evidence, and `apply` records that a prior finding influenced a decision —
+including what would warrant re-assessing it later. `registry` indexes
+exported stores so a new investigation can find relevant prior knowledge,
+and `export-lc` writes the record as a
+[Learning Contract](https://github.com/remyxai/learning-contract) store
+(install with `investigate-cli[lc]`).
 
 ## Why Investigate?
 
