@@ -1086,6 +1086,11 @@ def render_markdown(context: dict) -> str:
         lines.append("Read on demand: " + ", ".join(
             f"`{_md(ref)}`" for ref in context["read_on_demand"]
         ))
+    # Compiled prior knowledge (when the compiler has been invoked)
+    if context.get("prior_knowledge"):
+        from .compiler import render_compiled_markdown
+        lines.append(render_compiled_markdown(context["prior_knowledge"]).rstrip())
+
     lines += [
         "",
         "Resolve a stable reference with `investigate context --ref <ref>`. "

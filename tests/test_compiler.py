@@ -1,0 +1,178 @@
+"""Tests for the decision-oriented context compiler."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from investigate.compiler import compile_knowledge, render_compiled_markdown
+from investigate.registry import scan, index_store
+
+
+def _make_registry_with_garak_claims(tmp_path):
+    """Create a registry with claims mimicking the garak investigation."""
+    store = tmp_path / "garak_lc"
+    store.mkdir(parents=True)
+    # v1: statistical equivalence (superseded by v2)
+    # v2: reproducibility finding (the current version)
+    claims = [
+        {"record_type": "knowledge_claim",
+         "id": "lc_kc_inv_garak_11", "version": "1",
+         "investigation_id": "inv_garak",
+         "statement": "Vectorized binomial sampling gives the same bootstrap distribution, 282-14483x speedup",
+         "knowledge_type": "scoped_finding",
+         "category": "empirical",
+         "authority_class": "encoded_behavior",
+         "established_scope": "Linux x86_64, Python 3.10, NumPy 1.26.4, synthetic binary 20% hits",
+         "claim_scope": "vectorized binomial perf and distributional equivalence on binary outcomes",
+         "applicability_conditions": "binary {0,1} outcomes with the Se/Sp correction formula unchanged",
+         "exclusion_conditions": "non-binary outcomes; other hardware/NumPy versions",
+         "source_evidence_refs": ["lc_obs_inv_garak_10"],
+         "derivation_method": "investigation",
+         "adjudication_status": "unadjudicated",
+         "superseded_by": "lc_kc_inv_garak_12"},
+        {"record_type": "knowledge_claim",
+         "id": "lc_kc_inv_garak_12", "version": "2",
+         "investigation_id": "inv_garak",
+         "statement": "Vectorized binomial is bit-identical across re-seeded calls; existing impl is LESS reproducible",
+         "knowledge_type": "scoped_finding",
+         "category": "empirical",
+         "authority_class": "encoded_behavior",
+         "established_scope": "Linux x86_64, Python 3.10, NumPy 1.26.4, seed=42",
+         "claim_scope": "seeded reproducibility of vectorized binomial vs existing",
+         "applicability_conditions": "fixed seed, same Python/NumPy version",
+         "exclusion_conditions": "cross-version bit-identity unverified; re-baselining policy is a team decision",
+         "source_evidence_refs": ["lc_obs_inv_garak_10"],
+         "derivation_method": "investigation",
+         "adjudication_status": "unadjudicated",
+         "supersedes": "lc_kc_inv_garak_11"},
+    ]
+    (store / "knowledge_claims.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in claims) + "\n")
+    (store / "evidences.jsonl").write_text(json.dumps({
+        "record_type": "evidence", "id": "ev_inv_garak",
+        "investigation_id": "inv_garak", "kind": "design_document",
+        "ref": "sha256:test", "description": "garak bootstrap CI design",
+        "registered_by": "test", "registered_at": "2026-01-01T00:00:00Z"
+    }) + "\n")
+    (store / "evidence_validitys.jsonl").write_text(json.dumps({
+        "record_type": "evidence_validity", "id": "evv_1",
+        "evidence_ref": "lc_obs_inv_garak_10",
+        "applicable_versions": "preregistration:1",
+        "applicable_environments": "Linux, Python 3.10, NumPy 1.26.4",
+        "conditions": "applies at n=10000, k/n=0.2; KS power may differ at smaller n",
+        "known_since": "2026-12-24T00:00:00Z",
+        "invalidation_reason": "on different hardware/versions or non-synthetic data"
+    }) + "\n")
+    (store / "outcomes.jsonl").write_text(json.dumps({
+        "record_type": "outcome", "id": "out_garak",
+        "investigation_id": "inv_garak",
+        "empirical_result": "adopt vectorized binomial",
+        "epistemic_status": "established_within_conditions",
+        "engineering_disposition": "adopt",
+        "downstream_outcome": {"status": "not_yet"}, "basis": "measured"
+    }) + "\n")
+    return store
+
+
+class TestCompilerSelection:
+    def test_superseded_claims_filtered(self, tmp_path):
+        """v1 (superseded) should NOT appear; v2 should."""
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "bootstrap confidence interval binary outcomes",
+            "vectorized binomial optimization", reg)
+        ids = {c["claim_id"] for c in compiled}
+        assert "lc_kc_inv_garak_12" in ids, "v2 should be selected"
+        assert "lc_kc_inv_garak_11" not in ids, "v1 (superseded) should be filtered"
+
+    def test_compiled_preserves_qualifications(self, tmp_path):
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "bootstrap binary outcomes reproducibility",
+            "", reg)
+        v2 = next(c for c in compiled if c["claim_id"] == "lc_kc_inv_garak_12")
+        assert v2["applicability_conditions"] == "fixed seed, same Python/NumPy version"
+        assert "cross-version" in v2["exclusion_conditions"]
+        assert v2["established_scope"] is not None
+        assert v2["claim_scope"] is not None
+        assert v2["supersedes"] == "lc_kc_inv_garak_11"
+        assert v2["investigation_id"] == "inv_garak"
+
+    def test_evidence_validity_propagated(self, tmp_path):
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "bootstrap binary outcomes vectorized binomial reproducibility",
+            "", reg)
+        v2 = next(c for c in compiled if c["claim_id"] == "lc_kc_inv_garak_12")
+        assert len(v2.get("evidence_validity", [])) >= 1
+        ev = v2["evidence_validity"][0]
+        assert "n=10000" in ev["conditions"]
+        assert ev.get("invalidation_reason") is not None
+
+    def test_irrelevant_query_returns_empty(self, tmp_path):
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "image classification neural network training",
+            "", reg)
+        assert compiled == []
+
+    def test_unadjudicated_downranked(self, tmp_path):
+        """Unadjudicated claims score lower than adjudicated."""
+        store = tmp_path / "lc"
+        store.mkdir()
+        claims = [
+            {"record_type": "knowledge_claim", "id": "kc_adj",
+             "investigation_id": "inv_x", "version": "1",
+             "statement": "Bootstrap CI speedup confirmed by review",
+             "knowledge_type": "scoped_finding",
+             "source_evidence_refs": ["ev_x"],
+             "derivation_method": "investigation",
+             "applicability_conditions": "binary outcomes",
+             "exclusion_conditions": "none",
+             "adjudication_status": "adjudicated"},
+            {"record_type": "knowledge_claim", "id": "kc_unadj",
+             "investigation_id": "inv_x", "version": "1",
+             "statement": "Bootstrap CI speedup observed but unreviewed",
+             "knowledge_type": "scoped_finding",
+             "source_evidence_refs": ["ev_x"],
+             "derivation_method": "investigation",
+             "applicability_conditions": "binary outcomes",
+             "exclusion_conditions": "none",
+             "adjudication_status": "unadjudicated"},
+        ]
+        (store / "knowledge_claims.jsonl").write_text(
+            "\n".join(json.dumps(c) for c in claims) + "\n")
+        (store / "evidences.jsonl").write_text(json.dumps({
+            "record_type": "evidence", "id": "ev_x",
+            "investigation_id": "inv_x", "kind": "dataset",
+            "ref": "sha256:x", "description": "d",
+            "registered_by": "t", "registered_at": "2026-01-01T00:00:00Z"
+        }) + "\n")
+        reg = scan([tmp_path])
+        compiled = compile_knowledge("bootstrap CI speedup binary", "", reg)
+        assert len(compiled) == 2
+        assert compiled[0]["claim_id"] == "kc_adj"  # adjudicated first
+
+
+class TestCompilerRendering:
+    def test_markdown_includes_all_qualifications(self, tmp_path):
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "bootstrap binary outcomes reproducibility", "", reg)
+        md = render_compiled_markdown(compiled)
+        assert "Applies when:" in md
+        assert "Does NOT apply:" in md
+        assert "Evidence validity:" in md
+        assert "Revalidate when:" in md
+        assert "supersedes" in md.lower()
+        assert "candidate retrieval" not in md  # this is compiled, not raw retrieval
+
+    def test_empty_compilation_returns_empty(self):
+        md = render_compiled_markdown([])
+        assert md == ""
