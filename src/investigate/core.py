@@ -1870,14 +1870,19 @@ def record_claim(statement: str, knowledge_type: str,
             meta["authority_ref"] = authority_ref
         if supersedes is not None:
             meta["supersedes"] = supersedes
-        # Record the new claim FIRST, then update the prior atomically
-        eid = led.entry_add("knowledge_claim", 0.0, notes=json.dumps(meta))
-        if supersedes is not None:
-            prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
-            prior_meta["superseded_by"] = eid
-            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                           (json.dumps(prior_meta), supersedes))
-            led.db.commit()
+        # Atomic revision: insert and supersession update in a single
+        # transaction. If either fails, neither takes effect.
+        with led.db:
+            cur = led.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "knowledge_claim", 0.0, json.dumps(meta), utc_now()))
+            eid = cur.lastrowid
+            if supersedes is not None:
+                prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
+                prior_meta["superseded_by"] = eid
+                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                               (json.dumps(prior_meta), supersedes))
         return {"record_type": "knowledge_claim", "entry": eid,
                 "version": version, **{k: v for k, v in meta.items()
                                        if k != "version"}}

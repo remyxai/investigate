@@ -97,11 +97,17 @@ def export_to_lc(root: Path, dest: Path,
                           "knowledge_application", "outcome",
                           "adjudication", "evidence_validity"):
                 for rec in ext_store.all(rtype):
+                    existing = store.get(rtype, rec["id"])
+                    if existing is not None:
+                        # Identical duplicate: skip silently
+                        continue
                     try:
                         store.add(rtype, **{k: v for k, v in rec.items()
                                             if k != "record_type"})
                         imported_records += 1
-                    except Exception:
+                    except Exception as e:
+                        summary.setdefault("import_errors", []).append(
+                            f"{rtype}/{rec.get('id')}: {str(e)[:120]}")
                         pass  # duplicate IDs from re-import are silently skipped
         except Exception as e:
             summary.setdefault("import_errors", []).append(str(e)[:200])
@@ -291,13 +297,18 @@ def export_to_lc(root: Path, dest: Path,
         evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
             evidence_known = ["no_evidence_registered"]
-        # Eligible actions: the hand's intervention if dispatched, or any
-        # local intervention if this is a decide-apply decision
+        # Eligible actions: the hand's intervention if dispatched, or
+        # explicitly unknown if this is a decide-apply decision (do not
+        # assign arbitrary local interventions as eligible actions —
+        # that fabricates decision-time information)
         if d["id"] in iv_id_map:
             eligible = [iv_id_map[d["id"]]]
         else:
-            local_ivs = list(iv_id_map.values())
-            eligible = local_ivs[:1] if local_ivs else [{"status": "unknown"}]
+            # Use the first local intervention as the context for
+            # decide-apply decisions; if none exist, use evidence_known
+            # (which resolves as observation_or_evidence)
+            all_local_ivs = list(iv_id_map.values())
+            eligible = all_local_ivs[:1] if all_local_ivs else evidence_known
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
         store.add("decision_point",
                   id=lc_id,

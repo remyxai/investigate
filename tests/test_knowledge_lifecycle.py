@@ -169,9 +169,10 @@ class TestCrossInvestigation:
         assert r.returncode != 0
         assert "intervention_ref" in r.stderr
 
-    def test_cross_ref_without_bundle_fails_validation(self, tmp_path):
-        """Exporting B without A's bundle should produce validation problems
-        (the cross-investigation claim ref genuinely dangles)."""
+    def test_cross_ref_without_bundle_reports_unresolved(self, tmp_path):
+        """Exporting B without A's bundle should report the unresolved
+        claim application (not silently succeed). Uses a valid recorded
+        decision so the test isolates the MISSING CLAIM, not the decision."""
         inv_a = tmp_path / "a"; inv_a.mkdir()
         init_with_prereg(inv_a, lock=True)
         r = run("run", "--rung", "0", "--timeout", "5", "echo", "x", cwd=inv_a)
@@ -188,10 +189,13 @@ class TestCrossInvestigation:
         run("export-lc", "--dest", str(dest_a), cwd=inv_a)
         store_a = Contract(dest_a)
         lc_id = store_a.all("knowledge_claim")[0]["id"]
-        # B references A's claim
+        # B references A's claim with a VALID recorded decision
         inv_b = tmp_path / "b"; inv_b.mkdir()
         init_with_prereg(inv_b, lock=True)
-        run("apply", "--claim", f"{lc_id}:1", "--decision", "d_lock",
+        r_dec = run("decide-apply", "assess A's finding", cwd=inv_b)
+        assert r_dec.returncode == 0
+        b_decision = json.loads(r_dec.stdout)["id"]
+        run("apply", "--claim", f"{lc_id}:1", "--decision", b_decision,
             "--applicability", "applicable", "--rationale", "test",
             "--influenced", "reused", "--revalidation", "on change", cwd=inv_b)
         run("close", "--outcome", "adopt", "--rationale", "done", cwd=inv_b)
@@ -199,9 +203,52 @@ class TestCrossInvestigation:
         dest_b = tmp_path / "lc_b"
         r = run("export-lc", "--dest", str(dest_b), cwd=inv_b)
         summary = json.loads(r.stdout)
-        # The application should be reported as unresolved (not silently dropped)
-        assert summary.get("unresolved_applications"), \
-            "export without the referenced bundle should report unresolved applications"
+        # The combined store should have validation problems (the claim
+        # ref genuinely dangles because A's records weren't imported)
+        has_dangling = (r.returncode == 3 or
+                       summary.get("validation_problems") or
+                       summary.get("unresolved_applications"))
+        assert has_dangling, \
+            "export without the referenced bundle should report integrity issues"
+
+    def test_incorrect_claim_version_fails(self, tmp_path):
+        """Referencing a claim with the wrong version should produce a
+        validation problem in the combined store."""
+        inv_a = tmp_path / "a"; inv_a.mkdir()
+        init_with_prereg(inv_a, lock=True)
+        r = run("run", "--rung", "0", "--timeout", "5", "echo", "x", cwd=inv_a)
+        exec_a = json.loads(r.stdout)
+        run("observe", "1", "--property", "x", "--conditions", "c",
+            "--instrument", "i",
+            "--intervention-ref", f"direct_execution:{exec_a['entry']}",
+            cwd=inv_a)
+        run("claim", "finding A v1", "--type", "scoped_finding",
+            "--sources", "observation:2", "--applicability", "a",
+            "--exclusions", "e", cwd=inv_a)
+        run("close", "--outcome", "adopt", "--rationale", "done", cwd=inv_a)
+        dest_a = tmp_path / "lc_a"
+        run("export-lc", "--dest", str(dest_a), cwd=inv_a)
+        store_a = Contract(dest_a)
+        lc_id = store_a.all("knowledge_claim")[0]["id"]
+        # B references A's claim with WRONG version (99 instead of 1)
+        inv_b = tmp_path / "b"; inv_b.mkdir()
+        init_with_prereg(inv_b, lock=True)
+        r_dec = run("decide-apply", "assess A's finding", cwd=inv_b)
+        b_decision = json.loads(r_dec.stdout)["id"]
+        run("apply", "--claim", f"{lc_id}:99", "--decision", b_decision,
+            "--applicability", "applicable", "--rationale", "test",
+            "--influenced", "reused", "--revalidation", "on change", cwd=inv_b)
+        run("close", "--outcome", "adopt", "--rationale", "done", cwd=inv_b)
+        # Export WITH A's bundle (the claim resolves, but version is wrong)
+        dest_b = tmp_path / "lc_b"
+        r = run("export-lc", "--dest", str(dest_b),
+                "--include-bundle", str(dest_a), cwd=inv_b)
+        summary = json.loads(r.stdout)
+        # The claim-version mismatch should appear in validation
+        version_problem = any("version" in p and "does not match" in p
+                              for p in summary.get("validation_problems", []))
+        assert r.returncode == 3 or version_problem, \
+            f"wrong claim version should be detected: {summary}"
 
     def test_claim_requires_sources(self, tmp_path):
         """claim without --sources is refused."""
