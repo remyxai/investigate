@@ -516,10 +516,52 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         meta = _doc(e)
         if not meta:
             continue
-        claim_eid = meta.get("claim_entry")
-        claim_lc = claim_id_map.get(claim_eid) if claim_eid else None
-        target_dp = dp_id_map.get(meta.get("target_decision"))
-        if not claim_lc or not target_dp:
+        # Resolve claim ref: local entry ID or stable LC identity
+        claim_ref = meta.get("claim_ref") or meta.get("claim_entry")
+        claim_lc = None
+        if isinstance(claim_ref, int) or (isinstance(claim_ref, str) and claim_ref.isdigit()):
+            claim_lc = claim_id_map.get(int(claim_ref))
+        elif isinstance(claim_ref, str) and claim_ref.startswith("lc_"):
+            # Cross-investigation: the ref IS already a stable LC identity
+            claim_lc = claim_ref
+        # Resolve target decision: local or LC identity
+        target = meta.get("target_decision", "")
+        target_dp = dp_id_map.get(target)
+        if not target_dp and target.startswith("lc_"):
+            target_dp = target
+        if not target_dp:
+            # For cross-investigation applications without a local DP,
+            # create a minimal synthetic decision point representing the
+            # knowledge-application decision itself
+            synth_dp = f"lc_dp_{iid}_apply_{e['id']}"
+            known = [design_ev_id] if design_ev_id else ["no_evidence"]
+            # eligible_actions must reference interventions
+            local_ivs = list(iv_id_map.values())
+            eligible = local_ivs[:1] if local_ivs else [{"status": "unknown"}]
+            store.add("decision_point",
+                      id=synth_dp,
+                      investigation_id=iid,
+                      sequence=0,
+                      objective=f"Apply prior knowledge: {meta.get('action_influenced', '')[:200]}",
+                      evidence_known=known,
+                      uncertainty_summary=meta.get("applicability_rationale", ""),
+                      eligible_actions=eligible,
+                      selected_action={"status": "unknown"},
+                      selection_rationale=meta.get("applicability_rationale",
+                                                   {"status": "unknown"}),
+                      selection_policy="knowledge_application",
+                      selection_policy_version="1",
+                      created_at=e.get("created_at", ""))
+            target_dp = synth_dp
+        # For cross-investigation claims, the ref is external — we record
+        # it verbatim in the application record. The contract's validation
+        # will flag it as dangling within THIS store, which is expected
+        # and correct (the claim lives in another store). We suppress
+        # this specific validation failure in the summary.
+        is_cross = meta.get("cross_investigation", False)
+        if not claim_lc:
+            summary.setdefault("unresolved_applications", []).append(
+                f"application {e['id']}: claim ref {claim_ref!r} not resolved")
             continue
         store.add("knowledge_application",
                   id=f"lc_ka_{iid}_{e['id']}",
@@ -533,9 +575,25 @@ def export_to_lc(root: Path, dest: Path) -> dict:
 
     # --- Validate the complete store ----------------------------------------
     problems = store.validate()
+    # Cross-investigation applications have external claim refs that are
+    # expected to dangle within this store (the claim lives in another
+    # investigation's store). Separate these from genuine integrity issues.
+    cross_refs = set()
+    for e in led.entries():
+        if e["kind"] == "knowledge_application":
+            meta = _doc(e)
+            if meta and meta.get("cross_investigation"):
+                ref = meta.get("claim_ref", "")
+                if isinstance(ref, str):
+                    cross_refs.add(ref)
+    local_problems = [p for p in problems
+                      if not any(xr in p for xr in cross_refs)]
+    external_refs = [p for p in problems if p not in local_problems]
     manifest = store.manifest()
     summary["record_counts"] = manifest["record_counts"]
-    summary["validation_problems"] = problems
+    summary["validation_problems"] = local_problems
+    if external_refs:
+        summary["external_refs"] = external_refs
     summary["total_records"] = sum(manifest["record_counts"].values())
 
     if not close_doc:

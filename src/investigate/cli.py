@@ -1033,17 +1033,26 @@ def cmd_claim(args) -> int:
 
 
 def cmd_apply(args) -> int:
-    """Record which prior finding influenced a decision."""
-    claim_parts = args.claim.split(":")
-    try:
-        claim_entry = int(claim_parts[0])
-        claim_version = int(claim_parts[1]) if len(claim_parts) > 1 else 1
-    except (ValueError, IndexError):
-        print(f"--claim must be ENTRY_ID or ENTRY_ID:VERSION", file=sys.stderr)
-        return 2
+    """Record which prior finding influenced a decision.
+
+    --claim accepts either a local entry ID (11 or 11:1) or a stable LC
+    identity from another investigation (lc_kc_inv_abc_11:1) for
+    cross-investigation knowledge application."""
+    # Parse claim ref: either "ENTRY_ID:VERSION" or "LC_ID:VERSION"
+    claim_ref = args.claim
+    claim_version = 1
+    if ":" in claim_ref:
+        parts = claim_ref.rsplit(":", 1)
+        try:
+            claim_version = int(parts[1])
+            claim_ref = parts[0]
+        except ValueError:
+            # the last segment isn't a version number — treat the whole
+            # string as the ref with default version
+            pass
     try:
         out = K.record_application(
-            claim_entry=claim_entry,
+            claim_ref=claim_ref,
             claim_version=claim_version,
             target_decision=args.decision,
             applicability=args.applicability,

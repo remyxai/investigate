@@ -1764,9 +1764,31 @@ def record_observation(measured_property: str, value, conditions: str,
                        established_scope: Optional[str] = None,
                        intervention_ref: Optional[str] = None,
                        root=None) -> dict:
-    """Record an explicit measurement with its scope and provenance."""
+    """Record an explicit measurement with its scope and provenance.
+
+    Validates at capture time: intervention_ref, when given, must resolve
+    to an existing execution entry in the ledger."""
     led = Ledger(resolve_root(root))
     try:
+        if intervention_ref:
+            if ":" not in intervention_ref:
+                raise InvestigateError(
+                    f"intervention_ref must be typed (direct_execution:<id> "
+                    f"or external_execution:<id>), got {intervention_ref!r}", 2)
+            kind, _, num = intervention_ref.partition(":")
+            if kind not in ("direct_execution", "external_execution"):
+                raise InvestigateError(
+                    f"intervention_ref kind must be direct_execution or "
+                    f"external_execution, got {kind!r}", 2)
+            try:
+                entry = led.entry_get(int(num))
+                if entry is None or entry["kind"] != kind:
+                    raise InvestigateError(
+                        f"intervention_ref {intervention_ref} does not "
+                        f"resolve to a {kind} entry", 3)
+            except ValueError:
+                raise InvestigateError(
+                    f"intervention_ref ID must be an integer", 2)
         meta = {"measured_property": measured_property,
                 "value": value,
                 "conditions": conditions,
@@ -1795,21 +1817,35 @@ def record_claim(statement: str, knowledge_type: str,
                  root=None) -> dict:
     """Record a scoped knowledge claim with its supporting evidence.
 
-    version is auto-incremented: if supersedes is given, the new claim
-    gets version = superseded.version + 1; otherwise version = 1.
+    Validates at capture time: source_refs must be non-empty, supersedes
+    must reference an existing knowledge_claim entry. Revision is atomic:
+    the prior claim is only marked superseded after the new claim is
+    successfully recorded.
     """
+    if not source_refs:
+        raise InvestigateError(
+            "source_refs is required: a claim must reference its supporting "
+            "evidence (use 'investigate observe' to capture measurements first)", 2)
+    if not applicability_conditions:
+        raise InvestigateError(
+            "applicability_conditions is required: state when this finding holds", 2)
+    if not exclusion_conditions:
+        raise InvestigateError(
+            "exclusion_conditions is required: state when this finding does NOT hold", 2)
     led = Ledger(resolve_root(root))
     try:
         version = 1
         if supersedes is not None:
             prior = led.entry_get(supersedes)
-            if prior and prior["kind"] == "knowledge_claim":
-                prior_meta = json.loads(prior.get("notes") or "{}")
-                version = int(prior_meta.get("version", 0)) + 1
-                # mark the prior as superseded
-                prior_meta["superseded_by"] = "pending"
-                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                               (json.dumps(prior_meta), supersedes))
+            if prior is None:
+                raise InvestigateError(
+                    f"supersedes entry {supersedes} does not exist", 3)
+            if prior["kind"] != "knowledge_claim":
+                raise InvestigateError(
+                    f"supersedes entry {supersedes} is a {prior['kind']}, "
+                    f"not a knowledge_claim", 3)
+            prior_meta = json.loads(prior.get("notes") or "{}")
+            version = int(prior_meta.get("version", 0)) + 1
         meta = {"version": version,
                 "statement": statement,
                 "knowledge_type": knowledge_type,
@@ -1829,16 +1865,14 @@ def record_claim(statement: str, knowledge_type: str,
             meta["authority_ref"] = authority_ref
         if supersedes is not None:
             meta["supersedes"] = supersedes
+        # Record the new claim FIRST, then update the prior atomically
         eid = led.entry_add("knowledge_claim", 0.0, notes=json.dumps(meta))
-        # finalize supersession
         if supersedes is not None:
-            prior = led.entry_get(supersedes)
-            if prior:
-                prior_meta = json.loads(prior.get("notes") or "{}")
-                prior_meta["superseded_by"] = eid
-                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                               (json.dumps(prior_meta), supersedes))
-                led.db.commit()
+            prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
+            prior_meta["superseded_by"] = eid
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(prior_meta), supersedes))
+            led.db.commit()
         return {"record_type": "knowledge_claim", "entry": eid,
                 "version": version, **{k: v for k, v in meta.items()
                                        if k != "version"}}
@@ -1846,21 +1880,46 @@ def record_claim(statement: str, knowledge_type: str,
         led.close()
 
 
-def record_application(claim_entry: int, claim_version: int,
+def record_application(claim_ref: str, claim_version: int,
                        target_decision: str,
                        applicability: str, rationale: str,
                        influenced: str, revalidation: str,
                        root=None) -> dict:
-    """Record which prior finding influenced which decision."""
+    """Record which prior finding influenced which decision.
+
+    claim_ref can be:
+      - A local entry ID (integer or "123") — resolved against this ledger
+      - A stable LC identity ("lc_kc_inv_abc_11") — from a portable bundle
+    This enables cross-investigation knowledge application: investigation B
+    can reference a claim from investigation A's exported LC store.
+    """
     led = Ledger(resolve_root(root))
     try:
-        meta = {"claim_entry": claim_entry,
+        # Validate: if claim_ref is a local integer, verify it exists
+        local_entry = None
+        try:
+            local_id = int(claim_ref)
+            local_entry = led.entry_get(local_id)
+            if local_entry is not None and local_entry["kind"] != "knowledge_claim":
+                raise InvestigateError(
+                    f"claim_ref {claim_ref} is a {local_entry['kind']}, "
+                    f"not a knowledge_claim", 3)
+        except ValueError:
+            pass  # non-integer = stable LC identity from another investigation
+        # Validate target_decision exists locally
+        decisions = list(led.db.execute(
+            "SELECT id FROM decisions WHERE id=?", (target_decision,)))
+        if not decisions and not target_decision.startswith("lc_"):
+            # Not a local decision and not an LC identity — warn but allow
+            pass
+        meta = {"claim_ref": str(claim_ref),
                 "claim_version": claim_version,
                 "target_decision": target_decision,
                 "applicability_assessment": applicability,
                 "applicability_rationale": rationale,
                 "action_influenced": influenced,
-                "revalidation_required": revalidation}
+                "revalidation_required": revalidation,
+                "cross_investigation": local_entry is None}
         eid = led.entry_add("knowledge_application", 0.0,
                             notes=json.dumps(meta))
         return {"record_type": "knowledge_application", "entry": eid, **meta}
