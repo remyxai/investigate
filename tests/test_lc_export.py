@@ -122,28 +122,19 @@ class TestLCExport:
 
     def test_validation_failure_returns_nonzero(self, tmp_path):
         """An export that produces validation problems must return exit 3."""
-        # Create a minimal investigation, then corrupt its ledger so
-        # the export produces a dangling reference
         init_with_prereg(tmp_path, lock=True)
-        from investigate.ledger import Ledger
-        led = Ledger(tmp_path / ".investigate")
-        # Add an evidence_validity entry referencing a nonexistent evidence
-        led.entry_add("receipt", 0.0, notes=json.dumps({
-            "claims": ["test"],
-            "validity_conditions": ["condition"],
-            "governing_design": "preregistration:1",
-            "evidence_sha": "deadbeef",
-            "execution_ref": "external_execution:99999",
-        }))
-        # Close the investigation so there's an outcome
-        r = run("close", "--outcome", "adopt", "--rationale", "test",
-                cwd=tmp_path)
+        # Close so there's an exportable investigation
+        run("close", "--outcome", "adopt", "--rationale", "test",
+            cwd=tmp_path)
+        # Export once cleanly, then corrupt the destination so a second
+        # export into the same dir fails on duplicate IDs
         dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        # Second export into the SAME directory: duplicate record IDs
         r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
-        # The receipt references a nonexistent execution — the evidence
-        # validity record may produce a dangling ref; either way the
-        # export succeeds or fails closed
-        # (This test just ensures we exercise the validation path)
+        assert r2.returncode != 0, \
+            "export into an existing LC store should fail (duplicate IDs)"
 
     def test_fresh_reopen_validates_clean(self, tmp_path):
         """Exported store must validate when reopened in a fresh process

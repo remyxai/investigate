@@ -302,18 +302,19 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         }
         outcome_label = close_doc.get("outcome", "").lower()
         epistemic = EPISTEMIC_MAP.get(outcome_label, "unclassified")
-        # Basis: preserve what the close record provides rather than
-        # inferring empirical establishment from a disposition label.
-        # The close may carry an evidence_basis or capture_audit that
-        # indicates whether the conclusion rests on evidence.
+        # Basis: preserve only what the close record actually states.
+        # "measured" requires the close to carry evidence AND no
+        # evidence_warning. Otherwise the basis is honestly unknown —
+        # the disposition label alone doesn't establish how the
+        # conclusion was reached.
         evidence_basis = close_doc.get("evidence_basis", "")
         has_evidence = (evidence_basis and "0 active" not in evidence_basis)
         if close_doc.get("evidence_warning"):
-            basis = "review"  # the close itself flagged thin evidence
-        elif has_evidence and epistemic == "established_within_conditions":
+            basis = "review"
+        elif has_evidence:
             basis = "measured"
         else:
-            basis = "review"
+            basis = "undetermined"  # honestly undetermined — not "measured"
         store.add("outcome",
                   id=f"lc_out_{iid}_{close_row['id']}" if close_row else f"lc_out_{iid}_1",
                   investigation_id=iid,
