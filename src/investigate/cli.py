@@ -1194,16 +1194,18 @@ def cmd_registry(args) -> int:
 
 
 def _default_registry_dirs() -> list:
-    """Default directories to scan for LC stores."""
+    """Default directories to scan for LC stores.
+
+    Only the current investigation's parent directory is scanned by
+    default — NOT arbitrary sibling or home directories. Broader scans
+    require explicit --scan-dir authorization.
+    """
     dirs = []
     try:
         root = find_root()
-        dirs.append(root.parent.parent)  # sibling investigations
+        dirs.append(root.parent)  # the investigation's own directory
     except SystemExit:
         dirs.append(Path.cwd())
-    home_investigate = Path.home() / ".investigate"
-    if home_investigate.is_dir():
-        dirs.append(home_investigate)
     return dirs
 
 

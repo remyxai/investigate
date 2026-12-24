@@ -32,10 +32,20 @@ def _is_lc_store(directory: Path) -> bool:
 
 
 def _load_records(directory: Path, rtype: str) -> list[dict]:
-    """Load all records of a type from an LC store."""
+    """Load all records of a type from an LC store.
+
+    Rejects symlinked record files that escape the store directory."""
     path = directory / f"{rtype}s.jsonl"
     if not path.exists():
         return []
+    # Reject symlinks pointing outside the store
+    if path.is_symlink():
+        try:
+            resolved = path.resolve()
+            if not resolved.is_relative_to(directory.resolve()):
+                return []  # symlink escape
+        except (ValueError, OSError):
+            return []
     records = []
     for line in path.read_text().splitlines():
         line = line.strip()
@@ -58,18 +68,46 @@ def _safe_path(path: Path, authorized_roots: list[Path]) -> bool:
     return False
 
 
+def _derive_investigation_id(rec: dict) -> str:
+    """Derive the investigation_id from a record.
+
+    Priority: (1) explicit investigation_id field, (2) parsed from the
+    record's own id (lc_*_<inv_id>_<entry>), (3) 'unknown'.
+    This handles records that don't carry investigation_id (e.g.
+    knowledge_claim, evidence_validity in actual exports).
+    """
+    iid = rec.get("investigation_id")
+    if iid and iid != "unknown":
+        return iid
+    # Parse from record ID: lc_<type>_<inv_id>_<entry_id>
+    rec_id = rec.get("id", "")
+    if isinstance(rec_id, str) and rec_id.startswith("lc_"):
+        parts = rec_id.split("_")
+        # Pattern: lc_<type>_inv_<hex>_<entry>
+        # Find the 'inv_' segment
+        for i, p in enumerate(parts):
+            if p == "inv" and i + 1 < len(parts):
+                # inv_<hex> is the investigation id
+                return f"inv_{parts[i+1]}"
+    return "unknown"
+
+
 def index_store(store_path: Path) -> list[dict]:
     """Build index entries for a single LC store.
 
     A combined store (containing records from multiple investigations)
     produces one entry PER originating investigation, not one entry
-    for the whole store. This prevents misattribution of knowledge.
+    for the whole store. Investigation ownership is derived from
+    explicit fields or from the record ID pattern (which embeds the
+    investigation_id in actual exports).
     """
     # Group all records by their investigation_id
     by_investigation: dict[str, dict] = {}
+    # Also collect evidence_validity records separately for association
+    ev_validity_records = _load_records(store_path, "evidence_validity")
     for rtype in LC_RECORD_TYPES:
         for rec in _load_records(store_path, rtype):
-            iid = rec.get("investigation_id", "unknown")
+            iid = _derive_investigation_id(rec)
             if iid not in by_investigation:
                 by_investigation[iid] = {"claims": [], "has_outcome": False,
                                          "has_claims": False, "has_interventions": False,
@@ -103,6 +141,26 @@ def index_store(store_path: Path) -> list[dict]:
                     "superseded_by": rec.get("superseded_by"),
                 }
                 inv["claims"].append(claim_entry)
+
+    # Associate evidence_validity conditions with their source evidence,
+    # then with claims that reference that evidence
+    ev_validity_by_ref = {}
+    for evv in ev_validity_records:
+        ref = evv.get("evidence_ref")
+        if ref:
+            ev_validity_by_ref.setdefault(ref, []).append({
+                "conditions": evv.get("conditions"),
+                "applicable_versions": evv.get("applicable_versions"),
+                "invalidation_reason": evv.get("invalidation_reason"),
+            })
+    for _iid, inv in by_investigation.items():
+        for claim in inv["claims"]:
+            validity = []
+            for src_ref in claim.get("source_evidence_refs", []):
+                for v in ev_validity_by_ref.get(src_ref, []):
+                    validity.append(v)
+            if validity:
+                claim["evidence_validity"] = validity
 
     # Build entries — one per originating investigation
     entries = []

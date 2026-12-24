@@ -230,3 +230,61 @@ class TestCLI:
         assert r.returncode == 0
         out = json.loads(r.stdout)
         assert len(out["results"]) >= 1
+
+
+class TestActualExport:
+    """Test against stores produced by investigate export-lc, not hand-
+    authored fixtures. This is the interoperability acceptance test."""
+
+    def test_actual_export_discoverable(self, tmp_path):
+        """An investigation exported via export-lc must be discoverable
+        by the registry with its claims and qualifications intact."""
+        # Create and export a real investigation
+        inv = tmp_path / "inv"
+        inv.mkdir()
+        init_with_prereg(inv, lock=True)
+        r = run("run", "--rung", "0", "--timeout", "5", "echo", "test",
+                cwd=inv)
+        assert r.returncode == 0
+        exec_out = json.loads(r.stdout)
+        run("observe", "0.87", "--property", "coverage",
+            "--conditions", "seed=42", "--instrument", "pytest",
+            "--scope", "single seed, 150 points",
+            "--intervention-ref", f"direct_execution:{exec_out['entry']}",
+            cwd=inv)
+        obs = json.loads(run("observe", "0.87", "--property", "coverage2",
+            "--conditions", "seed=42", "--instrument", "pytest",
+            "--scope", "single seed",
+            "--intervention-ref", f"direct_execution:{exec_out['entry']}",
+            cwd=inv).stdout)
+        run("claim", "Coverage is 87% on seed 42",
+            "--type", "scoped_finding", "--category", "empirical",
+            "--sources", f"observation:{obs['entry']}",
+            "--scope", "single seed, 150 points",
+            "--claim-scope", "coverage under this config",
+            "--applicability", "binary outcomes, Se=0.95",
+            "--exclusions", "other seeds; other hardware",
+            cwd=inv)
+        run("close", "--outcome", "adopt", "--rationale", "finding established",
+            cwd=inv)
+        dest = tmp_path / "lc"
+        r = run("export-lc", "--dest", str(dest), "--no-auto-discover", cwd=inv)
+        assert r.returncode == 0, r.stderr
+        # Now scan the export with the registry
+        from investigate.registry import scan, find_relevant, index_store
+        entries = index_store(dest)
+        assert len(entries) >= 1, f"no entries found in actual export: {dest}"
+        # The investigation_id should be derived correctly
+        inv_entry = entries[0]
+        assert inv_entry["investigation_id"] != "unknown", \
+            f"investigation_id not derived: {inv_entry}"
+        # Claims should be present with qualifications
+        assert len(inv_entry["claims"]) >= 1
+        c = inv_entry["claims"][0]
+        assert "Coverage" in c["statement"]
+        assert c.get("established_scope") == "single seed, 150 points"
+        assert c.get("claim_scope") == "coverage under this config"
+        assert c.get("exclusion_conditions") == "other seeds; other hardware"
+        # Relevance search should find it
+        results = find_relevant("coverage bootstrap binary", [inv_entry])
+        assert len(results) >= 1
