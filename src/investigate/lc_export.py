@@ -157,11 +157,11 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   registered_at=e.get("created_at", ""))
 
     # --- Interventions: hands -----------------------------------------------
-    # Historical design binding: each hand was dispatched under the design
-    # that was locked at the time, NOT necessarily the latest. The
-    # dispatch_started entry carries the governing design; fall back to the
-    # design locked at or before the hand's timestamp.
-    iv_id_map = {}  # investigate decision id -> LC intervention id
+    # Historical design binding: prefer the RECORDED binding (from the
+    # dispatch_started entry's notes) over timestamp inference. The
+    # dispatch_started marker carries the governing design that was
+    # active when the dispatch was initiated.
+    iv_id_map = {}
     for hand in led.db.execute("SELECT * FROM hands ORDER BY id"):
         hand = dict(hand)
         lc_id = f"lc_iv_{iid}_hand_{hand['id']}"
@@ -177,9 +177,22 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         else:
             exec_status = "failed"
             result = {"status": "unknown"}
-        # Resolve the governing design that was active when this hand ran
+        # Look for a recorded design binding on the dispatch marker
         hand_time = hand.get("created_at", "")
-        gov_design = _design_at_time(led, design_ev_ids, hand_time, iid)
+        gov_design = None
+        for entry in led.entries():
+            if entry["kind"] == "dispatch_started" and entry.get("decision") == hand["decision"]:
+                marker = _doc(entry)
+                if marker and marker.get("governing_design"):
+                    try:
+                        pr_num = int(marker["governing_design"].split(":")[-1])
+                        gov_design = design_ev_ids.get(pr_num)
+                    except (ValueError, IndexError):
+                        pass
+                break
+        # Fall back to timestamp-based resolution
+        if not gov_design:
+            gov_design = _design_at_time(led, design_ev_ids, hand_time, iid)
         store.add("intervention",
                   id=lc_id,
                   investigation_id=iid,
@@ -275,8 +288,9 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         close_row = records.get("close")
         from . import episodes as E
         disposition, _ = E.normalize_outcome(close_doc.get("outcome", ""))
-        # Map the investigation's actual outcome status — do not assume
-        # every close is empirically established or measured
+        # Map outcome status honestly — the close label alone does not
+        # establish HOW the conclusion was reached. Only preserve what
+        # the close record actually states.
         EPISTEMIC_MAP = {
             "confirmed": "established_within_conditions",
             "refuted": "established_within_conditions",
@@ -288,9 +302,18 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         }
         outcome_label = close_doc.get("outcome", "").lower()
         epistemic = EPISTEMIC_MAP.get(outcome_label, "unclassified")
-        # Basis: only "measured" when the disposition rests on empirical
-        # evidence; normative/review/theoretical outcomes get "review"
-        basis = "measured" if epistemic == "established_within_conditions" else "review"
+        # Basis: preserve what the close record provides rather than
+        # inferring empirical establishment from a disposition label.
+        # The close may carry an evidence_basis or capture_audit that
+        # indicates whether the conclusion rests on evidence.
+        evidence_basis = close_doc.get("evidence_basis", "")
+        has_evidence = (evidence_basis and "0 active" not in evidence_basis)
+        if close_doc.get("evidence_warning"):
+            basis = "review"  # the close itself flagged thin evidence
+        elif has_evidence and epistemic == "established_within_conditions":
+            basis = "measured"
+        else:
+            basis = "review"
         store.add("outcome",
                   id=f"lc_out_{iid}_{close_row['id']}" if close_row else f"lc_out_{iid}_1",
                   investigation_id=iid,
