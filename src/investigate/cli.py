@@ -903,6 +903,21 @@ def cmd_export_lc(args) -> int:
     root = find_root()
     dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
     bundles = [Path(b) for b in (args.include_bundle or [])]
+    # Auto-discover bundles from the registry when no manual bundles given
+    if not bundles and not args.no_auto_discover:
+        from . import registry as R
+        scan_dirs = getattr(args, "export_scan_dir", None)
+        search_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
+            else _default_registry_dirs()
+        reg = R.scan(search_dirs)
+        if reg:
+            led = Ledger(root)
+            auto = R.auto_discover_bundles(root, reg, led.entries())
+            led.close()
+            if auto:
+                bundles = auto
+                print(f"auto-discovered {len(auto)} referenced bundle(s)",
+                      file=sys.stderr)
     try:
         summary = export_to_lc(root, dest, include_bundles=bundles or None)
     except Exception as e:
@@ -946,12 +961,67 @@ def cmd_ledger(args) -> int:
 
 
 def cmd_context(args) -> int:
-    """Render the deterministic, metadata-only continuation projection."""
+    """Render the deterministic, metadata-only continuation projection.
+    With --with-knowledge, includes relevant prior claims from the registry."""
     try:
         content = K.context(ref=args.ref, fmt=args.format)
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
+    # Enrich with prior knowledge from the registry
+    if getattr(args, "with_knowledge", False) and not args.ref:
+        from . import registry as R
+        scan_dirs = getattr(args, "context_scan_dir", None)
+        search_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
+            else _default_registry_dirs()
+        reg = R.scan(search_dirs)
+        if reg:
+            led = Ledger(find_root())
+            question = led.meta("question") or ""
+            led.close()
+            relevant = R.find_relevant(question, reg, max_results=5)
+            if relevant and args.format == "json":
+                ctx = json.loads(content)
+                ctx["prior_knowledge"] = [
+                    {"investigation_id": r["investigation_id"],
+                     "question": r["question"][:150],
+                     "relevance": r["relevance_score"],
+                     "claims": r.get("claims", []),  # full qualifications preserved
+                     "path": r["path"]}
+                    for r in relevant
+                ]
+                content = json.dumps(ctx, indent=1, sort_keys=True,
+                                     ensure_ascii=False) + "\n"
+            elif relevant and args.format == "markdown":
+                lines = ["\n## Prior knowledge (candidate retrieval from registry)\n",
+                         "*These are retrieved candidates, not validated applicability "
+                         "assessments. Assess validity conditions before reliance.*\n"]
+                for r in relevant:
+                    lines.append(f"- **{r['investigation_id']}** "
+                                 f"(relevance: {r['relevance_score']:.2f}): "
+                                 f"{r['question'][:100]}")
+                    for c in r.get("claims", [])[:3]:
+                        superseded = " *(superseded)*" if c.get("superseded_by") else ""
+                        lines.append(f"  - {c['statement'][:120]}{superseded}")
+                        if c.get("established_scope"):
+                            lines.append(f"    - Established scope: "
+                                         f"{c['established_scope'][:100]}")
+                        if c.get("claim_scope"):
+                            lines.append(f"    - Claim scope: "
+                                         f"{c['claim_scope'][:100]}")
+                        if c.get("applicability_conditions"):
+                            lines.append(f"    - Applies when: "
+                                         f"{c['applicability_conditions'][:100]}")
+                        if c.get("exclusion_conditions"):
+                            lines.append(f"    - Does NOT apply: "
+                                         f"{c['exclusion_conditions'][:100]}")
+                        if c.get("authority_class"):
+                            lines.append(f"    - Authority: "
+                                         f"{c['authority_class']}")
+                        if c.get("adjudication_status") and c["adjudication_status"] != "unadjudicated":
+                            lines.append(f"    - Status: "
+                                         f"{c['adjudication_status']}")
+                content = content.rstrip() + "\n" + "\n".join(lines) + "\n"
     if not args.out:
         sys.stdout.write(content)
         return 0
@@ -1085,10 +1155,62 @@ def cmd_apply(args) -> int:
 
 
 def cmd_predict(args) -> int:
-    """Route a question: known/novel, predicted fidelity, estimated cost."""
+    """Route a question: known/novel, predicted fidelity, estimated cost.
+    When a registry exists, includes similar prior investigations."""
     from .intelligence import predict
-    _print_json(predict(args.question))
+    result = predict(args.question)
+    # Enrich with registry if available
+    from . import registry as R
+    search_dirs = _default_registry_dirs()
+    reg = R.scan(search_dirs)
+    if reg:
+        similar = R.find_relevant(args.question, reg, max_results=3)
+        result["similar_investigations"] = [
+            {"investigation_id": s["investigation_id"],
+             "question": s["question"][:150],
+             "lifecycle": s["lifecycle"],
+             "relevance": s["relevance_score"],
+             "claims": len(s.get("claims", [])),
+             "path": s["path"]}
+            for s in similar
+        ]
+    _print_json(result)
     return 0
+
+
+def cmd_registry(args) -> int:
+    """Build or query the local knowledge registry."""
+    from . import registry as R
+    search_dirs = [Path(d) for d in args.scan_dir] if args.scan_dir \
+        else _default_registry_dirs()
+    reg = R.scan(search_dirs)
+    if args.query:
+        results = R.find_relevant(args.query, reg)
+        _print_json({"query": args.query, "results": results,
+                     "total_indexed": len(reg)})
+    else:
+        _print_json({"registry": reg, "total": len(reg),
+                     "search_dirs": [str(d) for d in search_dirs]})
+    if args.output:
+        Path(args.output).write_text(json.dumps(reg, indent=2))
+        print(f"registry written to {args.output}", file=sys.stderr)
+    return 0
+
+
+def _default_registry_dirs() -> list:
+    """Default directories to scan for LC stores.
+
+    Only the current investigation's parent directory is scanned by
+    default — NOT arbitrary sibling or home directories. Broader scans
+    require explicit --scan-dir authorization.
+    """
+    dirs = []
+    try:
+        root = find_root()
+        dirs.append(root.parent)  # the investigation's own directory
+    except SystemExit:
+        dirs.append(Path.cwd())
+    return dirs
 
 
 def cmd_episodes(args) -> int:
@@ -1275,6 +1397,11 @@ def main() -> int:
     s.add_argument("--include-bundle", action="append", dest="include_bundle",
                    help="path to another investigation's LC store to include "
                         "(resolves cross-investigation claim refs; repeatable)")
+    s.add_argument("--no-auto-discover", action="store_true", dest="no_auto_discover",
+                   help="disable automatic discovery of referenced bundles from the registry")
+    s.add_argument("--scan-dir", action="append", dest="export_scan_dir",
+                   help="directory to scan for prior knowledge (repeatable; "
+                        "used for auto-discovery)")
     s.set_defaults(func=cmd_export_lc)
     s = sub.add_parser("share")
     s.add_argument("--publish-gist", action="store_true", dest="publish_gist",
@@ -1350,6 +1477,16 @@ def main() -> int:
     ))
 
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
+
+    s = sub.add_parser("registry",
+                       help="build or query the local knowledge registry")
+    s.add_argument("--scan-dir", action="append", dest="scan_dir",
+                   help="directory to scan for LC stores (repeatable)")
+    s.add_argument("--query", default=None,
+                   help="find investigations relevant to this question")
+    s.add_argument("--output", default=None,
+                   help="write registry to this file")
+    s.set_defaults(func=cmd_registry)
     s = sub.add_parser("episodes",
                        help="export the learning record (episodes + "
                             "eligibility counts)")
@@ -1366,6 +1503,11 @@ def main() -> int:
                    help="replace an existing --out file")
     s.add_argument("--ref", default=None,
                    help="resolve one stable reference through the safe allowlist")
+    s.add_argument("--with-knowledge", action="store_true", dest="with_knowledge",
+                   help="include relevant prior claims from the local registry")
+    s.add_argument("--scan-dir", action="append", dest="context_scan_dir",
+                   help="directory to scan for prior knowledge (repeatable; "
+                        "used with --with-knowledge)")
     s.set_defaults(func=cmd_context)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
