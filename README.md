@@ -1,18 +1,23 @@
 # investigate
 
-**Turn engineering questions into evidence-backed decisions — and a knowledge base that compounds.**
+[![CI](https://github.com/remyxai/investigate/actions/workflows/ci.yml/badge.svg)](https://github.com/remyxai/investigate/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/investigate-cli)](https://pypi.org/project/investigate-cli/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
-Investigate is an open-source skill, local-first CLI, and MCP server that
-helps your coding agent systematically investigate engineering tradeoffs and
-run targeted experiments. Every investigation is captured as structured,
-reusable knowledge — what was tested, what was established, what remains
-uncertain, and why the decision was made — so the next developer or agent
-can build on it instead of rediscovering the answer. It works with any MCP
-agent.
+**Make evidence-backed decisions. Build on what you've learned.**
+
+Investigate is an open-source skill, CLI, and MCP server for investigating
+engineering tradeoffs, designing targeted experiments, and capturing
+reusable knowledge.
 
 Use it when reading the code or generating a solution isn't enough to know
-what actually works — or when the answer may already exist in work you have
-already done.
+what actually works.
+
+Build on findings from previous investigations, identify what remains
+uncertain, and focus experiments on what you still need to learn.
+
+An investigation should leave the next engineer with less to discover.
 
 ```bash
 /investigate Can we reduce CI runtime without losing regression coverage?
@@ -23,8 +28,8 @@ already done.
 ```
 
 Instead of another plausible answer, you get a tested recommendation,
-supporting evidence, unresolved questions, and an investigation that another
-developer or agent can continue.
+supporting evidence, unresolved questions, and an investigation that
+another developer or agent can continue.
 
 **[Explore an investigation](https://remyxai.github.io/investigate/example-investigation.html)**
 (no install, no account, runs in your browser)
@@ -32,9 +37,7 @@ developer or agent can continue.
 ![Investigation viewer](docs/viewer-screenshot-crop.png)
 
 Every investigation produces an inspectable record of what was tested, what
-was learned, what remains uncertain, and why a decision was made. The
-screenshot is a crop; the link above is the complete interactive viewer, and
-[the example](examples/warmup-decision/) is importable.
+was learned, what remains uncertain, and why a decision was made.
 
 ## When to use it
 
@@ -45,7 +48,6 @@ screenshot is a crop; the link above is the complete interactive viewer, and
 | Architecture | Which implementation better fits our workload? |
 | Debugging | What actually caused this regression? |
 | Code review | Does this proposed change justify its maintenance cost? |
-| Experiment selection | Which tests do we actually need to run? |
 | Knowledge reuse | What did we already establish, and does it still apply? |
 
 ## Quickstart
@@ -73,14 +75,9 @@ carefully.
 
 ## Any MCP agent
 
-The same methodology is also an MCP stdio server — same CLI core, same
-SQLite ledger, same refusals:
-
-```bash
-pipx install investigate-cli[mcp]
-```
-
-Register it in your agent (project scope keeps it with the repo):
+The same install provides an MCP stdio server — same CLI core, same
+SQLite ledger, same refusals. Register it in your agent (project scope
+keeps it with the repo):
 
 ```json
 // .mcp.json
@@ -127,6 +124,40 @@ investigate share                       # local HTML viewer; nothing uploads
 No agent or LLM account is required. The example is synthetic; the
 workflow, bindings, and supersession machinery are the real thing.
 
+## Knowledge reuse across investigations
+
+Investigations produce portable knowledge. A later investigation can
+discover prior findings, assess their applicability, and build on them
+rather than rediscovering what's already established.
+
+The [`examples/knowledge-reuse/`](examples/knowledge-reuse/) directory
+contains a complete, offline, two-investigation demonstration with real
+measurements:
+
+- **Investigation A** measures set vs list membership lookup at n=10,000
+  using `timeit` and records a scoped finding with applicability conditions.
+- **Investigation B** discovers A's finding through the registry, applies
+  it with assessed applicability, then runs a targeted experiment at n=10
+  to test where A's scope ends.
+
+Both investigations perform actual measurements — no simulated results.
+The combined export passes referential integrity validation.
+
+```bash
+# Install with the Learning Contract extra
+pip install investigate-cli[lc]
+
+# Run the example (offline, no LLM calls, no credentials)
+python3 examples/knowledge-reuse/make_example.py /tmp/reuse_demo
+
+# Explore what B learned from A
+cd /tmp/reuse_demo/inv_b && investigate context
+```
+
+Knowledge reuse requires the `lc` extra: `pip install investigate-cli[lc]`.
+It writes portable records in the
+[Learning Contract](https://github.com/remyxai/learning-contract) format.
+
 ## How it works
 
 ```text
@@ -161,43 +192,13 @@ investigate revise --evidence results.json  # correction brief: what is affected
 `HANDOFF.md` is generated from the ledger, never authoritative state of its
 own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
-ledger flags stale presentations and records supersession. The flagging is
-explicit, the revision is yours to make, and corrected knowledge never
-silently overwrites history. Budget ceilings govern recorded execution and
-acquisition, not every possible side activity of an agent.
+ledger flags stale presentations and records supersession.
 
 ```bash
 investigate share                 # local artifacts only; nothing uploads
 investigate share --publish-gist  # additionally upload a gist (unlisted,
                                   # not access-controlled)
 ```
-
-## Knowledge that outlives the investigation
-
-Findings do not stay trapped in one investigation. Record them explicitly,
-with the scope and provenance that make them safe to reuse:
-
-```bash
-investigate observe 3 --property sequential_coverage \
-  --conditions "cli suite, python 3.10" --instrument "pytest timing" \
-  --scope "this suite on this runner"
-investigate claim "Flock-based dispatch prevents duplicate work" \
-  --type mechanism --sources execution:2 --scope "single-writer workflows"
-investigate apply --claim claim:1 --decision d1 --applicability applicable \
-  --rationale "same reservation pattern" --influenced "chose flock over polling" \
-  --revalidation "any change to the dispatch path"
-investigate registry --query "which reservation pattern resolved this?"
-investigate export-lc --dest ./learning_contract/   # portable Learning Contract store
-investigate episodes --jsonl episodes.jsonl         # append-only learning record
-```
-
-Observations carry provenance and scope, claims cite their supporting
-evidence, and `apply` records that a prior finding influenced a decision —
-including what would warrant re-assessing it later. `registry` indexes
-exported stores so a new investigation can find relevant prior knowledge,
-and `export-lc` writes the record as a
-[Learning Contract](https://github.com/remyxai/learning-contract) store
-(install with `investigate-cli[lc]`).
 
 ## Why Investigate?
 
@@ -210,24 +211,22 @@ and `export-lc` writes the record as a
 | Revisits findings manually | Tracks evidence corrections and superseded decisions |
 
 These are differences in workflow design, not claims that Investigate
-consistently outperforms ordinary agents; see the research notes below.
+consistently outperforms ordinary agents.
 
-## Built through experimentation
+## Project status
 
-We use Investigate to investigate its own design. Our experiments have
-explored reducing agent execution costs, avoiding unnecessary experiments,
-transferring findings across agent sessions, and maintaining knowledge as
-evidence changes. We are actively comparing Investigate against strong
-conventional workflows, well-maintained Markdown and native coding-agent
-capabilities included, and are interested in where structured investigation
-provides measurable value and where simpler approaches are sufficient.
+Investigate is in public alpha.
 
-Investigate is in public alpha. See [known limitations](docs/limitations.md)
-and [security considerations](SECURITY.md).
+The methodology is designed to improve engineering decisions through
+targeted evidence acquisition and reuse of prior findings. We welcome
+feedback on where it helps, where simpler workflows are sufficient, and
+where it introduces unnecessary overhead.
+
+See [known limitations](docs/limitations.md), [reproducible examples](examples/),
+and [contribution guidelines](CONTRIBUTING.md).
 
 ## Contributing, security, license
 
-**Feel free to open an issue describing a challenging
-engineering decision you're working through**. 
-Security issues: see [SECURITY.md](SECURITY.md). 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to run tests and contribute.
+Security issues: see [SECURITY.md](SECURITY.md).
 MIT license.

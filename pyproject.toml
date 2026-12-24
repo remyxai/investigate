@@ -5,15 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "investigate-cli"
 version = "0.2.0"
-description = "Turn engineering questions into experiments."
+description = "Turn engineering questions into evidence-backed decisions."
 requires-python = ">=3.10"
-license = { text = "MIT" }
-authors = [{ name = "investigate contributors" }]
-keywords = ["experimentation", "engineering-decisions", "coding-agents", "pre-registration"]
+license = "MIT"
+authors = [{ name = "Remyx AI", email = "info@remyx.ai" }]
+keywords = ["experimentation", "engineering-decisions", "coding-agents", "pre-registration", "knowledge-reuse"]
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/remyxai/investigate"
+Issues = "https://github.com/remyxai/investigate/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=7", "PyYAML>=6", "mcp>=1.2,<2"]

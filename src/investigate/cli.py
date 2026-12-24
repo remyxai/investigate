@@ -1,4 +1,4 @@
-"""expdesign CLI — local-first experimental decision intelligence."""
+"""investigate — turn engineering questions into evidence-backed decisions."""
 from __future__ import annotations
 
 import argparse
