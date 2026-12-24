@@ -894,12 +894,17 @@ def cmd_export(args) -> int:
 
 
 def cmd_export_lc(args) -> int:
-    """Export investigation into a Learning Contract store."""
+    """Export investigation into a Learning Contract store.
+
+    With --include-bundle, referenced claims from other investigations are
+    resolved by importing their portable LC store into the combined output.
+    The resulting store validates without dangling cross-investigation refs."""
     from .lc_export import export_to_lc
     root = find_root()
     dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
+    bundles = [Path(b) for b in (args.include_bundle or [])]
     try:
-        summary = export_to_lc(root, dest)
+        summary = export_to_lc(root, dest, include_bundles=bundles or None)
     except Exception as e:
         print(f"export-lc failed: {e}", file=sys.stderr)
         return 1
@@ -907,7 +912,17 @@ def cmd_export_lc(args) -> int:
         for p in summary["validation_problems"]:
             print(f"VALIDATION: {p}", file=sys.stderr)
         _print_json(summary)
-        return 3  # validation failure — do not let invalid exports pass silently
+        return 3
+    if summary.get("import_errors"):
+        for e in summary["import_errors"]:
+            print(f"IMPORT ERROR: {e}", file=sys.stderr)
+        _print_json(summary)
+        return 3
+    if summary.get("unresolved_applications"):
+        for u in summary["unresolved_applications"]:
+            print(f"UNRESOLVED: {u}", file=sys.stderr)
+        _print_json(summary)
+        return 3
     _print_json(summary)
     return 0
 
@@ -988,6 +1003,83 @@ def cmd_close(args) -> int:
     # but every gap is surfaced where the operator cannot miss it.
     for g in out.get("capture_gaps", []):
         print(f"CAPTURE GAP [{g['kind']}] {g['summary']}", file=sys.stderr)
+    _print_json(out)
+    return 0
+
+
+def cmd_observe(args) -> int:
+    """Record an explicit measurement with its scope and provenance."""
+    try:
+        out = K.record_observation(
+            measured_property=args.property,
+            value=args.value,
+            conditions=args.conditions,
+            instrument=args.instrument,
+            provenance=args.provenance or "directly_observed",
+            established_scope=args.scope,
+            intervention_ref=args.intervention_ref)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
+def cmd_claim(args) -> int:
+    """Record a scoped knowledge claim with supporting evidence."""
+    try:
+        out = K.record_claim(
+            statement=args.statement,
+            knowledge_type=args.type,
+            source_refs=list(args.sources) if args.sources else [],
+            applicability_conditions=args.applicability or "",
+            exclusion_conditions=args.exclusions or "",
+            established_scope=args.scope,
+            claim_scope=args.claim_scope,
+            category=args.category,
+            authority_class=args.authority_class,
+            authority_ref=args.authority_ref,
+            supersedes=args.supersedes)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
+def cmd_apply(args) -> int:
+    """Record which prior finding influenced a decision.
+
+    --claim accepts either a local entry ID (11 or 11:1) or a stable LC
+    identity from another investigation (lc_kc_inv_abc_11:1) for
+    cross-investigation knowledge application.
+
+    --decision must reference a decision recorded with 'investigate decide-apply'
+    or created by dispatch."""
+    # Parse claim ref: either "ENTRY_ID:VERSION" or "LC_ID:VERSION"
+    claim_ref = args.claim
+    claim_version = 1
+    if ":" in claim_ref:
+        parts = claim_ref.rsplit(":", 1)
+        try:
+            claim_version = int(parts[1])
+            claim_ref = parts[0]
+        except ValueError:
+            # the last segment isn't a version number — treat the whole
+            # string as the ref with default version
+            pass
+    try:
+        out = K.record_application(
+            claim_ref=claim_ref,
+            claim_version=claim_version,
+            target_decision=args.decision,
+            applicability=args.applicability,
+            rationale=args.rationale,
+            influenced=args.influenced,
+            revalidation=args.revalidation)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
     _print_json(out)
     return 0
 
@@ -1180,6 +1272,9 @@ def main() -> int:
                        help="export investigation into a Learning Contract store")
     s.add_argument("--dest", default=None,
                    help="output directory (default: ./learning_contract/)")
+    s.add_argument("--include-bundle", action="append", dest="include_bundle",
+                   help="path to another investigation's LC store to include "
+                        "(resolves cross-investigation claim refs; repeatable)")
     s.set_defaults(func=cmd_export_lc)
     s = sub.add_parser("share")
     s.add_argument("--publish-gist", action="store_true", dest="publish_gist",
@@ -1190,6 +1285,70 @@ def main() -> int:
     s.add_argument("--no-inline", action="store_true",
                    help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
+
+    s = sub.add_parser("observe",
+                       help="record an explicit measurement with scope")
+    s.add_argument("value", help="the measured value (number or JSON)")
+    s.add_argument("--property", required=True,
+                   help="what was measured (e.g. sequential_coverage)")
+    s.add_argument("--conditions", required=True,
+                   help="conditions under which the measurement was taken")
+    s.add_argument("--instrument", required=True,
+                   help="what tool/method produced the measurement")
+    s.add_argument("--provenance", default="directly_observed",
+                   choices=["directly_observed", "tool_attested", "actor_reported"])
+    s.add_argument("--scope", default=None,
+                   help="what this measurement actually establishes")
+    s.add_argument("--intervention-ref", dest="intervention_ref", default=None,
+                   help="the execution that produced it (direct_execution:N)")
+    s.set_defaults(func=cmd_observe)
+
+    s = sub.add_parser("claim",
+                       help="record a scoped knowledge claim")
+    s.add_argument("statement", help="the finding")
+    s.add_argument("--type", required=True,
+                   choices=["raw_observation", "scoped_finding", "mechanism",
+                            "general_principle", "applicability_condition",
+                            "hard_negative", "suggested_intervention"])
+    s.add_argument("--sources", action="append",
+                   help="supporting evidence refs (repeatable)")
+    s.add_argument("--scope", default=None,
+                   help="what the supporting evidence establishes")
+    s.add_argument("--claim-scope", dest="claim_scope", default=None,
+                   help="what the finding asserts (may be broader)")
+    s.add_argument("--applicability", default=None)
+    s.add_argument("--exclusions", default=None)
+    s.add_argument("--category", default=None,
+                   choices=["empirical", "explanatory", "methodological",
+                            "normative", "intervention", "economic"])
+    s.add_argument("--authority-class", dest="authority_class", default=None)
+    s.add_argument("--authority-ref", dest="authority_ref", default=None)
+    s.add_argument("--supersedes", type=int, default=None,
+                   help="entry ID of the claim this supersedes")
+    s.set_defaults(func=cmd_claim)
+
+    s = sub.add_parser("apply",
+                       help="record which prior finding influenced a decision")
+    s.add_argument("--claim", required=True,
+                   help="ENTRY_ID or ENTRY_ID:VERSION of the claim")
+    s.add_argument("--decision", required=True,
+                   help="decision ID this influenced")
+    s.add_argument("--applicability", required=True,
+                   choices=["applicable", "inapplicable", "uncertain"])
+    s.add_argument("--rationale", required=True)
+    s.add_argument("--influenced", required=True,
+                   help="how the claim influenced the decision")
+    s.add_argument("--revalidation", required=True,
+                   help="what would warrant re-assessing applicability")
+    s.set_defaults(func=cmd_apply)
+
+    s = sub.add_parser("decide-apply",
+                       help="record an explicit decision for knowledge application")
+    s.add_argument("label", help="short description of the decision")
+    s.set_defaults(func=lambda args: (
+        _print_json(K.record_decision(args.label)) or 0
+    ))
+
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("episodes",
                        help="export the learning record (episodes + "

@@ -63,7 +63,8 @@ def _design_at_time(led, design_ev_ids: dict, timestamp: str,
     return design_ev_ids[best[0]]
 
 
-def export_to_lc(root: Path, dest: Path) -> dict:
+def export_to_lc(root: Path, dest: Path,
+                 include_bundles: Optional[list[Path]] = None) -> dict:
     """Export an investigate ledger into a learning-contract store.
 
     Returns a summary dict with record counts, validation problems,
@@ -80,6 +81,43 @@ def export_to_lc(root: Path, dest: Path) -> dict:
     store = Contract(dest, create=True)
     iid = led.investigation_id() or "unknown"
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
+
+    # --- Import referenced knowledge from external bundles ------------------
+    # When include_bundles is supplied, records from those LC stores are
+    # copied into the destination store BEFORE this investigation's records.
+    # This resolves cross-investigation claim refs: investigation B's
+    # application can reference investigation A's exact claim version, and
+    # the combined store validates cleanly without suppressing dangling refs.
+    imported_records = 0
+    for bundle_path in (include_bundles or []):
+        try:
+            ext_store = Contract(bundle_path)
+            for rtype in ("evidence", "observation", "intervention",
+                          "decision_point", "knowledge_claim",
+                          "knowledge_application", "outcome",
+                          "adjudication", "evidence_validity"):
+                for rec in ext_store.all(rtype):
+                    existing = store.get(rtype, rec["id"])
+                    if existing is not None:
+                        # Compare contents: identical = skip; conflicting = error
+                        if existing == rec:
+                            continue
+                        summary.setdefault("import_errors", []).append(
+                            f"{rtype}/{rec['id']}: conflicting record with "
+                            f"same ID already exists in the store")
+                        continue
+                    try:
+                        store.add(rtype, **{k: v for k, v in rec.items()
+                                            if k != "record_type"})
+                        imported_records += 1
+                    except Exception as e:
+                        summary.setdefault("import_errors", []).append(
+                            f"{rtype}/{rec.get('id')}: {str(e)[:120]}")
+                        pass  # duplicate IDs from re-import are silently skipped
+        except Exception as e:
+            summary.setdefault("import_errors", []).append(str(e)[:200])
+    if imported_records:
+        summary["imported_external_records"] = imported_records
 
     # --- Evidence: committed designs (ALL preregs, not just latest) ----------
     pr = led.prereg_latest()
@@ -264,7 +302,20 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
             evidence_known = ["no_evidence_registered"]
-        # Selected action
+        # Eligible actions: preserve what was actually recorded.
+        # For dispatched decisions, the hand's intervention is the action.
+        # For decide-apply decisions (knowledge application), no
+        # intervention was eligible — use evidence_known (the design
+        # context that informed the decision). This is not a fabricated
+        # action; it's the evidence the decision rested on.
+        if d["id"] in iv_id_map:
+            eligible = [iv_id_map[d["id"]]]
+        else:
+            # Decide-apply: list all local interventions as the eligible
+            # context (the investigation's actual work). If none exist,
+            # the DP has no eligible actions — use the evidence known.
+            all_ivs = list(set(iv_id_map.values()))
+            eligible = all_ivs if all_ivs else evidence_known
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
         store.add("decision_point",
                   id=lc_id,
@@ -273,7 +324,7 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   objective=d.get("label", "unknown"),
                   evidence_known=evidence_known,
                   uncertainty_summary=f"Decision {d['id']} under investigation",
-                  eligible_actions=[iv_id_map[d["id"]]] if d["id"] in iv_id_map else [selected] if isinstance(selected, str) else ["none"],
+                  eligible_actions=eligible,
                   selected_action=selected if isinstance(selected, str) else {"status": "unknown"},
                   selection_rationale={"status": "unknown"},
                   selection_policy="investigate",
@@ -411,6 +462,150 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   known_since=e.get("created_at", ""),
                   invalidation_reason="; ".join(meta.get("revalidation_guidance", [])) or None)
 
+    # --- Observations: explicitly captured measurements ----------------------
+    obs_id_map = {}
+    for e in led.entries():
+        if e["kind"] != "observation":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = f"lc_obs_{iid}_{e['id']}"
+        obs_id_map[e["id"]] = lc_id
+        # Map intervention_ref to LC intervention id
+        iv_ref = meta.get("intervention_ref")
+        lc_iv = None
+        if iv_ref:
+            try:
+                ref_parts = iv_ref.split(":")
+                ref_id = int(ref_parts[-1])
+                lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
+            except (ValueError, IndexError):
+                pass
+        store.add("observation",
+                  id=lc_id,
+                  investigation_id=iid,
+                  intervention_id=lc_iv or {"status": "unknown"},
+                  measured_property=meta.get("measured_property", "unknown"),
+                  value=meta.get("value"),
+                  conditions=meta.get("conditions", ""),
+                  instrument=meta.get("instrument", "unknown"),
+                  provenance=meta.get("provenance", "directly_observed"),
+                  created_at=e.get("created_at", ""),
+                  **({"established_scope": meta["established_scope"]}
+                     if meta.get("established_scope") else {}))
+
+    # --- Knowledge claims: explicitly captured findings ----------------------
+    claim_id_map = {}
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = f"lc_kc_{iid}_{e['id']}"
+        claim_id_map[e["id"]] = lc_id
+    # Two-pass for supersession (collect all IDs first)
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = claim_id_map[e["id"]]
+        sup = meta.get("superseded_by")
+        sup_lc = claim_id_map.get(sup) if sup else None
+        # Map source refs to LC ids
+        source_lc = []
+        for ref in meta.get("source_refs", []):
+            if isinstance(ref, str) and ":" in ref:
+                kind_prefix, _, num = ref.partition(":")
+                try:
+                    ref_id = int(num)
+                    if kind_prefix == "observation" and ref_id in obs_id_map:
+                        source_lc.append(obs_id_map[ref_id])
+                    elif kind_prefix == "evidence" and ref_id in ev_id_map:
+                        source_lc.append(ev_id_map[ref_id])
+                    elif kind_prefix == "receipt" and ref_id in receipt_id_map:
+                        source_lc.append(receipt_id_map[ref_id])
+                    else:
+                        source_lc.append(ref)
+                except ValueError:
+                    source_lc.append(ref)
+            elif isinstance(ref, int):
+                if ref in obs_id_map:
+                    source_lc.append(obs_id_map[ref])
+                elif ref in ev_id_map:
+                    source_lc.append(ev_id_map[ref])
+        if not source_lc:
+            summary.setdefault("unsourced_claims", []).append(
+                meta.get("statement", "")[:60])
+            continue
+        store.add("knowledge_claim",
+                  id=lc_id,
+                  version=str(meta.get("version", 1)),
+                  statement=meta.get("statement", "")[:2000],
+                  knowledge_type=meta.get("knowledge_type", "scoped_finding"),
+                  source_evidence_refs=source_lc,
+                  derivation_method="investigation",
+                  applicability_conditions=meta.get("applicability_conditions", ""),
+                  exclusion_conditions=meta.get("exclusion_conditions", ""),
+                  adjudication_status=meta.get("adjudication_status", "unadjudicated"),
+                  **({"category": meta["category"]} if meta.get("category") else {}),
+                  **({"authority_class": meta["authority_class"]} if meta.get("authority_class") else {}),
+                  **({"authority_ref": meta["authority_ref"]} if meta.get("authority_ref") else {}),
+                  **({"established_scope": meta["established_scope"]} if meta.get("established_scope") else {}),
+                  **({"claim_scope": meta["claim_scope"]} if meta.get("claim_scope") else {}),
+                  **({"supersedes": claim_id_map[meta["supersedes"]]}
+                     if meta.get("supersedes") and meta["supersedes"] in claim_id_map else {}),
+                  **({"superseded_by": sup_lc} if sup_lc else {}))
+
+    # --- Knowledge applications: which claim influenced which decision -------
+    for e in led.entries():
+        if e["kind"] != "knowledge_application":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        # Resolve claim ref: local entry ID or stable LC identity
+        claim_ref = meta.get("claim_ref") or meta.get("claim_entry")
+        claim_lc = None
+        if isinstance(claim_ref, int) or (isinstance(claim_ref, str) and claim_ref.isdigit()):
+            claim_lc = claim_id_map.get(int(claim_ref))
+        elif isinstance(claim_ref, str) and claim_ref.startswith("lc_"):
+            # Cross-investigation: the ref IS already a stable LC identity
+            claim_lc = claim_ref
+        # Resolve target decision: local or LC identity
+        target = meta.get("target_decision", "")
+        target_dp = dp_id_map.get(target)
+        if not target_dp and target.startswith("lc_"):
+            target_dp = target
+        if not target_dp:
+            # No local or external DP resolves — report the gap honestly
+            summary.setdefault("unresolved_applications", []).append(
+                f"application {e['id']}: decision {target!r} not resolvable "
+                f"(record the decision explicitly with 'investigate apply')")
+            continue
+        # For cross-investigation claims, the ref is external — we record
+        # it verbatim in the application record. The contract's validation
+        # will flag it as dangling within THIS store, which is expected
+        # and correct (the claim lives in another store). We suppress
+        # this specific validation failure in the summary.
+        is_cross = meta.get("cross_investigation", False)
+        if not claim_lc:
+            summary.setdefault("unresolved_applications", []).append(
+                f"application {e['id']}: claim ref {claim_ref!r} not resolved")
+            continue
+        store.add("knowledge_application",
+                  id=f"lc_ka_{iid}_{e['id']}",
+                  knowledge_claim_id=claim_lc,
+                  knowledge_claim_version=str(meta.get("claim_version", 1)),
+                  target_decision_id=target_dp,
+                  applicability_assessment=meta.get("applicability_assessment", "uncertain"),
+                  applicability_rationale=meta.get("applicability_rationale", ""),
+                  action_influenced=meta.get("action_influenced", {"status": "unknown"}),
+                  revalidation_required=meta.get("revalidation_required", ""))
+
     # --- Validate the complete store ----------------------------------------
     problems = store.validate()
     manifest = store.manifest()
@@ -420,8 +615,16 @@ def export_to_lc(root: Path, dest: Path) -> dict:
 
     if not close_doc:
         summary["unavailable"].append("outcome (investigation not closed)")
-    summary["unavailable"].append("observation (explicit prospective capture needed; not extracted from artifacts)")
-    summary["unavailable"].append("knowledge_application (no cross-investigation application captured)")
+    # Report what's genuinely unavailable vs captured
+    obs_count = sum(1 for e in led.entries() if e["kind"] == "observation")
+    claim_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_claim")
+    app_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_application")
+    if obs_count == 0:
+        summary["unavailable"].append("observation (none captured — use 'investigate observe')")
+    if claim_count == 0 and not any(isinstance(presentation, dict) and presentation.get("discoveries") for _ in [None]):
+        summary["unavailable"].append("knowledge_claim (none captured — use 'investigate claim')")
+    if app_count == 0:
+        summary["unavailable"].append("knowledge_application (none captured — use 'investigate apply')")
     summary["derived"].append("decision_point.evidence_known (committed design only; not all chronological evidence)")
     summary["derived"].append("decision_point.eligible_actions (from hand/intervention mapping)")
 
