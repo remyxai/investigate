@@ -154,6 +154,49 @@ class TestCombinedStores:
         inv = next(e for e in entries if e["investigation_id"] == "inv_x")
         assert len(inv["claims"]) == 1  # deduped
 
+    def test_conflicting_claims_excluded_and_reported(self, tmp_path):
+        """Same claim ID+version with different content = conflict;
+        excluded from selection, reported in diagnostics."""
+        store_a = tmp_path / "a"
+        store_a.mkdir()
+        kc = {"record_type": "knowledge_claim", "id": "kc_shared",
+              "investigation_id": "inv_x", "version": "1",
+              "statement": "Finding version A", "knowledge_type": "scoped_finding",
+              "source_evidence_refs": ["ev_x"],
+              "derivation_method": "investigation",
+              "applicability_conditions": "condition A",
+              "exclusion_conditions": "e",
+              "adjudication_status": "unadjudicated"}
+        (store_a / "knowledge_claims.jsonl").write_text(json.dumps(kc) + "\n")
+        (store_a / "evidences.jsonl").write_text(json.dumps({
+            "record_type": "evidence", "id": "ev_x",
+            "investigation_id": "inv_x", "kind": "dataset",
+            "ref": "sha256:a", "description": "d",
+            "registered_by": "t", "registered_at": "2026-01-01T00:00:00Z"
+        }) + "\n")
+        store_b = tmp_path / "b"
+        store_b.mkdir()
+        kc_b = dict(kc)
+        kc_b["applicability_conditions"] = "condition B — DIFFERENT"
+        (store_b / "knowledge_claims.jsonl").write_text(json.dumps(kc_b) + "\n")
+        (store_b / "evidences.jsonl").write_text(json.dumps({
+            "record_type": "evidence", "id": "ev_x",
+            "investigation_id": "inv_x", "kind": "dataset",
+            "ref": "sha256:a", "description": "d",
+            "registered_by": "t", "registered_at": "2026-01-01T00:00:00Z"
+        }) + "\n")
+        reg = scan([tmp_path])
+        # The conflicting claim should be excluded from claims
+        for entry in reg:
+            assert all(c["id"] != "kc_shared" for c in entry.get("claims", [])), \
+                "conflicting claim should be excluded from selection"
+        # But the conflict should be reported
+        all_conflicts = []
+        for entry in reg:
+            all_conflicts.extend(entry.get("conflicts", []))
+        assert len(all_conflicts) >= 1
+        assert all_conflicts[0]["claim_id"] == "kc_shared"
+
 
 class TestEpistemicPreservation:
     def test_claims_preserve_all_qualifications(self, tmp_path):
