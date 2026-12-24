@@ -19,7 +19,6 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
       contents: read    # checkout of this repo
       id-token: write   # required for Trusted Publishing (OIDC)
