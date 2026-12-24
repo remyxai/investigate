@@ -304,18 +304,18 @@ def export_to_lc(root: Path, dest: Path,
             evidence_known = ["no_evidence_registered"]
         # Eligible actions: preserve what was actually recorded.
         # For dispatched decisions, the hand's intervention is the action.
-        # For decide-apply decisions (knowledge application), no
-        # intervention was eligible — use evidence_known (the design
-        # context that informed the decision). This is not a fabricated
-        # action; it's the evidence the decision rested on.
+        # For decide-apply decisions (knowledge application), no eligible
+        # actions were formally proposed — the decision was about whether
+        # to APPLY prior knowledge, not about which intervention to run.
+        # We record evidence_known as the decision context. The contract
+        # requires a non-empty list; the design evidence is the genuine
+        # context under which the application decision was made.
         if d["id"] in iv_id_map:
             eligible = [iv_id_map[d["id"]]]
         else:
-            # Decide-apply: list all local interventions as the eligible
-            # context (the investigation's actual work). If none exist,
-            # the DP has no eligible actions — use the evidence known.
-            all_ivs = list(set(iv_id_map.values()))
-            eligible = all_ivs if all_ivs else evidence_known
+            # Decide-apply: no intervention was formally proposed.
+            # Use the unknown marker (LC spec now permits this).
+            eligible = {"status": "not_exposed"}
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
         store.add("decision_point",
                   id=lc_id,

@@ -962,66 +962,19 @@ def cmd_ledger(args) -> int:
 
 def cmd_context(args) -> int:
     """Render the deterministic, metadata-only continuation projection.
-    With --with-knowledge, includes relevant prior claims from the registry."""
+    With --with-knowledge, the compiler selects relevant prior claims."""
+    # Determine registry dirs for the compiler
+    registry_dirs = None
+    if getattr(args, "with_knowledge", False) and not args.ref:
+        scan_dirs = getattr(args, "context_scan_dir", None)
+        registry_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
+            else _default_registry_dirs()
     try:
-        content = K.context(ref=args.ref, fmt=args.format)
+        content = K.context(ref=args.ref, fmt=args.format,
+                            registry_dirs=registry_dirs)
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
-    # Enrich with prior knowledge from the registry
-    if getattr(args, "with_knowledge", False) and not args.ref:
-        from . import registry as R
-        scan_dirs = getattr(args, "context_scan_dir", None)
-        search_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
-            else _default_registry_dirs()
-        reg = R.scan(search_dirs)
-        if reg:
-            led = Ledger(find_root())
-            question = led.meta("question") or ""
-            led.close()
-            relevant = R.find_relevant(question, reg, max_results=5)
-            if relevant and args.format == "json":
-                ctx = json.loads(content)
-                ctx["prior_knowledge"] = [
-                    {"investigation_id": r["investigation_id"],
-                     "question": r["question"][:150],
-                     "relevance": r["relevance_score"],
-                     "claims": r.get("claims", []),  # full qualifications preserved
-                     "path": r["path"]}
-                    for r in relevant
-                ]
-                content = json.dumps(ctx, indent=1, sort_keys=True,
-                                     ensure_ascii=False) + "\n"
-            elif relevant and args.format == "markdown":
-                lines = ["\n## Prior knowledge (candidate retrieval from registry)\n",
-                         "*These are retrieved candidates, not validated applicability "
-                         "assessments. Assess validity conditions before reliance.*\n"]
-                for r in relevant:
-                    lines.append(f"- **{r['investigation_id']}** "
-                                 f"(relevance: {r['relevance_score']:.2f}): "
-                                 f"{r['question'][:100]}")
-                    for c in r.get("claims", [])[:3]:
-                        superseded = " *(superseded)*" if c.get("superseded_by") else ""
-                        lines.append(f"  - {c['statement'][:120]}{superseded}")
-                        if c.get("established_scope"):
-                            lines.append(f"    - Established scope: "
-                                         f"{c['established_scope'][:100]}")
-                        if c.get("claim_scope"):
-                            lines.append(f"    - Claim scope: "
-                                         f"{c['claim_scope'][:100]}")
-                        if c.get("applicability_conditions"):
-                            lines.append(f"    - Applies when: "
-                                         f"{c['applicability_conditions'][:100]}")
-                        if c.get("exclusion_conditions"):
-                            lines.append(f"    - Does NOT apply: "
-                                         f"{c['exclusion_conditions'][:100]}")
-                        if c.get("authority_class"):
-                            lines.append(f"    - Authority: "
-                                         f"{c['authority_class']}")
-                        if c.get("adjudication_status") and c["adjudication_status"] != "unadjudicated":
-                            lines.append(f"    - Status: "
-                                         f"{c['adjudication_status']}")
-                content = content.rstrip() + "\n" + "\n".join(lines) + "\n"
     if not args.out:
         sys.stdout.write(content)
         return 0
@@ -1164,15 +1117,16 @@ def cmd_predict(args) -> int:
     search_dirs = _default_registry_dirs()
     reg = R.scan(search_dirs)
     if reg:
-        similar = R.find_relevant(args.question, reg, max_results=3)
+        from . import compiler as Comp
+        compiled = Comp.compile_knowledge(args.question, "", reg, max_claims=3)
         result["similar_investigations"] = [
-            {"investigation_id": s["investigation_id"],
-             "question": s["question"][:150],
-             "lifecycle": s["lifecycle"],
-             "relevance": s["relevance_score"],
-             "claims": len(s.get("claims", [])),
-             "path": s["path"]}
-            for s in similar
+            {"claim_id": c["claim_id"], "version": c["version"],
+             "statement": c["statement"][:150],
+             "relevance": c["relevance_score"],
+             "investigation_id": c["investigation_id"],
+             "applicability_conditions": c.get("applicability_conditions"),
+             "exclusion_conditions": c.get("exclusion_conditions")}
+            for c in compiled
         ]
     _print_json(result)
     return 0

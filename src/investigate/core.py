@@ -1339,14 +1339,51 @@ def ledger_summary(root=None) -> dict:
         led.close()
 
 
-def context(ref: Optional[str] = None, fmt: str = "json", root=None) -> str:
+def context(ref: Optional[str] = None, fmt: str = "json", root=None,
+            registry_dirs: Optional[list] = None) -> str:
+    """Build and render the continuation projection.
+
+    When registry_dirs is supplied, the compiler selects relevant prior
+    claims and includes them in the projection (inside the digest), so
+    MCP agents get compiled knowledge automatically.
+    """
     led = Ledger(resolve_root(root))
     if ref:
         if fmt != "json":
             raise InvestigateError("ref context currently supports json only", 2)
         return json.dumps(C.resolve_ref(led, ref), indent=1,
                           ensure_ascii=False, sort_keys=True) + "\n"
-    return C.render_context(C.build_context(led), fmt)
+    ctx = C.build_context(led)
+    # Compile prior knowledge if registry dirs are authorized
+    if registry_dirs:
+        from . import registry as R
+        from . import compiler as Comp
+        reg = R.scan([Path(d) for d in registry_dirs])
+        if reg:
+            question = led.meta("question") or ""
+            # Build design context from the active prereg
+            pr = led.prereg_latest()
+            design_ctx = ""
+            if pr:
+                try:
+                    doc = json.loads(pr["doc"])
+                    parts = [doc.get("question", "")]
+                    for alt in doc.get("alternatives", []):
+                        parts.append(alt.get("name", "") + " " + alt.get("description", ""))
+                    for unk in doc.get("critical_unknowns", []):
+                        parts.append(unk)
+                    design_ctx = " ".join(parts)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            compiled = Comp.compile_knowledge(
+                question, design_ctx, reg,
+                exclude_investigation=led.investigation_id())
+            if compiled:
+                ctx["prior_knowledge"] = compiled
+                # Recompute using the SAME canonical digest function
+                C.recompute_digest(ctx)
+    led.close()
+    return C.render_context(ctx, fmt)
 
 
 def resume(root=None) -> dict:

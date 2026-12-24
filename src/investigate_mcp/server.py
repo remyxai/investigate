@@ -78,8 +78,32 @@ def investigate_start(question: str) -> str:
                        "should run the full methodology."))
 def investigate_predict(question: str) -> str:
     from investigate.intelligence import predict
+    from investigate import compiler as Comp
+    from investigate import registry as R
+    from pathlib import Path
     record = predict(question)
-    record["similar_investigations"] = []  # cross-investigation index: later phase
+    # Fill similar_investigations from the compiler
+    try:
+        # Use the investigation's parent dir as the default scan root
+        from investigate.ledger import find_root
+        root = find_root()
+        dirs = [root.parent]
+    except SystemExit:
+        dirs = [Path.cwd()]
+    reg = R.scan(dirs)
+    if reg:
+        compiled = Comp.compile_knowledge(question, "", reg, max_claims=3)
+        record["similar_investigations"] = [
+            {"claim_id": c["claim_id"], "version": c["version"],
+             "statement": c["statement"][:150],
+             "relevance": c["relevance_score"],
+             "investigation_id": c["investigation_id"],
+             "applicability_conditions": c.get("applicability_conditions"),
+             "exclusion_conditions": c.get("exclusion_conditions")}
+            for c in compiled
+        ]
+    else:
+        record["similar_investigations"] = []
     return _ok(record)
 
 
@@ -175,10 +199,12 @@ def investigate_close(investigation_id: str, outcome: str,
 @mcp.tool(description=("Continuation context for any agent: lifecycle state, "
                        "stable investigation id, active decision, evidence, "
                        "gaps, reading order. Format: json or markdown. With "
-                       "ref: resolve one stored record instead (e.g. "
-                       "'evidence:3', 'preregistration:1', json only)."))
+                       "ref: resolve one stored record instead. With "
+                       "knowledge_dirs: include compiled prior claims from "
+                       "the local knowledge registry (claim-level selection)."))
 def investigate_context(investigation_id: str, format: str = "json",
-                        ref: Optional[str] = None) -> str:
+                        ref: Optional[str] = None,
+                        knowledge_dirs: Optional[list[str]] = None) -> str:
     if format not in ("json", "markdown"):
         return _ok({"record_type": "error", "code": 2,
                     "message": "format must be json or markdown"})
@@ -187,7 +213,15 @@ def investigate_context(investigation_id: str, format: str = "json",
                     "message": "ref context currently supports json only"})
     def run():
         root = _auth(investigation_id)
-        return json.loads(K.context(ref=ref, fmt=format, root=root))
+        # Restrict knowledge_dirs to the investigation's own parent
+        # (the MCP surface must not scan arbitrary caller-supplied paths)
+        authorized = None
+        if knowledge_dirs:
+            parent = root.parent.resolve()
+            authorized = [d for d in knowledge_dirs
+                          if Path(d).resolve().is_relative_to(parent)]
+        return json.loads(K.context(ref=ref, fmt=format, root=root,
+                                     registry_dirs=authorized))
     return _guard(run)
 
 
