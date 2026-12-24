@@ -893,6 +893,25 @@ def cmd_export(args) -> int:
     return 0
 
 
+def cmd_export_lc(args) -> int:
+    """Export investigation into a Learning Contract store."""
+    from .lc_export import export_to_lc
+    root = find_root()
+    dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
+    try:
+        summary = export_to_lc(root, dest)
+    except Exception as e:
+        print(f"export-lc failed: {e}", file=sys.stderr)
+        return 1
+    if summary["validation_problems"]:
+        for p in summary["validation_problems"]:
+            print(f"VALIDATION: {p}", file=sys.stderr)
+        _print_json(summary)
+        return 3  # validation failure — do not let invalid exports pass silently
+    _print_json(summary)
+    return 0
+
+
 def cmd_share(args) -> int:
     """Export the investigation, create a private GitHub gist, and return
     a viewer URL + the raw bundle URL. Sharing becomes installing: the
@@ -1157,6 +1176,11 @@ def main() -> int:
     s = sub.add_parser("export")
     s.add_argument("--out", default=None, help="output path (default: investigation_bundle.json)")
     s.set_defaults(func=cmd_export)
+    s = sub.add_parser("export-lc",
+                       help="export investigation into a Learning Contract store")
+    s.add_argument("--dest", default=None,
+                   help="output directory (default: ./learning_contract/)")
+    s.set_defaults(func=cmd_export_lc)
     s = sub.add_parser("share")
     s.add_argument("--publish-gist", action="store_true", dest="publish_gist",
                    help="upload the bundle as a GitHub gist (default: local "
