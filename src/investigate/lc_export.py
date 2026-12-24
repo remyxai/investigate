@@ -411,6 +411,126 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   known_since=e.get("created_at", ""),
                   invalidation_reason="; ".join(meta.get("revalidation_guidance", [])) or None)
 
+    # --- Observations: explicitly captured measurements ----------------------
+    obs_id_map = {}
+    for e in led.entries():
+        if e["kind"] != "observation":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = f"lc_obs_{iid}_{e['id']}"
+        obs_id_map[e["id"]] = lc_id
+        # Map intervention_ref to LC intervention id
+        iv_ref = meta.get("intervention_ref")
+        lc_iv = None
+        if iv_ref:
+            try:
+                ref_parts = iv_ref.split(":")
+                ref_id = int(ref_parts[-1])
+                lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
+            except (ValueError, IndexError):
+                pass
+        store.add("observation",
+                  id=lc_id,
+                  investigation_id=iid,
+                  intervention_id=lc_iv or {"status": "unknown"},
+                  measured_property=meta.get("measured_property", "unknown"),
+                  value=meta.get("value"),
+                  conditions=meta.get("conditions", ""),
+                  instrument=meta.get("instrument", "unknown"),
+                  provenance=meta.get("provenance", "directly_observed"),
+                  created_at=e.get("created_at", ""),
+                  **({"established_scope": meta["established_scope"]}
+                     if meta.get("established_scope") else {}))
+
+    # --- Knowledge claims: explicitly captured findings ----------------------
+    claim_id_map = {}
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = f"lc_kc_{iid}_{e['id']}"
+        claim_id_map[e["id"]] = lc_id
+    # Two-pass for supersession (collect all IDs first)
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        lc_id = claim_id_map[e["id"]]
+        sup = meta.get("superseded_by")
+        sup_lc = claim_id_map.get(sup) if sup else None
+        # Map source refs to LC ids
+        source_lc = []
+        for ref in meta.get("source_refs", []):
+            if isinstance(ref, str) and ":" in ref:
+                kind_prefix, _, num = ref.partition(":")
+                try:
+                    ref_id = int(num)
+                    if kind_prefix == "observation" and ref_id in obs_id_map:
+                        source_lc.append(obs_id_map[ref_id])
+                    elif kind_prefix == "evidence" and ref_id in ev_id_map:
+                        source_lc.append(ev_id_map[ref_id])
+                    elif kind_prefix == "receipt" and ref_id in receipt_id_map:
+                        source_lc.append(receipt_id_map[ref_id])
+                    else:
+                        source_lc.append(ref)
+                except ValueError:
+                    source_lc.append(ref)
+            elif isinstance(ref, int):
+                if ref in obs_id_map:
+                    source_lc.append(obs_id_map[ref])
+                elif ref in ev_id_map:
+                    source_lc.append(ev_id_map[ref])
+        if not source_lc:
+            summary.setdefault("unsourced_claims", []).append(
+                meta.get("statement", "")[:60])
+            continue
+        store.add("knowledge_claim",
+                  id=lc_id,
+                  version=str(meta.get("version", 1)),
+                  statement=meta.get("statement", "")[:2000],
+                  knowledge_type=meta.get("knowledge_type", "scoped_finding"),
+                  source_evidence_refs=source_lc,
+                  derivation_method="investigation",
+                  applicability_conditions=meta.get("applicability_conditions", ""),
+                  exclusion_conditions=meta.get("exclusion_conditions", ""),
+                  adjudication_status=meta.get("adjudication_status", "unadjudicated"),
+                  **({"category": meta["category"]} if meta.get("category") else {}),
+                  **({"authority_class": meta["authority_class"]} if meta.get("authority_class") else {}),
+                  **({"authority_ref": meta["authority_ref"]} if meta.get("authority_ref") else {}),
+                  **({"established_scope": meta["established_scope"]} if meta.get("established_scope") else {}),
+                  **({"claim_scope": meta["claim_scope"]} if meta.get("claim_scope") else {}),
+                  **({"supersedes": claim_id_map[meta["supersedes"]]}
+                     if meta.get("supersedes") and meta["supersedes"] in claim_id_map else {}),
+                  **({"superseded_by": sup_lc} if sup_lc else {}))
+
+    # --- Knowledge applications: which claim influenced which decision -------
+    for e in led.entries():
+        if e["kind"] != "knowledge_application":
+            continue
+        meta = _doc(e)
+        if not meta:
+            continue
+        claim_eid = meta.get("claim_entry")
+        claim_lc = claim_id_map.get(claim_eid) if claim_eid else None
+        target_dp = dp_id_map.get(meta.get("target_decision"))
+        if not claim_lc or not target_dp:
+            continue
+        store.add("knowledge_application",
+                  id=f"lc_ka_{iid}_{e['id']}",
+                  knowledge_claim_id=claim_lc,
+                  knowledge_claim_version=str(meta.get("claim_version", 1)),
+                  target_decision_id=target_dp,
+                  applicability_assessment=meta.get("applicability_assessment", "uncertain"),
+                  applicability_rationale=meta.get("applicability_rationale", ""),
+                  action_influenced=meta.get("action_influenced", {"status": "unknown"}),
+                  revalidation_required=meta.get("revalidation_required", ""))
+
     # --- Validate the complete store ----------------------------------------
     problems = store.validate()
     manifest = store.manifest()
@@ -420,8 +540,16 @@ def export_to_lc(root: Path, dest: Path) -> dict:
 
     if not close_doc:
         summary["unavailable"].append("outcome (investigation not closed)")
-    summary["unavailable"].append("observation (explicit prospective capture needed; not extracted from artifacts)")
-    summary["unavailable"].append("knowledge_application (no cross-investigation application captured)")
+    # Report what's genuinely unavailable vs captured
+    obs_count = sum(1 for e in led.entries() if e["kind"] == "observation")
+    claim_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_claim")
+    app_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_application")
+    if obs_count == 0:
+        summary["unavailable"].append("observation (none captured — use 'investigate observe')")
+    if claim_count == 0 and not any(isinstance(presentation, dict) and presentation.get("discoveries") for _ in [None]):
+        summary["unavailable"].append("knowledge_claim (none captured — use 'investigate claim')")
+    if app_count == 0:
+        summary["unavailable"].append("knowledge_application (none captured — use 'investigate apply')")
     summary["derived"].append("decision_point.evidence_known (committed design only; not all chronological evidence)")
     summary["derived"].append("decision_point.eligible_actions (from hand/intervention mapping)")
 

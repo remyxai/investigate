@@ -1750,3 +1750,119 @@ def capture_audit(led: Ledger, pr: dict) -> dict:
             "external_executions": len(ext_execs),
             "receipts": len(receipts),
             "gaps": gaps}
+
+
+# --- explicit knowledge capture -------------------------------------------
+# Three record types that close the persistence loop: observations
+# (measurements with scope), knowledge claims (findings with supporting
+# evidence), and knowledge applications (which prior finding influenced
+# which decision). These are thin capture primitives — the intelligence
+# that decides what to capture is the agent, not this code.
+
+def record_observation(measured_property: str, value, conditions: str,
+                       instrument: str, provenance: str = "directly_observed",
+                       established_scope: Optional[str] = None,
+                       intervention_ref: Optional[str] = None,
+                       root=None) -> dict:
+    """Record an explicit measurement with its scope and provenance."""
+    led = Ledger(resolve_root(root))
+    try:
+        meta = {"measured_property": measured_property,
+                "value": value,
+                "conditions": conditions,
+                "instrument": instrument,
+                "provenance": provenance}
+        if established_scope:
+            meta["established_scope"] = established_scope
+        if intervention_ref:
+            meta["intervention_ref"] = intervention_ref
+        eid = led.entry_add("observation", 0.0, notes=json.dumps(meta))
+        return {"record_type": "observation", "entry": eid, **meta}
+    finally:
+        led.close()
+
+
+def record_claim(statement: str, knowledge_type: str,
+                 source_refs: list[str],
+                 applicability_conditions: str,
+                 exclusion_conditions: str,
+                 established_scope: Optional[str] = None,
+                 claim_scope: Optional[str] = None,
+                 category: Optional[str] = None,
+                 authority_class: Optional[str] = None,
+                 authority_ref: Optional[str] = None,
+                 supersedes: Optional[int] = None,
+                 root=None) -> dict:
+    """Record a scoped knowledge claim with its supporting evidence.
+
+    version is auto-incremented: if supersedes is given, the new claim
+    gets version = superseded.version + 1; otherwise version = 1.
+    """
+    led = Ledger(resolve_root(root))
+    try:
+        version = 1
+        if supersedes is not None:
+            prior = led.entry_get(supersedes)
+            if prior and prior["kind"] == "knowledge_claim":
+                prior_meta = json.loads(prior.get("notes") or "{}")
+                version = int(prior_meta.get("version", 0)) + 1
+                # mark the prior as superseded
+                prior_meta["superseded_by"] = "pending"
+                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                               (json.dumps(prior_meta), supersedes))
+        meta = {"version": version,
+                "statement": statement,
+                "knowledge_type": knowledge_type,
+                "source_refs": source_refs,
+                "applicability_conditions": applicability_conditions,
+                "exclusion_conditions": exclusion_conditions,
+                "adjudication_status": "unadjudicated"}
+        if established_scope:
+            meta["established_scope"] = established_scope
+        if claim_scope:
+            meta["claim_scope"] = claim_scope
+        if category:
+            meta["category"] = category
+        if authority_class:
+            meta["authority_class"] = authority_class
+        if authority_ref:
+            meta["authority_ref"] = authority_ref
+        if supersedes is not None:
+            meta["supersedes"] = supersedes
+        eid = led.entry_add("knowledge_claim", 0.0, notes=json.dumps(meta))
+        # finalize supersession
+        if supersedes is not None:
+            prior = led.entry_get(supersedes)
+            if prior:
+                prior_meta = json.loads(prior.get("notes") or "{}")
+                prior_meta["superseded_by"] = eid
+                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                               (json.dumps(prior_meta), supersedes))
+                led.db.commit()
+        return {"record_type": "knowledge_claim", "entry": eid,
+                "version": version, **{k: v for k, v in meta.items()
+                                       if k != "version"}}
+    finally:
+        led.close()
+
+
+def record_application(claim_entry: int, claim_version: int,
+                       target_decision: str,
+                       applicability: str, rationale: str,
+                       influenced: str, revalidation: str,
+                       root=None) -> dict:
+    """Record which prior finding influenced which decision."""
+    led = Ledger(resolve_root(root))
+    try:
+        meta = {"claim_entry": claim_entry,
+                "claim_version": claim_version,
+                "target_decision": target_decision,
+                "applicability_assessment": applicability,
+                "applicability_rationale": rationale,
+                "action_influenced": influenced,
+                "revalidation_required": revalidation}
+        eid = led.entry_add("knowledge_application", 0.0,
+                            notes=json.dumps(meta))
+        return {"record_type": "knowledge_application", "entry": eid, **meta}
+    finally:
+        led.close()
