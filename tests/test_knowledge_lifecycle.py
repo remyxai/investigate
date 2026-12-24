@@ -202,14 +202,10 @@ class TestCrossInvestigation:
         # Export WITHOUT including A's bundle
         dest_b = tmp_path / "lc_b"
         r = run("export-lc", "--dest", str(dest_b), cwd=inv_b)
-        summary = json.loads(r.stdout)
-        # The combined store should have validation problems (the claim
-        # ref genuinely dangles because A's records weren't imported)
-        has_dangling = (r.returncode == 3 or
-                       summary.get("validation_problems") or
-                       summary.get("unresolved_applications"))
-        assert has_dangling, \
-            "export without the referenced bundle should report integrity issues"
+        # Export must fail (nonzero): the unresolved application prevents
+        # a complete export
+        assert r.returncode != 0, \
+            "export without the referenced bundle should fail"
 
     def test_incorrect_claim_version_fails(self, tmp_path):
         """Referencing a claim with the wrong version should produce a

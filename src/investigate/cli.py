@@ -912,7 +912,17 @@ def cmd_export_lc(args) -> int:
         for p in summary["validation_problems"]:
             print(f"VALIDATION: {p}", file=sys.stderr)
         _print_json(summary)
-        return 3  # validation failure — do not let invalid exports pass silently
+        return 3
+    if summary.get("import_errors"):
+        for e in summary["import_errors"]:
+            print(f"IMPORT ERROR: {e}", file=sys.stderr)
+        _print_json(summary)
+        return 3
+    if summary.get("unresolved_applications"):
+        for u in summary["unresolved_applications"]:
+            print(f"UNRESOLVED: {u}", file=sys.stderr)
+        _print_json(summary)
+        return 3
     _print_json(summary)
     return 0
 
