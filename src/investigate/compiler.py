@@ -107,6 +107,9 @@ def compile_knowledge(question: str,
                 "source_evidence_refs": claim.get("source_evidence_refs", []),
                 "evidence_validity": claim.get("evidence_validity", []),
                 "relevance_score": score,
+                "applicability_assessed": False,  # keyword match only —
+                    # the compiler has NOT verified that the claim's stated
+                    # conditions hold in the current context
                 "investigation_id": inv_id,
                 "source_path": store_path,
                 "source": "registry",
@@ -127,8 +130,9 @@ def render_compiled_markdown(compiled: list[dict]) -> str:
         return ""
     lines = [
         "\n## Prior knowledge (compiled from registry)\n",
-        "*Selected claims relevant to this decision. Assess applicability "
-        "conditions before reliance.*\n",
+        "*Selected by topical relevance. Applicability has NOT been assessed — "
+        "verify the stated conditions hold in the current context before "
+        "relying on any finding.*\n",
     ]
     for c in compiled:
         superseded = ""

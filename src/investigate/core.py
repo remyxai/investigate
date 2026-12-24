@@ -1380,14 +1380,8 @@ def context(ref: Optional[str] = None, fmt: str = "json", root=None,
                 exclude_investigation=led.investigation_id())
             if compiled:
                 ctx["prior_knowledge"] = compiled
-                # Recompute the digest to cover compiled knowledge
-                import hashlib as _hl
-                ctx_for_digest = {k: v for k, v in ctx.items()
-                                  if k not in ("source",)}
-                canonical = json.dumps(ctx_for_digest, sort_keys=True,
-                                       ensure_ascii=False)
-                ctx["source"]["digest"] = _hl.sha256(
-                    canonical.encode()).hexdigest()
+                # Recompute using the SAME canonical digest function
+                C.recompute_digest(ctx)
     led.close()
     return C.render_context(ctx, fmt)
 
