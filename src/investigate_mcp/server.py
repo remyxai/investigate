@@ -96,8 +96,10 @@ def investigate_predict(question: str) -> str:
         record["similar_investigations"] = [
             {"claim_id": c["claim_id"], "version": c["version"],
              "statement": c["statement"][:150],
+             "relevance": c["relevance_score"],
              "investigation_id": c["investigation_id"],
-             "relevance": c["relevance_score"]}
+             "applicability_conditions": c.get("applicability_conditions"),
+             "exclusion_conditions": c.get("exclusion_conditions")}
             for c in compiled
         ]
     else:
@@ -211,8 +213,15 @@ def investigate_context(investigation_id: str, format: str = "json",
                     "message": "ref context currently supports json only"})
     def run():
         root = _auth(investigation_id)
+        # Restrict knowledge_dirs to the investigation's own parent
+        # (the MCP surface must not scan arbitrary caller-supplied paths)
+        authorized = None
+        if knowledge_dirs:
+            parent = root.parent.resolve()
+            authorized = [d for d in knowledge_dirs
+                          if Path(d).resolve().is_relative_to(parent)]
         return json.loads(K.context(ref=ref, fmt=format, root=root,
-                                     registry_dirs=knowledge_dirs))
+                                     registry_dirs=authorized))
     return _guard(run)
 
 

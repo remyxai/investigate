@@ -54,20 +54,22 @@ def compile_knowledge(question: str,
                       design_context: str,
                       registry: list[dict],
                       max_claims: int = 5,
-                      min_score: float = 0.1) -> list[dict]:
+                      min_score: float = 0.1,
+                      exclude_investigation: Optional[str] = None) -> list[dict]:
     """Select individual claims relevant to the current decision.
 
     Args:
         question: the investigation's question
         design_context: additional context from the design/prereg
-            (alternatives, critical unknowns, etc.)
         registry: the scanned registry entries
         max_claims: maximum claims to return
         min_score: minimum relevance threshold
+        exclude_investigation: investigation_id to exclude (prevents
+            self-reference — the current investigation's own claims
+            should not appear as prior knowledge)
 
     Returns a list of compiled claim entries, ranked by relevance,
-    with full epistemic qualifications preserved. Each entry includes
-    the originating investigation_id and store path for provenance.
+    with full epistemic qualifications preserved.
     """
     query_text = f"{question} {design_context}"
     query_tokens = _tokenize(query_text)
@@ -77,6 +79,9 @@ def compile_knowledge(question: str,
     candidates = []
     for entry in registry:
         inv_id = entry.get("investigation_id", "unknown")
+        # Exclude the current investigation's own claims
+        if exclude_investigation and inv_id == exclude_investigation:
+            continue
         store_path = entry.get("path", "")
         for claim in entry.get("claims", []):
             # Filter: drop superseded claims
@@ -148,7 +153,12 @@ def render_compiled_markdown(compiled: list[dict]) -> str:
         for ev in c.get("evidence_validity", []):
             if ev.get("conditions"):
                 lines.append(f"  - Evidence validity: {ev['conditions'][:120]}")
+            if ev.get("applicable_environments"):
+                lines.append(f"  - Environments: {ev['applicable_environments'][:120]}")
             if ev.get("invalidation_reason"):
                 lines.append(f"  - Revalidate when: {ev['invalidation_reason'][:120]}")
+        if c.get("source_evidence_refs"):
+            refs = ", ".join(f"`{r}`" for r in c["source_evidence_refs"][:5])
+            lines.append(f"  - Supporting evidence: {refs}")
         lines.append(f"  - From investigation: {c['investigation_id']}")
     return "\n".join(lines) + "\n"

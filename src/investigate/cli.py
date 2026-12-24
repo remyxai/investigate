@@ -1117,15 +1117,16 @@ def cmd_predict(args) -> int:
     search_dirs = _default_registry_dirs()
     reg = R.scan(search_dirs)
     if reg:
-        similar = R.find_relevant(args.question, reg, max_results=3)
+        from . import compiler as Comp
+        compiled = Comp.compile_knowledge(args.question, "", reg, max_claims=3)
         result["similar_investigations"] = [
-            {"investigation_id": s["investigation_id"],
-             "question": s["question"][:150],
-             "lifecycle": s["lifecycle"],
-             "relevance": s["relevance_score"],
-             "claims": len(s.get("claims", [])),
-             "path": s["path"]}
-            for s in similar
+            {"claim_id": c["claim_id"], "version": c["version"],
+             "statement": c["statement"][:150],
+             "relevance": c["relevance_score"],
+             "investigation_id": c["investigation_id"],
+             "applicability_conditions": c.get("applicability_conditions"),
+             "exclusion_conditions": c.get("exclusion_conditions")}
+            for c in compiled
         ]
     _print_json(result)
     return 0

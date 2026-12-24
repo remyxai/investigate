@@ -13,8 +13,10 @@ def _make_registry_with_garak_claims(tmp_path):
     """Create a registry with claims mimicking the garak investigation."""
     store = tmp_path / "garak_lc"
     store.mkdir(parents=True)
-    # v1: statistical equivalence (superseded by v2)
-    # v2: reproducibility finding (the current version)
+    # Two COMPLEMENTARY findings (not superseding):
+    # v1: statistical equivalence — what it establishes about distributions
+    # v2: seeded reproducibility — what it establishes about determinism
+    # Both should remain available; the compiler selects based on the decision.
     claims = [
         {"record_type": "knowledge_claim",
          "id": "lc_kc_inv_garak_11", "version": "1",
@@ -29,10 +31,9 @@ def _make_registry_with_garak_claims(tmp_path):
          "exclusion_conditions": "non-binary outcomes; other hardware/NumPy versions",
          "source_evidence_refs": ["lc_obs_inv_garak_10"],
          "derivation_method": "investigation",
-         "adjudication_status": "unadjudicated",
-         "superseded_by": "lc_kc_inv_garak_12"},
+         "adjudication_status": "unadjudicated"},
         {"record_type": "knowledge_claim",
-         "id": "lc_kc_inv_garak_12", "version": "2",
+         "id": "lc_kc_inv_garak_12", "version": "1",
          "investigation_id": "inv_garak",
          "statement": "Vectorized binomial is bit-identical across re-seeded calls; existing impl is LESS reproducible",
          "knowledge_type": "scoped_finding",
@@ -44,8 +45,7 @@ def _make_registry_with_garak_claims(tmp_path):
          "exclusion_conditions": "cross-version bit-identity unverified; re-baselining policy is a team decision",
          "source_evidence_refs": ["lc_obs_inv_garak_10"],
          "derivation_method": "investigation",
-         "adjudication_status": "unadjudicated",
-         "supersedes": "lc_kc_inv_garak_11"},
+         "adjudication_status": "unadjudicated"},
     ]
     (store / "knowledge_claims.jsonl").write_text(
         "\n".join(json.dumps(c) for c in claims) + "\n")
@@ -76,16 +76,58 @@ def _make_registry_with_garak_claims(tmp_path):
 
 
 class TestCompilerSelection:
-    def test_superseded_claims_filtered(self, tmp_path):
-        """v1 (superseded) should NOT appear; v2 should."""
+    def test_complementary_claims_both_selected(self, tmp_path):
+        """Complementary findings (distribution + reproducibility) should
+        BOTH be selected when the query spans both topics."""
         store = _make_registry_with_garak_claims(tmp_path)
         reg = scan([tmp_path])
         compiled = compile_knowledge(
-            "bootstrap confidence interval binary outcomes",
-            "vectorized binomial optimization", reg)
+            "bootstrap confidence interval binary outcomes reproducibility",
+            "vectorized binomial optimization seeded determinism", reg)
         ids = {c["claim_id"] for c in compiled}
-        assert "lc_kc_inv_garak_12" in ids, "v2 should be selected"
-        assert "lc_kc_inv_garak_11" not in ids, "v1 (superseded) should be filtered"
+        assert "lc_kc_inv_garak_11" in ids, "distribution claim should be selected"
+        assert "lc_kc_inv_garak_12" in ids, "reproducibility claim should be selected"
+
+    def test_genuine_supersession_filters(self, tmp_path):
+        """When a claim IS genuinely superseded (v2 corrects v1), only v2
+        should appear."""
+        store = tmp_path / "lc_sup"
+        store.mkdir()
+        claims = [
+            {"record_type": "knowledge_claim",
+             "id": "kc_v1", "version": "1", "investigation_id": "inv_s",
+             "statement": "Coverage deficit is 2.4pp",
+             "knowledge_type": "scoped_finding",
+             "source_evidence_refs": ["ev_s"],
+             "derivation_method": "measured",
+             "applicability_conditions": "seed 42",
+             "exclusion_conditions": "none",
+             "adjudication_status": "unadjudicated",
+             "superseded_by": "kc_v2"},
+            {"record_type": "knowledge_claim",
+             "id": "kc_v2", "version": "2", "investigation_id": "inv_s",
+             "statement": "Coverage deficit is 2.67pp (corrected arithmetic)",
+             "knowledge_type": "scoped_finding",
+             "source_evidence_refs": ["ev_s"],
+             "derivation_method": "measured",
+             "applicability_conditions": "seed 42",
+             "exclusion_conditions": "none",
+             "adjudication_status": "unadjudicated",
+             "supersedes": "kc_v1"},
+        ]
+        (store / "knowledge_claims.jsonl").write_text(
+            "\n".join(json.dumps(c) for c in claims) + "\n")
+        (store / "evidences.jsonl").write_text(json.dumps({
+            "record_type": "evidence", "id": "ev_s",
+            "investigation_id": "inv_s", "kind": "dataset",
+            "ref": "sha256:x", "description": "d",
+            "registered_by": "t", "registered_at": "2026-01-01T00:00:00Z"
+        }) + "\n")
+        reg = scan([tmp_path])
+        compiled = compile_knowledge("coverage deficit measurement", "", reg)
+        ids = {c["claim_id"] for c in compiled}
+        assert "kc_v2" in ids, "v2 (corrected) should be selected"
+        assert "kc_v1" not in ids, "v1 (superseded) should be filtered"
 
     def test_compiled_preserves_qualifications(self, tmp_path):
         store = _make_registry_with_garak_claims(tmp_path)
@@ -98,7 +140,6 @@ class TestCompilerSelection:
         assert "cross-version" in v2["exclusion_conditions"]
         assert v2["established_scope"] is not None
         assert v2["claim_scope"] is not None
-        assert v2["supersedes"] == "lc_kc_inv_garak_11"
         assert v2["investigation_id"] == "inv_garak"
 
     def test_evidence_validity_propagated(self, tmp_path):
@@ -164,15 +205,25 @@ class TestCompilerRendering:
         store = _make_registry_with_garak_claims(tmp_path)
         reg = scan([tmp_path])
         compiled = compile_knowledge(
-            "bootstrap binary outcomes reproducibility", "", reg)
+            "bootstrap binary outcomes reproducibility vectorized binomial", "", reg)
         md = render_compiled_markdown(compiled)
         assert "Applies when:" in md
         assert "Does NOT apply:" in md
         assert "Evidence validity:" in md
         assert "Revalidate when:" in md
-        assert "supersedes" in md.lower()
-        assert "candidate retrieval" not in md  # this is compiled, not raw retrieval
+        assert "Supporting evidence:" in md
+        assert "compiled from registry" in md.lower()
 
     def test_empty_compilation_returns_empty(self):
         md = render_compiled_markdown([])
         assert md == ""
+
+    def test_self_exclusion(self, tmp_path):
+        """The current investigation's own claims should not appear."""
+        store = _make_registry_with_garak_claims(tmp_path)
+        reg = scan([tmp_path])
+        compiled = compile_knowledge(
+            "bootstrap binary outcomes vectorized",
+            "", reg, exclude_investigation="inv_garak")
+        assert compiled == [], \
+            "current investigation's claims should be excluded"
