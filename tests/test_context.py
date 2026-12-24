@@ -214,6 +214,24 @@ class TestFormatsAndFiles:
             "preregistration:1"
 
 
+class TestDigestIdempotence:
+    def test_recompute_digest_is_idempotent(self, tmp_path):
+        """Recomputing the digest of an unchanged context produces the
+        same value — the reset-before-hash ensures this."""
+        init_with_prereg(tmp_path, lock=True)
+        ctx1 = json.loads(run("context", cwd=tmp_path).stdout)
+        digest1 = ctx1["source"]["digest"]
+        # Recompute via the shared function
+        from investigate.context import recompute_digest
+        recompute_digest(ctx1)
+        assert ctx1["source"]["digest"] == digest1, \
+            "recomputed digest differs from original"
+        # And again
+        recompute_digest(ctx1)
+        assert ctx1["source"]["digest"] == digest1, \
+            "third computation differs"
+
+
 class TestProjectionContent:
     def test_active_evidence_supersession_and_missing_body(self, tmp_path):
         init_with_prereg(tmp_path, lock=True)
