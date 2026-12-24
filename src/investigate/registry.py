@@ -151,6 +151,8 @@ def index_store(store_path: Path) -> list[dict]:
             ev_validity_by_ref.setdefault(ref, []).append({
                 "conditions": evv.get("conditions"),
                 "applicable_versions": evv.get("applicable_versions"),
+                "applicable_environments": evv.get("applicable_environments"),
+                "known_since": evv.get("known_since"),
                 "invalidation_reason": evv.get("invalidation_reason"),
             })
     for _iid, inv in by_investigation.items():
@@ -229,6 +231,27 @@ def scan(search_dirs: list[Path],
             lc_child = child / "learning_contract"
             if lc_child.is_dir():
                 _try_index(lc_child)
+    # Deduplicate across stores: if the same claim (id + version) appears
+    # in multiple scanned stores, keep one and report conflicts
+    seen_claims: dict[tuple, dict] = {}  # (id, version) -> first entry
+    conflicts = []
+    for entry in registry:
+        deduped = []
+        for c in entry.get("claims", []):
+            key = (c["id"], c["version"])
+            if key in seen_claims:
+                prior = seen_claims[key]
+                if prior.get("statement") != c.get("statement"):
+                    conflicts.append(f"{c['id']}:v{c['version']} conflicts across stores")
+                continue  # skip duplicate
+            seen_claims[key] = c
+            deduped.append(c)
+        entry["claims"] = deduped
+    if conflicts:
+        for entry in registry:
+            entry.setdefault("conflicts", []).extend(
+                [c for c in conflicts if any(
+                    cl["id"] in c for cl in entry.get("claims", []))])
     return registry
 
 
@@ -275,11 +298,11 @@ def auto_discover_bundles(root: Path, registry: list[dict],
                           ledger_entries: list[dict]) -> list[Path]:
     """Discover LC stores for cross-investigation reference resolution.
 
-    Resolves by EXACT claim identity: parses the claim_ref from
-    knowledge_application entries, finds the registry entry containing
-    that exact claim ID, and returns its store path.
+    Resolves by EXACT claim identity AND version: parses the claim_ref
+    and version from knowledge_application entries, finds the registry
+    entry containing that exact claim ID with matching version.
     """
-    needed_claim_ids = set()
+    needed_claims: set[tuple[str, str]] = set()  # (id, version)
     for e in ledger_entries:
         if e.get("kind") != "knowledge_application":
             continue
@@ -288,13 +311,14 @@ def auto_discover_bundles(root: Path, registry: list[dict],
         except json.JSONDecodeError:
             continue
         ref = meta.get("claim_ref", "")
+        version = str(meta.get("claim_version", "1"))
         if isinstance(ref, str) and ref.startswith("lc_kc_"):
-            needed_claim_ids.add(ref)
-    if not needed_claim_ids:
+            needed_claims.add((ref, version))
+    if not needed_claims:
         return []
     bundles = set()
     for entry in registry:
-        entry_claim_ids = {c["id"] for c in entry.get("claims", [])}
-        if needed_claim_ids & entry_claim_ids:
+        entry_claims = {(c["id"], c["version"]) for c in entry.get("claims", [])}
+        if needed_claims & entry_claims:
             bundles.add(Path(entry["path"]))
     return sorted(bundles)

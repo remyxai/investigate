@@ -232,6 +232,15 @@ class TestCLI:
         assert len(out["results"]) >= 1
 
 
+try:
+    from learning_contract.contract import Contract as _LC
+    HAS_LC = True
+except ImportError:
+    HAS_LC = False
+
+
+@pytest.mark.skipif(not HAS_LC,
+                    reason="learning-contract not installed")
 class TestActualExport:
     """Test against stores produced by investigate export-lc, not hand-
     authored fixtures. This is the interoperability acceptance test."""

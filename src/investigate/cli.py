@@ -969,7 +969,9 @@ def cmd_context(args) -> int:
     # Enrich with prior knowledge from the registry
     if getattr(args, "with_knowledge", False) and not args.ref:
         from . import registry as R
-        search_dirs = _default_registry_dirs()
+        scan_dirs = getattr(args, "context_scan_dir", None)
+        search_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
+            else _default_registry_dirs()
         reg = R.scan(search_dirs)
         if reg:
             led = Ledger(find_root())
@@ -1498,6 +1500,9 @@ def main() -> int:
                    help="resolve one stable reference through the safe allowlist")
     s.add_argument("--with-knowledge", action="store_true", dest="with_knowledge",
                    help="include relevant prior claims from the local registry")
+    s.add_argument("--scan-dir", action="append", dest="context_scan_dir",
+                   help="directory to scan for prior knowledge (repeatable; "
+                        "used with --with-knowledge)")
     s.set_defaults(func=cmd_context)
     s = sub.add_parser("resume"); s.set_defaults(func=cmd_resume)
     s = sub.add_parser("close"); s.add_argument("--outcome", required=True)
