@@ -1766,8 +1766,13 @@ def record_observation(measured_property: str, value, conditions: str,
                        root=None) -> dict:
     """Record an explicit measurement with its scope and provenance.
 
-    Validates at capture time: intervention_ref, when given, must resolve
-    to an existing execution entry in the ledger."""
+    intervention_ref is required (the LC contract requires it): the
+    execution that produced this measurement must be recorded first.
+    Validates at capture time."""
+    if not intervention_ref:
+        raise InvestigateError(
+            "intervention_ref is required: record the execution that produced "
+            "this measurement first (investigate run / record-external)", 2)
     led = Ledger(resolve_root(root))
     try:
         if intervention_ref:
@@ -1923,5 +1928,19 @@ def record_application(claim_ref: str, claim_version: int,
         eid = led.entry_add("knowledge_application", 0.0,
                             notes=json.dumps(meta))
         return {"record_type": "knowledge_application", "entry": eid, **meta}
+    finally:
+        led.close()
+
+
+def record_decision(label: str, objective: str = "", root=None) -> dict:
+    """Record an explicit engineering decision for knowledge application.
+
+    Creates a decisions table entry that can be referenced by 'apply'.
+    This is the lightweight alternative to full dispatch — when you're
+    making a decision informed by prior knowledge, not spawning an agent."""
+    led = Ledger(resolve_root(root))
+    try:
+        did = led.decision_add(label)
+        return {"record_type": "decision", "id": did, "label": label}
     finally:
         led.close()

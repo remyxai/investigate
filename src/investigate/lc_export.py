@@ -63,7 +63,8 @@ def _design_at_time(led, design_ev_ids: dict, timestamp: str,
     return design_ev_ids[best[0]]
 
 
-def export_to_lc(root: Path, dest: Path) -> dict:
+def export_to_lc(root: Path, dest: Path,
+                 include_bundles: Optional[list[Path]] = None) -> dict:
     """Export an investigate ledger into a learning-contract store.
 
     Returns a summary dict with record counts, validation problems,
@@ -80,6 +81,32 @@ def export_to_lc(root: Path, dest: Path) -> dict:
     store = Contract(dest, create=True)
     iid = led.investigation_id() or "unknown"
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
+
+    # --- Import referenced knowledge from external bundles ------------------
+    # When include_bundles is supplied, records from those LC stores are
+    # copied into the destination store BEFORE this investigation's records.
+    # This resolves cross-investigation claim refs: investigation B's
+    # application can reference investigation A's exact claim version, and
+    # the combined store validates cleanly without suppressing dangling refs.
+    imported_records = 0
+    for bundle_path in (include_bundles or []):
+        try:
+            ext_store = Contract(bundle_path)
+            for rtype in ("evidence", "observation", "intervention",
+                          "decision_point", "knowledge_claim",
+                          "knowledge_application", "outcome",
+                          "adjudication", "evidence_validity"):
+                for rec in ext_store.all(rtype):
+                    try:
+                        store.add(rtype, **{k: v for k, v in rec.items()
+                                            if k != "record_type"})
+                        imported_records += 1
+                    except Exception:
+                        pass  # duplicate IDs from re-import are silently skipped
+        except Exception as e:
+            summary.setdefault("import_errors", []).append(str(e)[:200])
+    if imported_records:
+        summary["imported_external_records"] = imported_records
 
     # --- Evidence: committed designs (ALL preregs, not just latest) ----------
     pr = led.prereg_latest()
@@ -264,7 +291,13 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
             evidence_known = ["no_evidence_registered"]
-        # Selected action
+        # Eligible actions: the hand's intervention if dispatched, or any
+        # local intervention if this is a decide-apply decision
+        if d["id"] in iv_id_map:
+            eligible = [iv_id_map[d["id"]]]
+        else:
+            local_ivs = list(iv_id_map.values())
+            eligible = local_ivs[:1] if local_ivs else [{"status": "unknown"}]
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
         store.add("decision_point",
                   id=lc_id,
@@ -273,7 +306,7 @@ def export_to_lc(root: Path, dest: Path) -> dict:
                   objective=d.get("label", "unknown"),
                   evidence_known=evidence_known,
                   uncertainty_summary=f"Decision {d['id']} under investigation",
-                  eligible_actions=[iv_id_map[d["id"]]] if d["id"] in iv_id_map else [selected] if isinstance(selected, str) else ["none"],
+                  eligible_actions=eligible,
                   selected_action=selected if isinstance(selected, str) else {"status": "unknown"},
                   selection_rationale={"status": "unknown"},
                   selection_policy="investigate",
@@ -530,29 +563,11 @@ def export_to_lc(root: Path, dest: Path) -> dict:
         if not target_dp and target.startswith("lc_"):
             target_dp = target
         if not target_dp:
-            # For cross-investigation applications without a local DP,
-            # create a minimal synthetic decision point representing the
-            # knowledge-application decision itself
-            synth_dp = f"lc_dp_{iid}_apply_{e['id']}"
-            known = [design_ev_id] if design_ev_id else ["no_evidence"]
-            # eligible_actions must reference interventions
-            local_ivs = list(iv_id_map.values())
-            eligible = local_ivs[:1] if local_ivs else [{"status": "unknown"}]
-            store.add("decision_point",
-                      id=synth_dp,
-                      investigation_id=iid,
-                      sequence=0,
-                      objective=f"Apply prior knowledge: {meta.get('action_influenced', '')[:200]}",
-                      evidence_known=known,
-                      uncertainty_summary=meta.get("applicability_rationale", ""),
-                      eligible_actions=eligible,
-                      selected_action={"status": "unknown"},
-                      selection_rationale=meta.get("applicability_rationale",
-                                                   {"status": "unknown"}),
-                      selection_policy="knowledge_application",
-                      selection_policy_version="1",
-                      created_at=e.get("created_at", ""))
-            target_dp = synth_dp
+            # No local or external DP resolves — report the gap honestly
+            summary.setdefault("unresolved_applications", []).append(
+                f"application {e['id']}: decision {target!r} not resolvable "
+                f"(record the decision explicitly with 'investigate apply')")
+            continue
         # For cross-investigation claims, the ref is external — we record
         # it verbatim in the application record. The contract's validation
         # will flag it as dangling within THIS store, which is expected
@@ -575,25 +590,9 @@ def export_to_lc(root: Path, dest: Path) -> dict:
 
     # --- Validate the complete store ----------------------------------------
     problems = store.validate()
-    # Cross-investigation applications have external claim refs that are
-    # expected to dangle within this store (the claim lives in another
-    # investigation's store). Separate these from genuine integrity issues.
-    cross_refs = set()
-    for e in led.entries():
-        if e["kind"] == "knowledge_application":
-            meta = _doc(e)
-            if meta and meta.get("cross_investigation"):
-                ref = meta.get("claim_ref", "")
-                if isinstance(ref, str):
-                    cross_refs.add(ref)
-    local_problems = [p for p in problems
-                      if not any(xr in p for xr in cross_refs)]
-    external_refs = [p for p in problems if p not in local_problems]
     manifest = store.manifest()
     summary["record_counts"] = manifest["record_counts"]
-    summary["validation_problems"] = local_problems
-    if external_refs:
-        summary["external_refs"] = external_refs
+    summary["validation_problems"] = problems
     summary["total_records"] = sum(manifest["record_counts"].values())
 
     if not close_doc:

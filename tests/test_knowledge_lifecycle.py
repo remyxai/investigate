@@ -78,23 +78,12 @@ class TestCrossInvestigation:
         inv_b = tmp_path / "inv_b"
         inv_b.mkdir()
         init_with_prereg(inv_b, lock=True)
-        # Apply A's claim to B's first decision (using stable LC identity)
-        r = run("apply",
-                "--claim", f"{lc_claim_id}:{lc_claim_ver}",
-                "--decision", "d_design_lock",
-                "--applicability", "applicable",
-                "--rationale", "same estimator config; validity conditions hold",
-                "--influenced", "reused coverage measurement without re-running",
-                "--revalidation", "on estimator config change",
-                cwd=inv_b)
-        assert r.returncode == 0, r.stderr
-        app_out = json.loads(r.stdout)
-        assert app_out["cross_investigation"] is True
-        # B captures its own complementary observation
+        # B executes its own work (creates a decision entry)
         r = run("run", "--rung", "0", "--timeout", "5", "echo", "reproducibility",
                 cwd=inv_b)
         assert r.returncode == 0
         exec_b = json.loads(r.stdout)
+        # B captures an observation from its execution
         r = run("observe", "true",
                 "--property", "seeded_reproducibility",
                 "--conditions", "seed=42, 3 runs, 2 processes",
@@ -115,22 +104,50 @@ class TestCrossInvestigation:
                 "--exclusions", "cross-version identity unverified",
                 cwd=inv_b)
         assert r.returncode == 0
-        # Close and export B
+        # Apply A's claim to B's investigation using a recorded decision
+        r_dec = run("decide-apply", "Assess whether A's coverage finding applies here",
+                     cwd=inv_b)
+        assert r_dec.returncode == 0, r_dec.stderr
+        b_decision_id = json.loads(r_dec.stdout)["id"]
+        r = run("apply",
+                "--claim", f"{lc_claim_id}:{lc_claim_ver}",
+                "--decision", b_decision_id,
+                "--applicability", "applicable",
+                "--rationale", "same estimator config; validity conditions hold",
+                "--influenced", "reused coverage measurement without re-running",
+                "--revalidation", "on estimator config change",
+                cwd=inv_b)
+        assert r.returncode == 0, r.stderr
+        app_out = json.loads(r.stdout)
+        assert app_out["cross_investigation"] is True
+        # Close and export B, INCLUDING A's portable store to resolve
+        # cross-investigation claim refs (no suppression — actual resolution)
         run("close", "--outcome", "adopt", "--rationale", "reproducibility confirmed",
             cwd=inv_b)
         dest_b = tmp_path / "lc_b"
-        r = run("export-lc", "--dest", str(dest_b), cwd=inv_b)
+        r = run("export-lc", "--dest", str(dest_b),
+                "--include-bundle", str(dest_a), cwd=inv_b)
         assert r.returncode == 0, r.stderr
         summary_b = json.loads(r.stdout)
         assert summary_b["validation_problems"] == [], summary_b
-        # B's store should have knowledge_application referencing A's claim
+        assert summary_b.get("imported_external_records", 0) > 0
+        # Reopen the combined store in a fresh process and validate
         store_b = Contract(dest_b)
+        problems = store_b.validate()
+        assert problems == [], f"combined store has integrity issues: {problems}"
+        # B's store includes A's claim (resolved, not suppressed)
+        claims = store_b.all("knowledge_claim")
+        claim_ids = {c["id"] for c in claims}
+        assert lc_claim_id in claim_ids, \
+            f"A's claim {lc_claim_id} not found in combined store"
+        # B's application references A's claim and validates
         apps = store_b.all("knowledge_application")
         assert len(apps) >= 1
         assert apps[0]["knowledge_claim_id"] == lc_claim_id
-        # B's observations and claims are present
-        assert len(store_b.all("observation")) >= 1
-        assert len(store_b.all("knowledge_claim")) >= 1
+        # Both investigations' observations are present
+        assert len(store_b.all("observation")) >= 2  # A's + B's
+        # Both investigations' claims are present
+        assert len(claims) >= 2  # A's + B's
 
     def test_capture_validates_intervention_ref(self, tmp_path):
         """observe with an invalid intervention_ref is refused."""
@@ -141,6 +158,50 @@ class TestCrossInvestigation:
                 "--intervention-ref", "direct_execution:99999",
                 cwd=tmp_path)
         assert r.returncode != 0
+
+    def test_observe_requires_intervention_ref(self, tmp_path):
+        """observe without --intervention-ref is refused."""
+        init_with_prereg(tmp_path, lock=True)
+        r = run("observe", "42",
+                "--property", "x", "--conditions", "c",
+                "--instrument", "i",
+                cwd=tmp_path)
+        assert r.returncode != 0
+        assert "intervention_ref" in r.stderr
+
+    def test_cross_ref_without_bundle_fails_validation(self, tmp_path):
+        """Exporting B without A's bundle should produce validation problems
+        (the cross-investigation claim ref genuinely dangles)."""
+        inv_a = tmp_path / "a"; inv_a.mkdir()
+        init_with_prereg(inv_a, lock=True)
+        r = run("run", "--rung", "0", "--timeout", "5", "echo", "x", cwd=inv_a)
+        exec_a = json.loads(r.stdout)
+        run("observe", "1", "--property", "x", "--conditions", "c",
+            "--instrument", "i", "--scope", "s",
+            "--intervention-ref", f"direct_execution:{exec_a['entry']}",
+            cwd=inv_a)
+        run("claim", "finding A", "--type", "scoped_finding",
+            "--sources", "observation:2", "--applicability", "a",
+            "--exclusions", "e", cwd=inv_a)
+        run("close", "--outcome", "adopt", "--rationale", "done", cwd=inv_a)
+        dest_a = tmp_path / "lc_a"
+        run("export-lc", "--dest", str(dest_a), cwd=inv_a)
+        store_a = Contract(dest_a)
+        lc_id = store_a.all("knowledge_claim")[0]["id"]
+        # B references A's claim
+        inv_b = tmp_path / "b"; inv_b.mkdir()
+        init_with_prereg(inv_b, lock=True)
+        run("apply", "--claim", f"{lc_id}:1", "--decision", "d_lock",
+            "--applicability", "applicable", "--rationale", "test",
+            "--influenced", "reused", "--revalidation", "on change", cwd=inv_b)
+        run("close", "--outcome", "adopt", "--rationale", "done", cwd=inv_b)
+        # Export WITHOUT including A's bundle
+        dest_b = tmp_path / "lc_b"
+        r = run("export-lc", "--dest", str(dest_b), cwd=inv_b)
+        summary = json.loads(r.stdout)
+        # The application should be reported as unresolved (not silently dropped)
+        assert summary.get("unresolved_applications"), \
+            "export without the referenced bundle should report unresolved applications"
 
     def test_claim_requires_sources(self, tmp_path):
         """claim without --sources is refused."""
@@ -154,8 +215,12 @@ class TestCrossInvestigation:
     def test_claim_supersession_validates_target(self, tmp_path):
         """--supersedes pointing to a nonexistent entry is refused."""
         init_with_prereg(tmp_path, lock=True)
+        r = run("run", "--rung", "0", "--timeout", "5", "echo", "x", cwd=tmp_path)
+        exec_out = json.loads(r.stdout)
         r = run("observe", "1", "--property", "x", "--conditions", "c",
-                "--instrument", "i", cwd=tmp_path)
+                "--instrument", "i",
+                "--intervention-ref", f"direct_execution:{exec_out['entry']}",
+                cwd=tmp_path)
         obs = json.loads(r.stdout)
         r = run("claim", "finding",
                 "--type", "scoped_finding",

@@ -894,12 +894,17 @@ def cmd_export(args) -> int:
 
 
 def cmd_export_lc(args) -> int:
-    """Export investigation into a Learning Contract store."""
+    """Export investigation into a Learning Contract store.
+
+    With --include-bundle, referenced claims from other investigations are
+    resolved by importing their portable LC store into the combined output.
+    The resulting store validates without dangling cross-investigation refs."""
     from .lc_export import export_to_lc
     root = find_root()
     dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
+    bundles = [Path(b) for b in (args.include_bundle or [])]
     try:
-        summary = export_to_lc(root, dest)
+        summary = export_to_lc(root, dest, include_bundles=bundles or None)
     except Exception as e:
         print(f"export-lc failed: {e}", file=sys.stderr)
         return 1
@@ -1037,7 +1042,10 @@ def cmd_apply(args) -> int:
 
     --claim accepts either a local entry ID (11 or 11:1) or a stable LC
     identity from another investigation (lc_kc_inv_abc_11:1) for
-    cross-investigation knowledge application."""
+    cross-investigation knowledge application.
+
+    --decision must reference a decision recorded with 'investigate decide-apply'
+    or created by dispatch."""
     # Parse claim ref: either "ENTRY_ID:VERSION" or "LC_ID:VERSION"
     claim_ref = args.claim
     claim_version = 1
@@ -1254,6 +1262,9 @@ def main() -> int:
                        help="export investigation into a Learning Contract store")
     s.add_argument("--dest", default=None,
                    help="output directory (default: ./learning_contract/)")
+    s.add_argument("--include-bundle", action="append", dest="include_bundle",
+                   help="path to another investigation's LC store to include "
+                        "(resolves cross-investigation claim refs; repeatable)")
     s.set_defaults(func=cmd_export_lc)
     s = sub.add_parser("share")
     s.add_argument("--publish-gist", action="store_true", dest="publish_gist",
@@ -1320,6 +1331,13 @@ def main() -> int:
     s.add_argument("--revalidation", required=True,
                    help="what would warrant re-assessing applicability")
     s.set_defaults(func=cmd_apply)
+
+    s = sub.add_parser("decide-apply",
+                       help="record an explicit decision for knowledge application")
+    s.add_argument("label", help="short description of the decision")
+    s.set_defaults(func=lambda args: (
+        _print_json(K.record_decision(args.label)) or 0
+    ))
 
     s = sub.add_parser("ledger"); s.set_defaults(func=cmd_ledger)
     s = sub.add_parser("episodes",
