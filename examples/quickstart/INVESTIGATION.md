@@ -2,7 +2,7 @@
 
 A complete walkthrough: `investigate init` → gather → decide → challenge →
 lock → arm → dispatch → close. Reproducible on any machine with Python
-3.9+ and a coding-agent CLI. Budget: 15 min, zero dependencies.
+3.10+ and a coding-agent CLI. Budget: 15 min, zero dependencies.
 
 ## The question
 

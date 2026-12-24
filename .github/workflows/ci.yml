@@ -118,10 +118,23 @@ jobs:
           pip install -e ".[test,lc]"
       - name: Run the integration tests (a skip fails the job)
         run: |
-          set -e
+          set -euo pipefail
           python -m pytest tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
             tests/test_registry.py tests/test_compiler.py -q --no-header | tee /tmp/lc-tests.txt
           if grep -qE '[0-9]+ skipped' /tmp/lc-tests.txt; then
             echo "::error::integration tests were skipped — Learning Contract wheel not exercised"
             exit 1
           fi
+      - name: Run the knowledge-reuse example end-to-end
+        run: |
+          set -euo pipefail
+          python examples/knowledge-reuse/make_example.py /tmp/reuse_demo
+          python -c "
+          from learning_contract.contract import Contract
+          c = Contract('/tmp/reuse_demo/lc_b')
+          p = c.validate()
+          assert not p, f'combined store failed: {p}'
+          assert len(c.all('knowledge_claim')) >= 2
+          assert len(c.all('knowledge_application')) >= 1
+          print('Knowledge-reuse example: OK')
+          "
