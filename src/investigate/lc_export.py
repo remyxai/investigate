@@ -313,10 +313,9 @@ def export_to_lc(root: Path, dest: Path,
         if d["id"] in iv_id_map:
             eligible = [iv_id_map[d["id"]]]
         else:
-            # Decide-apply: the investigation's recorded interventions are
-            # the work context. If none, fall back to evidence_known.
-            all_local = list(set(iv_id_map.values()))
-            eligible = all_local if all_local else evidence_known
+            # Decide-apply: no intervention was formally proposed.
+            # Use the unknown marker (LC spec now permits this).
+            eligible = {"status": "not_exposed"}
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
         store.add("decision_point",
                   id=lc_id,

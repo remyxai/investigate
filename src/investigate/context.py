@@ -896,19 +896,19 @@ def build_context(ledger: Ledger) -> dict:
             "exhausted": exhausted,
         },
     }
-    canonical = json.dumps(context, ensure_ascii=False, sort_keys=True,
-                           separators=(",", ":"))
-    context["source"]["digest"] = hashlib.sha256(canonical.encode()).hexdigest()
+    # Use the shared recompute_digest for idempotent hashing
+    recompute_digest(context)
     return context
 
 
 def recompute_digest(context: dict) -> None:
     """Recompute the canonical digest after modifying the context.
 
-    Uses the SAME serialization rules as build_context() so digests
-    are always comparable. Called by core.context() after adding
-    compiled prior knowledge.
+    Resets the digest field to None before hashing so that the same
+    context always produces the same digest (idempotent). Uses the
+    SAME serialization rules as build_context().
     """
+    context["source"]["digest"] = None  # reset before hashing
     canonical = json.dumps(context, ensure_ascii=False, sort_keys=True,
                            separators=(",", ":"))
     context["source"]["digest"] = hashlib.sha256(canonical.encode()).hexdigest()

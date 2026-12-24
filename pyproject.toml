@@ -18,7 +18,7 @@ Repository = "https://github.com/remyxai/investigate"
 [project.optional-dependencies]
 test = ["pytest>=7", "PyYAML>=6", "mcp>=1.2,<2"]
 mcp = ["mcp>=1.2,<2"]
-lc = ["learning-contract @ git+https://github.com/remyxai/learning-contract.git@cc9e2162"]
+lc = ["learning-contract @ git+https://github.com/remyxai/learning-contract.git@fix/eligible-actions-unknown"]
 
 [project.scripts]
 investigate = "investigate.cli:main"
