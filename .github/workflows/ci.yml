@@ -98,3 +98,30 @@ jobs:
           print("viewer assets:", [v.name for v in viewers][:3])
           EOF
           echo SMOKE_OK
+
+  lc-integration:
+    # The Learning Contract integration tests skip silently when the package
+    # is absent, so a green `test` job alone proves nothing about the
+    # integration. This job installs the exact published learning-contract
+    # release wheel and fails if any integration test was skipped.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install the published Learning Contract wheel, then Investigate against it
+        run: |
+          set -e
+          pip install "learning-contract==0.1.0a1"
+          pip show learning-contract | grep -qx "Version: 0.1.0a1"
+          pip install -e ".[test,lc]"
+      - name: Run the integration tests (a skip fails the job)
+        run: |
+          set -e
+          python -m pytest tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
+            tests/test_registry.py tests/test_compiler.py -q --no-header | tee /tmp/lc-tests.txt
+          if grep -qE '[0-9]+ skipped' /tmp/lc-tests.txt; then
+            echo "::error::integration tests were skipped — Learning Contract wheel not exercised"
+            exit 1
+          fi
