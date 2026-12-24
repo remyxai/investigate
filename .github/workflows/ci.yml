@@ -102,29 +102,18 @@ jobs:
   lc-integration:
     # The Learning Contract integration tests skip silently when the package
     # is absent, so a green `test` job alone proves nothing about the
-    # integration. This job builds the pinned Learning Contract
-    # release-candidate wheel, installs that exact wheel, and fails if any
-    # integration test was skipped.
+    # integration. This job installs the exact published learning-contract
+    # release wheel and fails if any integration test was skipped.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: remyxai/learning-contract
-          ref: 618a129c525d3adbada1cbba6eff3a34246d81e5
-          path: learning-contract
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Build the Learning Contract release-candidate wheel
-        run: |
-          pip install build
-          python -m build --wheel -o /tmp/lc-dist learning-contract/
-      - name: Install the exact RC wheel, then Investigate against it
+      - name: Install the published Learning Contract wheel, then Investigate against it
         run: |
           set -e
-          pip install /tmp/lc-dist/*.whl
+          pip install "learning-contract==0.1.0a1"
           pip show learning-contract | grep -qx "Version: 0.1.0a1"
           pip install -e ".[test,lc]"
       - name: Run the integration tests (a skip fails the job)
