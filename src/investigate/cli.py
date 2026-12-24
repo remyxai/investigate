@@ -906,7 +906,9 @@ def cmd_export_lc(args) -> int:
     # Auto-discover bundles from the registry when no manual bundles given
     if not bundles and not args.no_auto_discover:
         from . import registry as R
-        search_dirs = _default_registry_dirs()
+        scan_dirs = getattr(args, "export_scan_dir", None)
+        search_dirs = [Path(d) for d in scan_dirs] if scan_dirs \
+            else _default_registry_dirs()
         reg = R.scan(search_dirs)
         if reg:
             led = Ledger(root)
@@ -1397,6 +1399,9 @@ def main() -> int:
                         "(resolves cross-investigation claim refs; repeatable)")
     s.add_argument("--no-auto-discover", action="store_true", dest="no_auto_discover",
                    help="disable automatic discovery of referenced bundles from the registry")
+    s.add_argument("--scan-dir", action="append", dest="export_scan_dir",
+                   help="directory to scan for prior knowledge (repeatable; "
+                        "used for auto-discovery)")
     s.set_defaults(func=cmd_export_lc)
     s = sub.add_parser("share")
     s.add_argument("--publish-gist", action="store_true", dest="publish_gist",

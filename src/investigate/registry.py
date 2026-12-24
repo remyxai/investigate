@@ -232,8 +232,10 @@ def scan(search_dirs: list[Path],
             if lc_child.is_dir():
                 _try_index(lc_child)
     # Deduplicate across stores: if the same claim (id + version) appears
-    # in multiple scanned stores, keep one and report conflicts
-    seen_claims: dict[tuple, dict] = {}  # (id, version) -> first entry
+    # in multiple scanned stores, keep one and report conflicts.
+    # Compare COMPLETE canonical records (not just statements) — different
+    # applicability, evidence, or authority = a genuine conflict.
+    seen_claims: dict[tuple, dict] = {}  # (id, version) -> first claim
     conflicts = []
     for entry in registry:
         deduped = []
@@ -241,17 +243,28 @@ def scan(search_dirs: list[Path],
             key = (c["id"], c["version"])
             if key in seen_claims:
                 prior = seen_claims[key]
-                if prior.get("statement") != c.get("statement"):
-                    conflicts.append(f"{c['id']}:v{c['version']} conflicts across stores")
+                # Canonical comparison: all fields that constitute the claim
+                canon_fields = ("statement", "applicability_conditions",
+                                "exclusion_conditions", "established_scope",
+                                "claim_scope", "source_evidence_refs",
+                                "authority_class", "adjudication_status")
+                if any(prior.get(f) != c.get(f) for f in canon_fields):
+                    conflicts.append({
+                        "claim_id": c["id"], "version": c["version"],
+                        "detail": "conflicting content across stores"})
                 continue  # skip duplicate
             seen_claims[key] = c
             deduped.append(c)
         entry["claims"] = deduped
+    # Exclude conflicting claims from automatic selection and report them
+    conflict_ids = {(cf["claim_id"], cf["version"]) for cf in conflicts}
     if conflicts:
         for entry in registry:
-            entry.setdefault("conflicts", []).extend(
-                [c for c in conflicts if any(
-                    cl["id"] in c for cl in entry.get("claims", []))])
+            entry["claims"] = [c for c in entry["claims"]
+                               if (c["id"], c["version"]) not in conflict_ids]
+            entry["conflicts"] = [cf for cf in conflicts
+                                  if any(c["id"] == cf["claim_id"]
+                                         for c in entry.get("claims", []))]
     return registry
 
 
