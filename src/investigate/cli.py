@@ -982,23 +982,41 @@ def cmd_context(args) -> int:
                     {"investigation_id": r["investigation_id"],
                      "question": r["question"][:150],
                      "relevance": r["relevance_score"],
-                     "claims": r.get("claims", []),
+                     "claims": r.get("claims", []),  # full qualifications preserved
                      "path": r["path"]}
                     for r in relevant
                 ]
                 content = json.dumps(ctx, indent=1, sort_keys=True,
                                      ensure_ascii=False) + "\n"
             elif relevant and args.format == "markdown":
-                lines = ["\n## Prior knowledge (from registry)\n"]
+                lines = ["\n## Prior knowledge (candidate retrieval from registry)\n",
+                         "*These are retrieved candidates, not validated applicability "
+                         "assessments. Assess validity conditions before reliance.*\n"]
                 for r in relevant:
                     lines.append(f"- **{r['investigation_id']}** "
                                  f"(relevance: {r['relevance_score']:.2f}): "
                                  f"{r['question'][:100]}")
                     for c in r.get("claims", [])[:3]:
-                        lines.append(f"  - {c['statement'][:120]}")
+                        superseded = " *(superseded)*" if c.get("superseded_by") else ""
+                        lines.append(f"  - {c['statement'][:120]}{superseded}")
+                        if c.get("established_scope"):
+                            lines.append(f"    - Established scope: "
+                                         f"{c['established_scope'][:100]}")
+                        if c.get("claim_scope"):
+                            lines.append(f"    - Claim scope: "
+                                         f"{c['claim_scope'][:100]}")
                         if c.get("applicability_conditions"):
                             lines.append(f"    - Applies when: "
                                          f"{c['applicability_conditions'][:100]}")
+                        if c.get("exclusion_conditions"):
+                            lines.append(f"    - Does NOT apply: "
+                                         f"{c['exclusion_conditions'][:100]}")
+                        if c.get("authority_class"):
+                            lines.append(f"    - Authority: "
+                                         f"{c['authority_class']}")
+                        if c.get("adjudication_status") and c["adjudication_status"] != "unadjudicated":
+                            lines.append(f"    - Status: "
+                                         f"{c['adjudication_status']}")
                 content = content.rstrip() + "\n" + "\n".join(lines) + "\n"
     if not args.out:
         sys.stdout.write(content)

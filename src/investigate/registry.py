@@ -1,18 +1,20 @@
 """Local knowledge registry — scan, index, and query accumulated knowledge.
 
 No hosted service, no vector DB, no embeddings. The registry is a derived
-index built by scanning neighboring Learning Contract stores. It makes
-accumulated knowledge discoverable without requiring engineers to remember
-which investigation contains a relevant finding.
+index built by scanning explicitly authorized directories for Learning
+Contract stores. It makes accumulated knowledge discoverable without
+requiring engineers to remember which investigation contains a relevant
+finding.
 
-Omission of irrelevant knowledge is a valid, intended outcome.
+This is CANDIDATE RETRIEVAL, not validated applicability or completed
+context compilation. Omission of irrelevant knowledge is a valid outcome.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-from collections import Counter
 from pathlib import Path
 from typing import Optional
 
@@ -45,110 +47,130 @@ def _load_records(directory: Path, rtype: str) -> list[dict]:
     return records
 
 
-def _extract_question(store_path: Path) -> str:
-    """Best-effort extraction of the investigation question from an LC store."""
-    # Try outcomes first (they carry the disposition)
-    for out in _load_records(store_path, "outcome"):
-        if out.get("empirical_result"):
-            return out["empirical_result"][:200]
-    # Try evidence (the design document often has the question)
-    for ev in _load_records(store_path, "evidence"):
-        if ev.get("kind") == "design_document" and ev.get("description"):
-            return ev["description"][:200]
-    # Fall back to first claim
-    for kc in _load_records(store_path, "knowledge_claim"):
-        if kc.get("statement"):
-            return kc["statement"][:200]
-    return "unknown"
+def _safe_path(path: Path, authorized_roots: list[Path]) -> bool:
+    """Check that a path is within an authorized root and not a symlink escape."""
+    resolved = path.resolve()
+    # Reject symlinks that escape authorized roots
+    for root in authorized_roots:
+        root_resolved = root.resolve()
+        if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+            return True
+    return False
 
 
-def _extract_investigation_id(store_path: Path) -> str:
-    """Extract the investigation_id from records."""
-    for rtype in ("evidence", "outcome", "intervention"):
-        for rec in _load_records(store_path, rtype):
-            iid = rec.get("investigation_id")
-            if iid and iid != "unknown":
-                return iid
-    return "unknown"
+def index_store(store_path: Path) -> list[dict]:
+    """Build index entries for a single LC store.
 
-
-def _extract_lifecycle(store_path: Path) -> str:
-    """Determine lifecycle state from the records."""
-    outcomes = _load_records(store_path, "outcome")
-    if outcomes:
-        return "closed"
-    claims = _load_records(store_path, "knowledge_claim")
-    if claims:
-        return "investigating"
-    interventions = _load_records(store_path, "intervention")
-    if interventions:
-        return "executing"
-    return "gathering"
-
-
-def index_store(store_path: Path) -> dict:
-    """Build an index entry for a single LC store."""
-    iid = _extract_investigation_id(store_path)
-    question = _extract_question(store_path)
-    lifecycle = _extract_lifecycle(store_path)
-
-    claims = []
-    for kc in _load_records(store_path, "knowledge_claim"):
-        claims.append({
-            "id": kc.get("id", ""),
-            "version": kc.get("version", "1"),
-            "statement": kc.get("statement", "")[:200],
-            "category": kc.get("category"),
-            "established_scope": kc.get("established_scope"),
-            "applicability_conditions": kc.get("applicability_conditions"),
-        })
-
-    record_counts = {}
-    for rtype in LC_RECORD_TYPES:
-        count = len(_load_records(store_path, rtype))
-        if count:
-            record_counts[rtype] = count
-
-    entry = {
-        "path": str(store_path),
-        "investigation_id": iid,
-        "question": question,
-        "lifecycle": lifecycle,
-        "claims": claims,
-        "record_counts": record_counts,
-    }
-    # Deterministic digest for change detection
-    canonical = json.dumps(entry, sort_keys=True)
-    entry["digest"] = hashlib.sha256(canonical.encode()).hexdigest()[:16]
-    return entry
-
-
-def scan(search_dirs: list[Path]) -> list[dict]:
-    """Scan directories for LC stores and build a registry.
-
-    Walks each search directory one level deep looking for LC stores
-    (directories with *.jsonl record files). Returns a list of index
-    entries, one per discovered store.
+    A combined store (containing records from multiple investigations)
+    produces one entry PER originating investigation, not one entry
+    for the whole store. This prevents misattribution of knowledge.
     """
+    # Group all records by their investigation_id
+    by_investigation: dict[str, dict] = {}
+    for rtype in LC_RECORD_TYPES:
+        for rec in _load_records(store_path, rtype):
+            iid = rec.get("investigation_id", "unknown")
+            if iid not in by_investigation:
+                by_investigation[iid] = {"claims": [], "has_outcome": False,
+                                         "has_claims": False, "has_interventions": False,
+                                         "record_counts": {}}
+            inv = by_investigation[iid]
+            inv["record_counts"][rtype] = inv["record_counts"].get(rtype, 0) + 1
+            if rtype == "outcome":
+                inv["has_outcome"] = True
+                inv.setdefault("question", rec.get("empirical_result", "")[:200])
+            if rtype == "evidence" and rec.get("kind") == "design_document":
+                inv.setdefault("question", rec.get("description", "")[:200])
+            if rtype == "intervention":
+                inv["has_interventions"] = True
+            if rtype == "knowledge_claim":
+                inv["has_claims"] = True
+                # Preserve ALL epistemic qualifications — the whole point
+                claim_entry = {
+                    "id": rec.get("id", ""),
+                    "version": rec.get("version", "1"),
+                    "statement": rec.get("statement", "")[:200],
+                    "category": rec.get("category"),
+                    "authority_class": rec.get("authority_class"),
+                    "authority_ref": rec.get("authority_ref"),
+                    "established_scope": rec.get("established_scope"),
+                    "claim_scope": rec.get("claim_scope"),
+                    "applicability_conditions": rec.get("applicability_conditions"),
+                    "exclusion_conditions": rec.get("exclusion_conditions"),
+                    "source_evidence_refs": rec.get("source_evidence_refs", []),
+                    "adjudication_status": rec.get("adjudication_status"),
+                    "supersedes": rec.get("supersedes"),
+                    "superseded_by": rec.get("superseded_by"),
+                }
+                inv["claims"].append(claim_entry)
+
+    # Build entries — one per originating investigation
+    entries = []
+    for iid, inv in by_investigation.items():
+        if iid == "unknown":
+            continue
+        lifecycle = ("closed" if inv["has_outcome"] else
+                     "investigating" if inv["has_claims"] else
+                     "executing" if inv["has_interventions"] else
+                     "gathering")
+        # Deduplicate claims by (id, version) — combined stores may carry
+        # the same claim from an import
+        seen_claims = set()
+        deduped_claims = []
+        for c in inv["claims"]:
+            key = (c["id"], c["version"])
+            if key in seen_claims:
+                continue
+            seen_claims.add(key)
+            deduped_claims.append(c)
+        entry = {
+            "path": str(store_path),
+            "investigation_id": iid,
+            "question": inv.get("question", "unknown"),
+            "lifecycle": lifecycle,
+            "claims": deduped_claims,
+            "record_counts": {k: v for k, v in inv["record_counts"].items() if v},
+        }
+        canonical = json.dumps(entry, sort_keys=True)
+        entry["digest"] = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+        entries.append(entry)
+    return entries
+
+
+def scan(search_dirs: list[Path],
+         authorized_roots: Optional[list[Path]] = None) -> list[dict]:
+    """Scan explicitly authorized directories for LC stores.
+
+    Only directories within authorized_roots are scanned. If not given,
+    search_dirs themselves are the authorized roots. Symlinks that escape
+    the authorized roots are rejected.
+    """
+    if authorized_roots is None:
+        authorized_roots = [d.resolve() for d in search_dirs]
     registry = []
     seen_paths = set()
+
+    def _try_index(path: Path):
+        if not _safe_path(path, authorized_roots):
+            return
+        resolved = str(path.resolve())
+        if resolved in seen_paths:
+            return
+        if _is_lc_store(path):
+            seen_paths.add(resolved)
+            registry.extend(index_store(path))
+
     for search_dir in search_dirs:
         if not search_dir.is_dir():
             continue
-        # Check the directory itself
-        if _is_lc_store(search_dir) and str(search_dir) not in seen_paths:
-            seen_paths.add(str(search_dir))
-            registry.append(index_store(search_dir))
-        # Check immediate subdirectories
+        _try_index(search_dir)
         for child in sorted(search_dir.iterdir()):
-            if child.is_dir() and _is_lc_store(child) and str(child) not in seen_paths:
-                seen_paths.add(str(child))
-                registry.append(index_store(child))
-            # Also check learning_contract/ subdirectories (the export convention)
+            if not child.is_dir():
+                continue
+            _try_index(child)
             lc_child = child / "learning_contract"
-            if lc_child.is_dir() and _is_lc_store(lc_child) and str(lc_child) not in seen_paths:
-                seen_paths.add(str(lc_child))
-                registry.append(index_store(lc_child))
+            if lc_child.is_dir():
+                _try_index(lc_child)
     return registry
 
 
@@ -175,10 +197,11 @@ def _score_relevance(query_tokens: list[str], entry: dict) -> float:
 def find_relevant(question: str, registry: list[dict],
                   max_results: int = 5,
                   min_score: float = 0.1) -> list[dict]:
-    """Find registry entries relevant to a question.
+    """Find registry entries relevant to a question (candidate retrieval).
 
     Returns up to max_results entries ranked by keyword overlap,
-    filtered by min_score. Omission is a valid outcome.
+    filtered by min_score. This is RETRIEVAL, not applicability assessment.
+    Omission is a valid outcome.
     """
     tokens = _tokenize(question)
     scored = []
@@ -192,13 +215,13 @@ def find_relevant(question: str, registry: list[dict],
 
 def auto_discover_bundles(root: Path, registry: list[dict],
                           ledger_entries: list[dict]) -> list[Path]:
-    """Discover LC stores needed for cross-investigation ref resolution.
+    """Discover LC stores for cross-investigation reference resolution.
 
-    Looks at knowledge_application entries for cross-investigation claim
-    refs (lc_kc_<inv_id>_...) and finds the corresponding LC stores in
-    the registry.
+    Resolves by EXACT claim identity: parses the claim_ref from
+    knowledge_application entries, finds the registry entry containing
+    that exact claim ID, and returns its store path.
     """
-    needed_inv_ids = set()
+    needed_claim_ids = set()
     for e in ledger_entries:
         if e.get("kind") != "knowledge_application":
             continue
@@ -208,15 +231,12 @@ def auto_discover_bundles(root: Path, registry: list[dict],
             continue
         ref = meta.get("claim_ref", "")
         if isinstance(ref, str) and ref.startswith("lc_kc_"):
-            # Extract investigation_id from the ref: lc_kc_<inv_id>_<entry>
-            parts = ref.split("_")
-            if len(parts) >= 4:
-                inv_id = "_".join(parts[2:-1])  # inv_<hex>
-                needed_inv_ids.add(inv_id)
-    if not needed_inv_ids:
+            needed_claim_ids.add(ref)
+    if not needed_claim_ids:
         return []
-    bundles = []
+    bundles = set()
     for entry in registry:
-        if entry.get("investigation_id") in needed_inv_ids:
-            bundles.append(Path(entry["path"]))
-    return bundles
+        entry_claim_ids = {c["id"] for c in entry.get("claims", [])}
+        if needed_claim_ids & entry_claim_ids:
+            bundles.add(Path(entry["path"]))
+    return sorted(bundles)
