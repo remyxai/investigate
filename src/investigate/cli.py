@@ -320,9 +320,38 @@ def cmd_receipt(args) -> int:
               f"committed design ({active_ref}); receipts bind to the "
               f"design they were produced under", file=sys.stderr)
         return 3
+    # --instrument: a file the tool hashes itself. Caller-supplied
+    # "file@sha16" strings would blur verified artifact identity with a
+    # caller assertion, so they are refused with the reason — register
+    # additional artifacts as evidence files instead.
+    instrument_path = None
+    if args.instrument is not None:
+        instrument_path = Path(args.instrument)
+        if not instrument_path.is_file():
+            hint = (" Caller-supplied digests are not accepted; register "
+                    "additional artifacts as evidence files."
+                    if "@" in args.instrument else "")
+            print(f"--instrument must be an existing file path (the digest "
+                  f"is computed by the tool); got {args.instrument!r}."
+                  f"{hint}", file=sys.stderr)
+            return 2
+    # --scope: a JSON object, validated at the boundary so malformed input
+    # gets a usage error instead of a raw JSONDecodeError traceback.
+    try:
+        scope = json.loads(args.scope)
+    except json.JSONDecodeError as e:
+        print(f"--scope must be a JSON object, e.g. "
+              f"'{{\"store\": \"x\", \"queries\": 8}}'; got "
+              f"{args.scope[:60]!r} ({e.msg})", file=sys.stderr)
+        return 2
+    if not isinstance(scope, dict):
+        print(f"--scope must be a JSON object; got "
+              f"{type(scope).__name__} {args.scope[:40]!r}",
+              file=sys.stderr)
+        return 2
     out = emit_receipt(Path(args.evidence), args.claim,
-                       json.loads(args.scope),
-                       instrument_path=Path(args.instrument) if args.instrument else None,
+                       scope,
+                       instrument_path=instrument_path,
                        rung=args.rung,
                        validity=list(args.validity) if args.validity else None,
                        revalidate=list(args.revalidate) if args.revalidate else None,
