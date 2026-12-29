@@ -932,7 +932,10 @@ def cmd_export_lc(args) -> int:
     root = find_root()
     dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
     bundles = [Path(b) for b in (args.include_bundle or [])]
-    # Auto-discover bundles from the registry when no manual bundles given
+    # Auto-discover bundles from the registry when no manual bundles given.
+    # Manual --include-bundle is explicit operator intent: nothing else is
+    # added silently (the unresolved-supersession report names what is
+    # missing instead).
     if not bundles and not args.no_auto_discover:
         from . import registry as R
         scan_dirs = getattr(args, "export_scan_dir", None)
@@ -947,6 +950,36 @@ def cmd_export_lc(args) -> int:
                 bundles = auto
                 print(f"auto-discovered {len(auto)} referenced bundle(s)",
                       file=sys.stderr)
+        # Superseding bundles : stores where another
+        # investigation superseded one of THIS investigation's claims.
+        # Including them on re-export means a superseded claim is never
+        # resurrected as active by exporting its own investigation again.
+        led = Ledger(root)
+        own_iid = led.investigation_id()
+        led.close()
+        if own_iid and own_iid != "unknown":
+            inc_stores, edges, competing = R.incoming_supersessions(
+                search_dirs, own_iid)
+            if competing:
+                # Never silently pick a successor — and never proceed on
+                # ambiguity: if the ONLY discovered relationships are
+                # competing, excluding the conflicting bundles would let
+                # the export succeed and resurrect the superseded claim
+                # as active. Refuse the export outright; the operator
+                # resolves which successor is real via --include-bundle.
+                for cid, succs in competing.items():
+                    print(f"COMPETING SUPERSESSION: {cid} is superseded "
+                          f"by {succs[0]} AND {succs[1]} across stores — "
+                          f"resolve explicitly with --include-bundle",
+                          file=sys.stderr)
+                print("refusing to export while competing supersession "
+                      "edges exist", file=sys.stderr)
+                return 3
+            if edges:
+                bundles = bundles + [p for p in inc_stores if p not in bundles]
+                print(f"auto-discovered {len(inc_stores)} superseding "
+                      f"bundle(s); {len(edges)} claim(s) superseded "
+                      f"cross-investigation", file=sys.stderr)
     try:
         summary = export_to_lc(root, dest, include_bundles=bundles or None)
     except Exception as e:
@@ -1464,8 +1497,10 @@ def main() -> int:
                             "normative", "intervention", "economic"])
     s.add_argument("--authority-class", dest="authority_class", default=None)
     s.add_argument("--authority-ref", dest="authority_ref", default=None)
-    s.add_argument("--supersedes", type=int, default=None,
-                   help="entry ID of the claim this supersedes")
+    s.add_argument("--supersedes", default=None,
+                   help="entry ID of the local claim this supersedes, or a "
+                        "stable LC claim id (lc_kc_...) from another "
+                        "investigation")
     s.set_defaults(func=cmd_claim)
 
     s = sub.add_parser("apply",

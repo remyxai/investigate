@@ -1987,7 +1987,7 @@ def record_claim(statement: str, knowledge_type: str,
                  category: Optional[str] = None,
                  authority_class: Optional[str] = None,
                  authority_ref: Optional[str] = None,
-                 supersedes: Optional[int] = None,
+                 supersedes: Optional[object] = None,
                  root=None) -> dict:
     """Record a scoped knowledge claim with its supporting evidence.
 
@@ -1995,7 +1995,23 @@ def record_claim(statement: str, knowledge_type: str,
     must reference an existing knowledge_claim entry. Revision is atomic:
     the prior claim is only marked superseded after the new claim is
     successfully recorded.
+
+    supersedes is either a local entry id (int / digit string) or a
+    stable LC claim identity ("lc_kc_inv_<iid>_<entry>") from another
+    investigation . Local supersedes bumps version and marks
+    the prior in this ledger; external supersedes keeps version 1 — the
+    predecessor lives in another investigation's ledger and the link is
+    materialized at export time against include-bundles / the registry.
+    Applications citing the external predecessor are surfaced in the
+    return value as decisions potentially affected.
     """
+    if isinstance(supersedes, str):
+        if supersedes.isdigit():
+            supersedes = int(supersedes)
+        elif not supersedes.startswith("lc_kc_"):
+            raise InvestigateError(
+                f"supersedes {supersedes!r}: expected a local entry id or a "
+                f"stable LC claim id (lc_kc_...)", 2)
     if not source_refs:
         raise InvestigateError(
             "source_refs is required: a claim must reference its supporting "
@@ -2029,7 +2045,8 @@ def record_claim(statement: str, knowledge_type: str,
     led = Ledger(resolve_root(root))
     try:
         version = 1
-        if supersedes is not None:
+        external_supersedes = isinstance(supersedes, str)
+        if supersedes is not None and not external_supersedes:
             prior = led.entry_get(supersedes)
             if prior is None:
                 raise InvestigateError(
@@ -2040,7 +2057,7 @@ def record_claim(statement: str, knowledge_type: str,
                     f"not a knowledge_claim", 3)
             prior_meta = json.loads(prior.get("notes") or "{}")
             version = int(prior_meta.get("version", 0)) + 1
-        # Active-evidence boundary : a NEW claim must not ground
+        # Active-evidence boundary: a NEW claim must not ground
         # on an observation that was superseded or voided. Existing claims
         # keep their historical sources — they are surfaced for
         # reassessment by observe --supersedes / void, never rewritten.
@@ -2061,6 +2078,20 @@ def record_claim(statement: str, knowledge_type: str,
                     f"source ref {ref} cites a voided observation "
                     f"({src_meta.get('void_reason', 'no reason recorded')}); "
                     f"capture a new observation instead", 3)
+        if external_supersedes:
+            # Refuse to supersede an external claim this ledger has itself
+            # already superseded (the active replacement is the one to
+            # supersede next). External claims this ledger cannot see are
+            # accepted: resolution happens at export against bundles.
+            for e in led.entries():
+                if e["kind"] != "knowledge_claim":
+                    continue
+                m = doc_notes(e) or {}
+                if m.get("supersedes") == supersedes:
+                    raise InvestigateError(
+                        f"refused: {supersedes} is already superseded by "
+                        f"this investigation's entry {e['id']}; supersede "
+                        f"the active replacement instead", 3)
         meta = {"version": version,
                 "statement": statement,
                 "knowledge_type": knowledge_type,
@@ -2081,21 +2112,40 @@ def record_claim(statement: str, knowledge_type: str,
         if supersedes is not None:
             meta["supersedes"] = supersedes
         # Atomic revision: insert and supersession update in a single
-        # transaction. If either fails, neither takes effect.
+        # transaction. If either fails, neither takes effect. External
+        # supersedes have no local prior to mark — the link materializes
+        # at export.
         with led.db:
             cur = led.db.execute(
                 "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
                 " VALUES(?,?,?,?,?,?)",
                 ("", "", "knowledge_claim", 0.0, json.dumps(meta), utc_now()))
             eid = cur.lastrowid
-            if supersedes is not None:
+            if supersedes is not None and not external_supersedes:
                 prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
                 prior_meta["superseded_by"] = eid
                 led.db.execute("UPDATE entries SET notes=? WHERE id=?",
                                (json.dumps(prior_meta), supersedes))
-        return {"record_type": "knowledge_claim", "entry": eid,
-                "version": version, **{k: v for k, v in meta.items()
-                                       if k != "version"}}
+        out = {"record_type": "knowledge_claim", "entry": eid,
+               "version": version, **{k: v for k, v in meta.items()
+                                      if k != "version"}}
+        if external_supersedes:
+            # Decisions potentially affected: applications citing the
+            # superseded claim (read-only surfacing, same contract as
+            # observation corrections).
+            out["supersession"] = {
+                "external_predecessor": supersedes,
+                "affected_applications": [
+                    {"entry": e["id"],
+                     "target_decision": (doc_notes(e) or {}).get(
+                         "target_decision", ""),
+                     "claim_version": (doc_notes(e) or {}).get(
+                         "claim_version", "")}
+                    for e in led.entries()
+                    if e["kind"] == "knowledge_application"
+                    and (doc_notes(e) or {}).get("claim_ref") == supersedes],
+            }
+        return out
     finally:
         led.close()
 
