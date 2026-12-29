@@ -939,6 +939,11 @@ def cmd_export_lc(args) -> int:
         _print_json(summary)
         return 3
     _print_json(summary)
+    if summary.get("status") == "conflict":
+        # A conflicting export committed NOTHING; the store on disk is
+        # the pre-export state. Exit nonzero so automation treats this
+        # as incomplete, not as a successful publication.
+        return 4
     return 0
 
 

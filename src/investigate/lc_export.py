@@ -78,33 +78,23 @@ def export_to_lc(root: Path, dest: Path,
             "install with: pip install learning-contract")
 
     led = Ledger(root)
-    store = Contract(dest, create=True)
+    # Stage the export in a throwaway store, then reconcile into the
+    # destination only when the result is conflict-free. Staging preserves
+    # the exporter's intra-export read-after-write behavior exactly (it
+    # always sees a fresh store, same as a first export), while the
+    # destination is never partially mutated by a conflicting run.
+    import tempfile
+    _stage_dir = Path(tempfile.mkdtemp(prefix="lc_export_stage_"))
+    store = Contract(_stage_dir, create=True)
+    _dest_store = Contract(dest, create=True)
     iid = led.investigation_id() or "unknown"
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
 
     def _add(rtype: str, **fields) -> Optional[str]:
-        """Idempotent store write for re-export.
-
-        Export must be repeatable: re-running export-lc against an already-
-        exported destination succeeds without duplicating records. Identical
-        records are skipped; a same-id record with DIFFERENT content is a
-        conflict that is reported and left untouched — the original record
-        is never silently overwritten (LC keeps versions, but exporter-level
-        divergence means the LEDGER changed under a stable id, and that
-        needs a human-visible note, not a quiet replacement).
-        """
-        rid = fields.get("id")
-        existing = store.get(rtype, rid) if rid else None
-        if existing is not None:
-            if existing == {"record_type": rtype, **fields}:
-                summary["unchanged"] = summary.get("unchanged", 0) + 1
-                return rid
-            summary.setdefault("conflicts", []).append(
-                f"{rtype}/{rid}: exported content differs from the existing "
-                "record with the same id; existing record preserved")
-            return rid
+        # The stage store is always fresh, so this is a plain write; the
+        # destination comparison happens once, at reconcile time.
         store.add(rtype, **{k: v for k, v in fields.items()})
-        return rid
+        return fields.get("id")
 
     # --- Import referenced knowledge from external bundles ------------------
     # When include_bundles is supplied, records from those LC stores are
@@ -651,5 +641,51 @@ def export_to_lc(root: Path, dest: Path,
         summary["unavailable"].append("knowledge_application (none captured — use 'investigate apply')")
     summary["derived"].append("decision_point.evidence_known (committed design only; not all chronological evidence)")
     summary["derived"].append("decision_point.eligible_actions (from hand/intervention mapping)")
+
+    # Reconcile stage → destination. A same-id record whose content
+    # diverged means the ledger changed under a stable id; committing new
+    # records that REFERENCE the preserved old content would publish a
+    # claim over the wrong measurement (structural validation can't catch
+    # that). Conflict => the destination is left untouched and the export
+    # reports status "conflict" (the CLI exits nonzero).
+    _LC_RECORD_TYPES = ("evidence", "observation", "intervention",
+                        "decision_point", "knowledge_claim",
+                        "knowledge_application", "outcome", "adjudication",
+                        "evidence_validity")
+    conflict_free = True
+    for rtype in _LC_RECORD_TYPES:
+        for rec in store.all(rtype):
+            existing = _dest_store.get(rtype, rec["id"])
+            if existing is None:
+                continue  # appended below, after the full scan
+            if existing == rec:
+                summary["unchanged"] = summary.get("unchanged", 0) + 1
+            else:
+                summary.setdefault("conflicts", []).append(
+                    f"{rtype}/{rec['id']}: exported content differs from "
+                    "the existing record with the same id; existing record "
+                    "preserved")
+                conflict_free = False
+    # Normative gate BEFORE commit: a record violating the LC schema must
+    # abort the export with nothing written, not fail halfway through a
+    # partial commit.
+    stage_problems = store.validate()
+    if stage_problems:
+        summary["validation_problems"] = (
+            summary.get("validation_problems") or []) + stage_problems
+        conflict_free = False
+    if conflict_free:
+        for rtype in _LC_RECORD_TYPES:
+            for rec in store.all(rtype):
+                if _dest_store.get(rtype, rec["id"]) is None:
+                    _dest_store.add(rtype, **{k: v for k, v in rec.items()
+                                              if k != "record_type"})
+        summary["committed"] = True
+        summary["status"] = "ok"
+    else:
+        summary["committed"] = False
+        summary["status"] = "conflict"
+    import shutil
+    shutil.rmtree(_stage_dir, ignore_errors=True)
 
     return summary
