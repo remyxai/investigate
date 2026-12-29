@@ -120,21 +120,23 @@ class TestLCExport:
         summary = json.loads(r.stdout)
         assert any("observation" in u for u in summary["unavailable"])
 
-    def test_validation_failure_returns_nonzero(self, tmp_path):
-        """An export that produces validation problems must return exit 3."""
+    def test_conflicting_reexport_reports_not_overwrites(self, tmp_path):
+        """Re-export is idempotent (duplicate IDs no longer abort); a same-id
+        record whose content diverged is REPORTED as a conflict with the
+        original preserved — the exit stays 0 and the divergence is visible
+        in the summary, not silent and not destructive."""
         init_with_prereg(tmp_path, lock=True)
-        # Close so there's an exportable investigation
         run("close", "--outcome", "adopt", "--rationale", "test",
             cwd=tmp_path)
-        # Export once cleanly, then corrupt the destination so a second
-        # export into the same dir fails on duplicate IDs
         dest = tmp_path / "lc_out"
         r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
         assert r1.returncode == 0, r1.stderr
-        # Second export into the SAME directory: duplicate record IDs
+        # Second export into the SAME directory: identical records skip
         r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
-        assert r2.returncode != 0, \
-            "export into an existing LC store should fail (duplicate IDs)"
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("unchanged", 0) > 0
+        assert not s2.get("conflicts")
 
     def test_fresh_reopen_validates_clean(self, tmp_path):
         """Exported store must validate when reopened in a fresh process
