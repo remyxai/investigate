@@ -1969,9 +1969,14 @@ def record_application(claim_ref: str, claim_version: int,
     target_decision can be a local decision id, a UNIQUE decision label
     (resolved to the stable id at capture; the label is retained as
     target_decision_label for readability), or an LC identity ("lc_...").
-    Unknown or ambiguous decision references are refused at capture —
-    an application that cannot bind now must not surface as an
-    unresolved_applications gap at export time.
+    Unknown or ambiguous LOCAL decision references are refused at
+    capture — an application that cannot bind now must not surface as an
+    unresolved_applications gap at export time. External LC identities
+    are the deliberate exception: they cannot be validated locally by
+    construction, so they are accepted as pending-resolution (marked
+    ``external_decision``) and bind at export time against
+    include-bundles — a genuinely external ref is distinguishable from a
+    typo'd local one by the lc_ prefix contract.
     """
     led = Ledger(resolve_root(root))
     try:
@@ -2026,6 +2031,14 @@ def record_application(claim_ref: str, claim_version: int,
                 "target_decision": target_decision,
                 **({"target_decision_label": resolved_label}
                    if resolved_label else {}),
+                # An lc_ decision ref is EXTERNAL: accepted without local
+                # validation because it names another investigation's
+                # decision point — it is pending resolution at export time
+                # (against include-bundles), not a refused unknown local
+                # ref. Consumers distinguish resolved from pending on this
+                # flag rather than inferring from the prefix.
+                **({"external_decision": True}
+                   if target_decision.startswith("lc_") else {}),
                 "applicability_assessment": applicability,
                 "applicability_rationale": rationale,
                 "action_influenced": influenced,

@@ -130,19 +130,29 @@ class Test437DecisionReferenceResolution:
         assert r.returncode == 3
         assert "none recorded yet" in r.stderr
 
-    def test_lc_identity_accepted_verbatim(self, tmp_path):
-        """Cross-investigation LC decision identities pass through."""
+    def test_lc_identity_accepted_verbatim_as_external(self, tmp_path):
+        """Cross-investigation LC decision identities pass through WITHOUT
+        local validation — they are external references, pending
+        resolution at export time (against include-bundles), not unknown
+        local refs. The record marks them as external so consumers can
+        distinguish resolved from pending."""
         ready(tmp_path)
         claim_and_decision_partial(tmp_path)
         r = run("apply", "--claim", "lc_kc_inv_other_7",
                 "--decision", "lc_dp_inv_other_3", *APPLY_ARGS,
                 cwd=tmp_path)
         assert r.returncode == 0, r.stderr
-        assert json.loads(r.stdout)["target_decision"] == "lc_dp_inv_other_3"
+        meta = json.loads(r.stdout)
+        assert meta["target_decision"] == "lc_dp_inv_other_3"
+        assert meta.get("external_decision") is True
 
     def test_application_binds_for_export(self, tmp_path):
         """End-to-end: a label-captured application exports resolved (no
         unresolved_applications) — the Case C entry-13 failure mode."""
+        pytest.importorskip(
+            "learning_contract",
+            reason="export-lc needs learning-contract; runs for real in "
+                   "the lc-integration CI matrix")
         ready(tmp_path)
         claim_entry, _ = claim_and_decision(tmp_path)
         assert run("apply", "--claim", str(claim_entry),
