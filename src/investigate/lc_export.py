@@ -403,7 +403,13 @@ def export_to_lc(root: Path, dest: Path,
         gov_at_time = _design_at_time(led, design_ev_ids, d_time, iid)
         evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
-            evidence_known = ["no_evidence_registered"]
+            # No committed design existed at decision time. A bare
+            # placeholder STRING dangles in reference validation; an
+            # empty list violates the contract's required-and-non-empty
+            # rule. The LC-idiomatic form is the unknown marker (same
+            # convention as downstream_outcome's not_yet): required-
+            # satisfying, and skipped by reference checks.
+            evidence_known = [{"status": "no_evidence_registered"}]
         # Eligible actions: preserve what was actually recorded.
         # For dispatched decisions, the hand's intervention is the action.
         # For decide-apply decisions (knowledge application), no eligible
