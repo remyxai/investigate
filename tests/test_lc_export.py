@@ -348,7 +348,7 @@ class TestLCExport:
 
     def test_reexport_is_idempotent(self, tmp_path):
         """Re-running export-lc against an exported destination succeeds and
-        changes nothing (REMYX-432 iteration-1 gap: duplicate-id abort)."""
+        changes nothing (iteration-1 gap: duplicate-id abort)."""
         ready_and_close(tmp_path)
         dest = tmp_path / "lc_out"
         r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
