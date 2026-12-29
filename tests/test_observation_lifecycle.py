@@ -116,7 +116,7 @@ class TestSupersede:
         assert "not an observation" in r.stderr
 
     def test_export_excludes_superseded_from_active_keeps_history(self, tmp_path):
-        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="mrr", value="0.9")
@@ -139,7 +139,7 @@ class TestSupersede:
         assert prior_row["superseded_by"] == repl_row["id"]
 
     def test_repeat_export_preserves_correction(self, tmp_path):
-        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path)
@@ -234,7 +234,7 @@ class TestVoid:
         assert "already voided" in r.stderr
 
     def test_export_carries_void_as_evidence_validity(self, tmp_path):
-        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="smoke", value="1")
@@ -266,7 +266,7 @@ class TestPostExportCorrection:
                 for p in dest.iterdir() if p.is_file()}
 
     def test_supersede_after_export_updates_destination(self, tmp_path):
-        pytest.importorskip("learning_contract")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="mrr", value="0.9")
@@ -296,7 +296,7 @@ class TestPostExportCorrection:
         """A run combining a valid lifecycle update with an unrelated
         CONFLICTING record must leave the destination untouched — the
         update never lands ahead of the gate."""
-        pytest.importorskip("learning_contract")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="mrr", value="0.9")
@@ -326,7 +326,7 @@ class TestPostExportCorrection:
         observation_void event), never the original observation's
         creation time — otherwise historical replay would see the
         invalidation before the void existed."""
-        pytest.importorskip("learning_contract")
+        pytest.importorskip("learning_contract.access", reason="learning_contract.access not in this release (0.1.0a1 wheel predates it)")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="smoke", value="1")
