@@ -932,15 +932,20 @@ def cmd_export_lc(args) -> int:
             inc_stores, edges, competing = R.incoming_supersessions(
                 search_dirs, own_iid)
             if competing:
-                # Never silently pick a successor: competing edges are an
-                # inconsistency that needs human resolution. The bundles
-                # are still included so the export's conflict gates fail
-                # LOUDLY on the ambiguity instead of guessing.
+                # Never silently pick a successor — and never proceed on
+                # ambiguity: if the ONLY discovered relationships are
+                # competing, excluding the conflicting bundles would let
+                # the export succeed and resurrect the superseded claim
+                # as active. Refuse the export outright; the operator
+                # resolves which successor is real via --include-bundle.
                 for cid, succs in competing.items():
                     print(f"COMPETING SUPERSESSION: {cid} is superseded "
                           f"by {succs[0]} AND {succs[1]} across stores — "
                           f"resolve explicitly with --include-bundle",
                           file=sys.stderr)
+                print("refusing to export while competing supersession "
+                      "edges exist", file=sys.stderr)
+                return 3
             if edges:
                 bundles = bundles + [p for p in inc_stores if p not in bundles]
                 print(f"auto-discovered {len(inc_stores)} superseding "

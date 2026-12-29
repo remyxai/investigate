@@ -434,3 +434,40 @@ class TestDecisionTimeReplay:
         hist_ids = {e.get("id") for e in proj["evidence_at_decision_time"]}
         iid_b = Ledger(d_b / ".investigate").investigation_id()
         assert f"lc_obs_{iid_b}_2" not in hist_ids
+
+
+class TestCompetingOnlyRefusal:
+    def test_competing_only_discovery_refuses_and_preserves_destination(self, tmp_path):
+        """When the ONLY discovered relationships are competing (edges
+        empty, competing nonempty), the export must refuse with a
+        nonzero exit — including the bundles would trip import conflicts,
+        but EXCLUDING them would let the export succeed and resurrect
+        the superseded claim as active. Destination stays unchanged."""
+        pytest.importorskip("learning_contract.access")
+        from investigate import registry as R
+        d_a, _, v1, iid_a = seed_investigation(tmp_path, "inv_a")
+        r0 = run("export-lc", "--dest", "learning_contract",
+                 "--no-auto-discover", cwd=d_a)
+        assert r0.returncode == 0, r0.stderr
+        before = {p.name: p.read_bytes()
+                  for p in (d_a / "learning_contract").iterdir()
+                  if p.is_file()}
+        base = json.loads((d_a / "learning_contract" /
+                           "knowledge_claims.jsonl").read_text()
+                          .splitlines()[0])
+        for name, succ in (("e1", "lc_kc_inv_b_2"), ("e2", "lc_kc_inv_c_9")):
+            d = tmp_path / name
+            d.mkdir()
+            (d / "knowledge_claims.jsonl").write_text(
+                json.dumps({**base, "superseded_by": succ}))
+        stores, edges, competing = R.incoming_supersessions([tmp_path], iid_a)
+        assert edges == {} and competing  # exclusively competing
+        r = run("export-lc", "--dest", "learning_contract",
+                "--scan-dir", str(tmp_path), cwd=d_a)
+        assert r.returncode == 3, (r.returncode, r.stderr)
+        assert "COMPETING SUPERSESSION" in r.stderr
+        assert "refusing to export" in r.stderr
+        after = {p.name: p.read_bytes()
+                 for p in (d_a / "learning_contract").iterdir()
+                 if p.is_file()}
+        assert after == before, "destination changed on a refused export"
