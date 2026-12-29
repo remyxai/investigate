@@ -283,15 +283,25 @@ def test_malformed_source_refs_are_refused_at_capture(tmp_path):
     r = run("run", "--rung", "0", "--timeout", "5", "echo", "probe",
             cwd=tmp_path)
     assert r.returncode == 0, r.stderr
-    for bad in ("receipt:", "receipt:abc", "receipt:0", "receipt:-1", ":4"):
+    for bad in ("receipt:", "receipt:abc", "receipt:0", "receipt:-1", ":4",
+                "typo:4", "evidence"):  # unsupported kind can never resolve
         res = run("claim", "--type", "scoped_finding", "--sources", bad,
                   "--applicability", "a", "--exclusions", "e",
                   "statement", cwd=tmp_path)
         assert res.returncode != 0, bad
-        assert "malformed source ref" in res.stderr, (bad, res.stderr)
+        assert ("malformed source ref" in res.stderr
+                or "unsupported source ref kind" in res.stderr), (bad, res.stderr)
     # a well-formed ref is accepted even when the entry does not exist
     # yet (unresolved state is the projection's job to report)
     ok = run("claim", "--type", "scoped_finding", "--sources", "receipt:99",
              "--applicability", "a", "--exclusions", "e",
              "future-ref claim", cwd=tmp_path)
     assert ok.returncode == 0, ok.stderr
+    # and an unresolved future ref must NOT publish cleanly: export is
+    # nonzero (dangling) until the referenced evidence exists
+    r = run("close", "--outcome", "adopt", "--rationale", "r", cwd=tmp_path)
+    exp = run("export-lc", "--dest", str(tmp_path / "lc_out"), cwd=tmp_path)
+    assert exp.returncode != 0, \
+        "a claim citing unavailable evidence must not export as clean"
+    assert any("99" in p or "dangling" in p
+               for p in json.loads(exp.stdout).get("validation_problems", []))
