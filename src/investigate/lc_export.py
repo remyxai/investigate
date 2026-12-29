@@ -490,15 +490,18 @@ def export_to_lc(root: Path, dest: Path,
                   invalidation_reason="; ".join(meta.get("revalidation_guidance", [])) or None)
 
     # --- Observations: explicitly captured measurements ----------------------
+    obs_entries = [e for e in led.entries() if e["kind"] == "observation"]
     obs_id_map = {}
-    for e in led.entries():
-        if e["kind"] != "observation":
-            continue
+    # Two passes: superseded_by must resolve to the replacement's LC id,
+    # which is only knowable after every observation id is assigned.
+    for e in obs_entries:
+        if _doc(e):
+            obs_id_map[e["id"]] = f"lc_obs_{iid}_{e['id']}"
+    for e in obs_entries:
         meta = _doc(e)
         if not meta:
             continue
-        lc_id = f"lc_obs_{iid}_{e['id']}"
-        obs_id_map[e["id"]] = lc_id
+        lc_id = obs_id_map[e["id"]]
         # Map intervention_ref to LC intervention id
         iv_ref = meta.get("intervention_ref")
         lc_iv = None
@@ -509,6 +512,16 @@ def export_to_lc(root: Path, dest: Path,
                 lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
             except (ValueError, IndexError):
                 pass
+        # Correction lifecycle : a superseded observation is
+        # preserved with its forward link — the LC accessor excludes it
+        # from the active evidence set (filter include_superseded=False)
+        # while historical support/replay still reaches it.
+        sup_ref = meta.get("superseded_by")
+        sup_lc = None
+        if sup_ref:
+            _kind, _, _num = str(sup_ref).rpartition(":")
+            if _num.isdigit() and int(_num) in obs_id_map:
+                sup_lc = obs_id_map[int(_num)]
         _add("observation",
                   id=lc_id,
                   investigation_id=iid,
@@ -520,7 +533,24 @@ def export_to_lc(root: Path, dest: Path,
                   provenance=meta.get("provenance", "directly_observed"),
                   created_at=e.get("created_at", ""),
                   **({"established_scope": meta["established_scope"]}
-                     if meta.get("established_scope") else {}))
+                     if meta.get("established_scope") else {}),
+                  **({"superseded_by": sup_lc} if sup_lc else {}))
+        # Void lifecycle : the voided observation stays exported
+        # (claims may cite it historically; dropping it would dangle their
+        # source refs) and the invalidation rides the existing
+        # evidence_validity semantics. The LC-side active filter does not
+        # exclude void-marked observations — investigate enforces the
+        # active set at claim capture; the LC gap is documented on
+        #pending a schema decision.
+        if meta.get("voided_by"):
+            _add("evidence_validity",
+                      id=f"lc_evv_{iid}_{e['id']}v",
+                      evidence_ref=lc_id,
+                      applicable_versions="as captured",
+                      applicable_environments="as captured",
+                      conditions=f"voided: {meta.get('void_reason', '')}",
+                      known_since=e.get("created_at", ""),
+                      invalidation_reason=meta.get("void_reason", "voided"))
 
     # --- Knowledge claims: explicitly captured findings ----------------------
     claim_id_map = {}
