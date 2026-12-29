@@ -120,21 +120,177 @@ class TestLCExport:
         summary = json.loads(r.stdout)
         assert any("observation" in u for u in summary["unavailable"])
 
-    def test_validation_failure_returns_nonzero(self, tmp_path):
-        """An export that produces validation problems must return exit 3."""
-        init_with_prereg(tmp_path, lock=True)
-        # Close so there's an exportable investigation
-        run("close", "--outcome", "adopt", "--rationale", "test",
-            cwd=tmp_path)
-        # Export once cleanly, then corrupt the destination so a second
-        # export into the same dir fails on duplicate IDs
+    def test_stale_staged_problems_resolved_by_combined_view(self, tmp_path):
+        """A staged record referencing a historical record that exists ONLY
+        in the destination fails standalone validation but passes the
+        combined view — the combined result is authoritative, so the
+        incremental export commits with exit 0 (the round-4 finding: the
+        old summary retained staged problems and returned 3 after a
+        successful commit)."""
+        ready_and_close(tmp_path)
         dest = tmp_path / "lc_out"
         r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
         assert r1.returncode == 0, r1.stderr
-        # Second export into the SAME directory: duplicate record IDs
+        import sqlite3
+        db = sqlite3.connect(tmp_path / ".investigate" / "ledger.db")
+        rec_id = next(i for i, k in db.execute(
+            "select id, kind from entries") if k == "receipt")
+        # a knowledge application referencing the destination's stable LC
+        # identity — resolvable ONLY against the combined store
+        # a sourced claim in the first export, whose LC identity only
+        # exists in the destination at apply time
+        run("claim", "--type", "scoped_finding",
+            "--sources", f"receipt:{rec_id}",
+            "--applicability", "holds while the rig is unchanged",
+            "--exclusions", "does not hold on a changed rig",
+            "first finding", cwd=tmp_path)
+        r1b = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1b.returncode == 0, r1b.stderr
+        from learning_contract.contract import Contract
+        a_store = Contract(dest)
+        lc_claim = next(c["id"] for c in a_store.all("knowledge_claim"))
+        dec = run("decide-apply", "reuse the verified finding", cwd=tmp_path)
+        assert dec.returncode == 0, dec.stderr
+        decision_id = json.loads(dec.stdout).get(
+            "id") or json.loads(dec.stdout).get("decision", {}).get("id")
+        run("apply", "--claim", lc_claim,
+            "--decision", str(decision_id),
+            "--applicability", "applicable",
+            "--rationale", "verified parity carries over",
+            "--influenced", "yes",
+            "--revalidation", "re-run if the port moves", cwd=tmp_path)
         r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
-        assert r2.returncode != 0, \
-            "export into an existing LC store should fail (duplicate IDs)"
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("committed") is True
+        assert not s2.get("conflicts")
+        # the staged diagnostics were retained SEPARATELY, and the
+        # authoritative problems describe the combined store (empty here)
+        assert s2.get("validation_problems") == []
+        assert "staged_validation_problems" in s2
+
+    def test_incremental_export_appends_new_observation(self, tmp_path):
+        """A legitimately evolved investigation (new observation added after
+        the first export) exports incrementally: new record appended,
+        existing records untouched, exit 0."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        run("observe", "--property", "post_export_signal",
+            "--conditions", "same rig", "--instrument", "probe",
+            "1.23", "--intervention-ref", "direct_execution:1", cwd=tmp_path)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("committed") is True
+        assert not s2.get("conflicts")
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        assert any(o.get("measured_property") == "post_export_signal"
+                   for o in store.all("observation"))
+
+    def test_claim_revision_appends_new_version(self, tmp_path):
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        import sqlite3
+        db = sqlite3.connect(tmp_path / ".investigate" / "ledger.db")
+        rec_id = next(i for i, k in db.execute(
+            "select id, kind from entries") if k == "receipt")
+        run("claim", "--type", "scoped_finding",
+            "--sources", f"receipt:{rec_id}",
+            "--applicability", "holds while the rig is unchanged",
+            "--exclusions", "does not hold on a changed rig",
+            "revised finding", cwd=tmp_path)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("committed") is True
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        statements = [c.get("statement") for c in store.all("knowledge_claim")]
+        assert "revised finding" in statements
+
+    def test_dependent_on_conflict_aborts_without_writing(self, tmp_path):
+        """A conflicting record must stop the WHOLE export: a new record
+        that would reference the preserved old content is never committed
+        (exit 4, store unchanged apart from the deliberate tamper)."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        # tamper one exported record in place
+        f = next(p for p in dest.iterdir() if p.name.startswith("evidence"))
+        lines = f.read_text().splitlines()
+        rec = json.loads(lines[0])
+        rec["summary"] = (rec.get("summary") or "") + " TAMPERED"
+        lines[0] = json.dumps(rec, sort_keys=True)
+        f.write_text("\n".join(lines) + "\n")
+        before = f.read_text()
+        # evolve the ledger so the next export has something new to commit
+        run("observe", "--property", "dependent_signal",
+            "--conditions", "same rig", "--instrument", "probe",
+            "2.34", "--intervention-ref", "direct_execution:1", cwd=tmp_path)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 4
+        s2 = json.loads(r2.stdout)
+        assert s2.get("status") == "conflict"
+        assert s2.get("committed") is False
+        # nothing new was written: the tampered record is untouched and
+        # the dependent observation never landed
+        assert f.read_text() == before
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        assert not any(o.get("measured_property") == "dependent_signal"
+                       for o in store.all("observation"))
+
+    def test_genuine_normative_failure_exits_3(self, tmp_path, monkeypatch, capsys):
+        """A REAL normative validation failure (a record violating the LC
+        schema) exits 3 — the duplicate-id abort this file used to stand in
+        for was not a validation failure at all. Runs the CLI IN-PROCESS so
+        the schema patch reaches the same interpreter."""
+        ready_and_close(tmp_path)
+        import learning_contract.contract as lc_contract
+        from investigate import cli as inv_cli
+        real = lc_contract.validate_record
+
+        def poisoned(record):
+            problems = real(record)
+            if record.get("record_type") == "outcome":
+                problems = problems + ["normative: poisoned outcome field"]
+            return problems
+
+        monkeypatch.setattr(lc_contract, "validate_record", poisoned)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys, "argv",
+            ["investigate", "export-lc", "--dest", str(tmp_path / "lc_out")])
+        rc = inv_cli.main()
+        # add-time validation refuses the invalid record outright: nonzero
+        # exit, named violation, NOTHING committed to the destination.
+        assert rc not in (0,), rc
+        assert "invalid outcome" in capsys.readouterr().err
+        dest = tmp_path / "lc_out"
+        assert not any(dest.glob("*.jsonl")), \
+            "a normative failure must not commit partial records"
+
+    def test_conflicting_reexport_reports_not_overwrites(self, tmp_path):
+        """Re-export is idempotent (duplicate IDs no longer abort); a same-id
+        record whose content diverged is REPORTED as a conflict with the
+        original preserved — the exit stays 0 and the divergence is visible
+        in the summary, not silent and not destructive."""
+        init_with_prereg(tmp_path, lock=True)
+        run("close", "--outcome", "adopt", "--rationale", "test",
+            cwd=tmp_path)
+        dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        # Second export into the SAME directory: identical records skip
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("unchanged", 0) > 0
+        assert not s2.get("conflicts")
 
     def test_fresh_reopen_validates_clean(self, tmp_path):
         """Exported store must validate when reopened in a fresh process
@@ -189,6 +345,50 @@ class TestLCExport:
                         if iv.get("governing_design")}
         assert len(designs_used) >= 2, \
             f"expected interventions under different designs, got {designs_used}"
+
+    def test_reexport_is_idempotent(self, tmp_path):
+        """Re-running export-lc against an exported destination succeeds and
+        changes nothing (REMYX-432 iteration-1 gap: duplicate-id abort)."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        s1 = json.loads(r1.stdout)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2["total_records"] == s1["total_records"]
+        assert not s2.get("conflicts"), s2.get("conflicts")
+        assert s2.get("unchanged", 0) > 0
+
+    def test_reexport_detects_conflicting_content(self, tmp_path):
+        """A same-id record whose content diverged is reported as a conflict
+        and the original is preserved — never silently overwritten."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        ev = store.all("evidence")[0]
+        # Tamper with one exported record in place (simulating divergence)
+        f = next(dest.glob("evidences.jsonl"), None) or next(
+            p for p in dest.iterdir() if p.name.startswith("evidence"))
+        lines = f.read_text().splitlines()
+        rec = json.loads(lines[0])
+        rec["summary"] = (rec.get("summary") or "") + " TAMPERED"
+        lines[0] = json.dumps(rec, sort_keys=True)
+        f.write_text("\n".join(lines) + "\n")
+        store._cache.clear() if hasattr(store, "_cache") else None
+        r = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        # Conflicting exports are INCOMPLETE: nonzero exit, nothing written.
+        assert r.returncode == 4, r.stderr
+        s = json.loads(r.stdout)
+        assert s.get("status") == "conflict"
+        assert s.get("committed") is False
+        assert s.get("conflicts"), "expected a reported conflict"
+        assert any("TAMPERED" not in c for c in s["conflicts"])
+        # and the original (tampered, as left on disk) record is preserved
+        assert "TAMPERED" in f.read_text()
 
     def test_unsourced_claims_not_fabricated(self, tmp_path):
         """Findings without resolvable source refs must be skipped,

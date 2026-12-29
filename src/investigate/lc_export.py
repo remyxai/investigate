@@ -78,9 +78,36 @@ def export_to_lc(root: Path, dest: Path,
             "install with: pip install learning-contract")
 
     led = Ledger(root)
-    store = Contract(dest, create=True)
+    # Stage the export in a throwaway store, then reconcile into the
+    # destination only when the result is conflict-free. Staging preserves
+    # the exporter's intra-export read-after-write behavior exactly (it
+    # always sees a fresh store, same as a first export), while the
+    # destination is never partially mutated by a conflicting run.
+    import tempfile
+    _stage_dir = Path(tempfile.mkdtemp(prefix="lc_export_stage_"))
+    store = Contract(_stage_dir, create=True)
+    _dest_store = Contract(dest, create=True)
     iid = led.investigation_id() or "unknown"
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
+
+    def _add(rtype: str, **fields) -> Optional[str]:
+        rid = fields.get("id")
+        existing = store.get(rtype, rid) if rid else None
+        if existing is not None:
+            # Stage-side idempotence: an auto-discovered bundle can import
+            # THIS investigation's own exported records (e.g. an
+            # application referencing one of this store's claims), which
+            # then collide with the ledger-derived records. Identical
+            # content is one record, not a duplicate; divergence is a
+            # conflict recorded for the reconcile gate.
+            if existing == {"record_type": rtype, **fields}:
+                return rid
+            summary.setdefault("conflicts", []).append(
+                f"{rtype}/{rid}: two different records under one id during "
+                "staging")
+            return rid
+        store.add(rtype, **{k: v for k, v in fields.items()})
+        return rid
 
     # --- Import referenced knowledge from external bundles ------------------
     # When include_bundles is supplied, records from those LC stores are
@@ -107,7 +134,7 @@ def export_to_lc(root: Path, dest: Path,
                             f"same ID already exists in the store")
                         continue
                     try:
-                        store.add(rtype, **{k: v for k, v in rec.items()
+                        _add(rtype, **{k: v for k, v in rec.items()
                                             if k != "record_type"})
                         imported_records += 1
                     except Exception as e:
@@ -131,7 +158,7 @@ def export_to_lc(root: Path, dest: Path,
         later = [q for q in led.preregs() if q["id"] > p["id"]
                  and q.get("status") == "locked"]
         superseded = f"lc_ev_{iid}_design_{later[0]['id']}" if later else None
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind="design_document",
@@ -165,7 +192,7 @@ def export_to_lc(root: Path, dest: Path,
         lc_id = ev_id_map[e["id"]]
         sup_id = meta.get("superseded_by")
         superseded_lc = ev_id_map.get(sup_id) if sup_id else None
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind=_evidence_kind(meta.get("type", "")),
@@ -185,7 +212,7 @@ def export_to_lc(root: Path, dest: Path,
             continue
         lc_id = f"lc_ev_{iid}_receipt_{e['id']}"
         receipt_id_map[e["id"]] = lc_id
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind="receipt",
@@ -231,7 +258,7 @@ def export_to_lc(root: Path, dest: Path,
         # Fall back to timestamp-based resolution
         if not gov_design:
             gov_design = _design_at_time(led, design_ev_ids, hand_time, iid)
-        store.add("intervention",
+        _add("intervention",
                   id=lc_id,
                   investigation_id=iid,
                   name=f"hand on arm '{hand['arm']}'",
@@ -267,7 +294,7 @@ def export_to_lc(root: Path, dest: Path,
                 gov = f"lc_ev_{iid}_design_{pr_num}"
             except (ValueError, IndexError):
                 gov = None
-        store.add("intervention",
+        _add("intervention",
                   id=lc_id,
                   investigation_id=iid,
                   name=f"{e['kind']}: {' '.join(meta.get('argv', meta.get('command', []))[:4])}",
@@ -317,7 +344,7 @@ def export_to_lc(root: Path, dest: Path,
             # Use the unknown marker (LC spec now permits this).
             eligible = {"status": "not_exposed"}
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
-        store.add("decision_point",
+        _add("decision_point",
                   id=lc_id,
                   investigation_id=iid,
                   sequence=d.get("id", 0) if isinstance(d.get("id"), int) else 0,
@@ -366,7 +393,7 @@ def export_to_lc(root: Path, dest: Path,
             basis = "measured"
         else:
             basis = "undetermined"  # honestly undetermined — not "measured"
-        store.add("outcome",
+        _add("outcome",
                   id=f"lc_out_{iid}_{close_row['id']}" if close_row else f"lc_out_{iid}_1",
                   investigation_id=iid,
                   empirical_result=close_doc.get("rationale", "")[:2000],
@@ -385,7 +412,7 @@ def export_to_lc(root: Path, dest: Path,
         # (we skip the adjudication if there's no valid subject)
         design_dp = next((dp_id for did, dp_id in dp_id_map.items()), None)
         if design_dp:
-            store.add("adjudication",
+            _add("adjudication",
                       id=f"lc_adj_{iid}_challenge_{challenge['id']}",
                       subject_type="decision_point",
                       subject_id=design_dp,
@@ -431,7 +458,7 @@ def export_to_lc(root: Path, dest: Path,
                 summary.setdefault("unsourced_claims", []).append(
                     item.get("title", "untitled")[:80])
                 continue  # skip this claim rather than fabricate a ref
-            store.add("knowledge_claim",
+            _add("knowledge_claim",
                       id=f"lc_kc_{iid}_discovery_{i}",
                       version="1",
                       statement=item.get("title", item.get("finding", ""))[:2000],
@@ -453,7 +480,7 @@ def export_to_lc(root: Path, dest: Path,
         ev_ref = receipt_id_map.get(e["id"])
         if not ev_ref:
             continue
-        store.add("evidence_validity",
+        _add("evidence_validity",
                   id=f"lc_evv_{iid}_{e['id']}",
                   evidence_ref=ev_ref,
                   applicable_versions=meta.get("governing_design", "as captured"),
@@ -482,7 +509,7 @@ def export_to_lc(root: Path, dest: Path,
                 lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
             except (ValueError, IndexError):
                 pass
-        store.add("observation",
+        _add("observation",
                   id=lc_id,
                   investigation_id=iid,
                   intervention_id=lc_iv or {"status": "unknown"},
@@ -541,7 +568,7 @@ def export_to_lc(root: Path, dest: Path,
             summary.setdefault("unsourced_claims", []).append(
                 meta.get("statement", "")[:60])
             continue
-        store.add("knowledge_claim",
+        _add("knowledge_claim",
                   id=lc_id,
                   version=str(meta.get("version", 1)),
                   statement=meta.get("statement", "")[:2000],
@@ -596,7 +623,7 @@ def export_to_lc(root: Path, dest: Path,
             summary.setdefault("unresolved_applications", []).append(
                 f"application {e['id']}: claim ref {claim_ref!r} not resolved")
             continue
-        store.add("knowledge_application",
+        _add("knowledge_application",
                   id=f"lc_ka_{iid}_{e['id']}",
                   knowledge_claim_id=claim_lc,
                   knowledge_claim_version=str(meta.get("claim_version", 1)),
@@ -606,11 +633,22 @@ def export_to_lc(root: Path, dest: Path,
                   action_influenced=meta.get("action_influenced", {"status": "unknown"}),
                   revalidation_required=meta.get("revalidation_required", ""))
 
-    # --- Validate the complete store ----------------------------------------
+    # --- Validate the staged store (field-level problems surface early) -----
+    # NOTE: the authoritative validation is the prospective COMBINED
+    # destination check at reconcile time; these staged-store problems are
+    # reported for diagnosis but do not double-count (the reconcile gate
+    # re-reports on the combined view).
     problems = store.validate()
     manifest = store.manifest()
-    summary["record_counts"] = manifest["record_counts"]
-    summary["validation_problems"] = problems
+    # Staged-store diagnostics are RETAINED SEPARATELY and are NOT
+    # authoritative: a staged record may reference a historical record
+    # that exists only in the destination, so standalone validation can
+    # legitimately fail on an export that the COMBINED view proves fine.
+    # summary["validation_problems"] is written once, by the prospective
+    # combined check at reconcile time (the store we would actually
+    # publish), and is what drives the nonzero exit.
+    summary["staged_validation_problems"] = problems
+    summary["staged_record_counts"] = manifest["record_counts"]
     summary["total_records"] = sum(manifest["record_counts"].values())
 
     if not close_doc:
@@ -627,5 +665,91 @@ def export_to_lc(root: Path, dest: Path,
         summary["unavailable"].append("knowledge_application (none captured — use 'investigate apply')")
     summary["derived"].append("decision_point.evidence_known (committed design only; not all chronological evidence)")
     summary["derived"].append("decision_point.eligible_actions (from hand/intervention mapping)")
+
+    # Reconcile stage → destination. A same-id record whose content
+    # diverged means the ledger changed under a stable id; committing new
+    # records that REFERENCE the preserved old content would publish a
+    # claim over the wrong measurement (structural validation can't catch
+    # that). Conflict => the destination is left untouched and the export
+    # reports status "conflict" (the CLI exits nonzero).
+    _LC_RECORD_TYPES = ("evidence", "observation", "intervention",
+                        "decision_point", "knowledge_claim",
+                        "knowledge_application", "outcome", "adjudication",
+                        "evidence_validity")
+    conflict_free = True
+    if summary.get("import_errors"):
+        # External-bundle import failures mean the staged store is missing
+        # records the export's own references may point at — publishing
+        # over that hole would harden a gap into the knowledge store.
+        conflict_free = False
+    for rtype in _LC_RECORD_TYPES:
+        for rec in store.all(rtype):
+            existing = _dest_store.get(rtype, rec["id"])
+            if existing is None:
+                continue  # appended below, after the full scan
+            if existing == rec:
+                summary["unchanged"] = summary.get("unchanged", 0) + 1
+            else:
+                summary.setdefault("conflicts", []).append(
+                    f"{rtype}/{rec['id']}: exported content differs from "
+                    "the existing record with the same id; existing record "
+                    "preserved")
+                conflict_free = False
+    # Normative gate BEFORE commit — against the PROSPECTIVE COMBINED
+    # destination, not the staged store alone. A staged record may
+    # legitimately reference an existing destination record (historical
+    # references), and staged records may resolve dangling refs in
+    # destination records; validating either side alone would lie in both
+    # directions. Implementation: copy the destination, append the
+    # pending records, validate the copy. (No transaction framework —
+    # just validate the store we would actually publish.)
+    prospective_dir = None
+    try:
+        import shutil as _sh
+        if any(_dest_store.all(t) for t in _LC_RECORD_TYPES):
+            prospective_dir = Path(tempfile.mkdtemp(prefix="lc_prospective_"))
+            for rtype in _LC_RECORD_TYPES:
+                src_file = Path(dest) / _dest_store._path(rtype).name
+                if src_file.exists():
+                    (prospective_dir / src_file.name).write_text(
+                        src_file.read_text())
+            prospective = Contract(prospective_dir)
+        else:
+            prospective = store  # fresh destination == staged store
+        if prospective is not store:
+            for rtype in _LC_RECORD_TYPES:
+                for rec in store.all(rtype):
+                    if _dest_store.get(rtype, rec["id"]) is None:
+                        prospective.add(rtype, **{k: v for k, v in rec.items()
+                                                  if k != "record_type"})
+        stage_problems = prospective.validate()
+    finally:
+        if prospective_dir is not None:
+            _sh.rmtree(prospective_dir, ignore_errors=True)
+    # AUTHORITATIVE: the combined-destination view is the only writer of
+    # summary["validation_problems"] (empty list = the published store is
+    # clean) — resolved historical references must not produce a nonzero
+    # exit after a successful combined commit.
+    summary["validation_problems"] = stage_problems
+    if stage_problems:
+        conflict_free = False
+    if conflict_free:
+        for rtype in _LC_RECORD_TYPES:
+            for rec in store.all(rtype):
+                if _dest_store.get(rtype, rec["id"]) is None:
+                    _dest_store.add(rtype, **{k: v for k, v in rec.items()
+                                              if k != "record_type"})
+        summary["committed"] = True
+        summary["status"] = "ok"
+    else:
+        summary["committed"] = False
+        summary["status"] = "conflict"
+    # The counts that matter are the DESTINATION's (what a consumer will
+    # actually see), not the staged projection.
+    dest_manifest = _dest_store.manifest()
+    summary["record_counts"] = dest_manifest["record_counts"]
+    summary["total_records"] = sum(dest_manifest["record_counts"].values())
+    import shutil
+    shutil.rmtree(_stage_dir, ignore_errors=True)
 
     return summary
