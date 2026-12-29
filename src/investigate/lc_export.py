@@ -82,6 +82,30 @@ def export_to_lc(root: Path, dest: Path,
     iid = led.investigation_id() or "unknown"
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
 
+    def _add(rtype: str, **fields) -> Optional[str]:
+        """Idempotent store write for re-export.
+
+        Export must be repeatable: re-running export-lc against an already-
+        exported destination succeeds without duplicating records. Identical
+        records are skipped; a same-id record with DIFFERENT content is a
+        conflict that is reported and left untouched — the original record
+        is never silently overwritten (LC keeps versions, but exporter-level
+        divergence means the LEDGER changed under a stable id, and that
+        needs a human-visible note, not a quiet replacement).
+        """
+        rid = fields.get("id")
+        existing = store.get(rtype, rid) if rid else None
+        if existing is not None:
+            if existing == {"record_type": rtype, **fields}:
+                summary["unchanged"] = summary.get("unchanged", 0) + 1
+                return rid
+            summary.setdefault("conflicts", []).append(
+                f"{rtype}/{rid}: exported content differs from the existing "
+                "record with the same id; existing record preserved")
+            return rid
+        store.add(rtype, **{k: v for k, v in fields.items()})
+        return rid
+
     # --- Import referenced knowledge from external bundles ------------------
     # When include_bundles is supplied, records from those LC stores are
     # copied into the destination store BEFORE this investigation's records.
@@ -107,7 +131,7 @@ def export_to_lc(root: Path, dest: Path,
                             f"same ID already exists in the store")
                         continue
                     try:
-                        store.add(rtype, **{k: v for k, v in rec.items()
+                        _add(rtype, **{k: v for k, v in rec.items()
                                             if k != "record_type"})
                         imported_records += 1
                     except Exception as e:
@@ -131,7 +155,7 @@ def export_to_lc(root: Path, dest: Path,
         later = [q for q in led.preregs() if q["id"] > p["id"]
                  and q.get("status") == "locked"]
         superseded = f"lc_ev_{iid}_design_{later[0]['id']}" if later else None
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind="design_document",
@@ -165,7 +189,7 @@ def export_to_lc(root: Path, dest: Path,
         lc_id = ev_id_map[e["id"]]
         sup_id = meta.get("superseded_by")
         superseded_lc = ev_id_map.get(sup_id) if sup_id else None
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind=_evidence_kind(meta.get("type", "")),
@@ -185,7 +209,7 @@ def export_to_lc(root: Path, dest: Path,
             continue
         lc_id = f"lc_ev_{iid}_receipt_{e['id']}"
         receipt_id_map[e["id"]] = lc_id
-        store.add("evidence",
+        _add("evidence",
                   id=lc_id,
                   investigation_id=iid,
                   kind="receipt",
@@ -231,7 +255,7 @@ def export_to_lc(root: Path, dest: Path,
         # Fall back to timestamp-based resolution
         if not gov_design:
             gov_design = _design_at_time(led, design_ev_ids, hand_time, iid)
-        store.add("intervention",
+        _add("intervention",
                   id=lc_id,
                   investigation_id=iid,
                   name=f"hand on arm '{hand['arm']}'",
@@ -267,7 +291,7 @@ def export_to_lc(root: Path, dest: Path,
                 gov = f"lc_ev_{iid}_design_{pr_num}"
             except (ValueError, IndexError):
                 gov = None
-        store.add("intervention",
+        _add("intervention",
                   id=lc_id,
                   investigation_id=iid,
                   name=f"{e['kind']}: {' '.join(meta.get('argv', meta.get('command', []))[:4])}",
@@ -317,7 +341,7 @@ def export_to_lc(root: Path, dest: Path,
             # Use the unknown marker (LC spec now permits this).
             eligible = {"status": "not_exposed"}
         selected = iv_id_map.get(d["id"], {"status": "unknown"})
-        store.add("decision_point",
+        _add("decision_point",
                   id=lc_id,
                   investigation_id=iid,
                   sequence=d.get("id", 0) if isinstance(d.get("id"), int) else 0,
@@ -366,7 +390,7 @@ def export_to_lc(root: Path, dest: Path,
             basis = "measured"
         else:
             basis = "undetermined"  # honestly undetermined — not "measured"
-        store.add("outcome",
+        _add("outcome",
                   id=f"lc_out_{iid}_{close_row['id']}" if close_row else f"lc_out_{iid}_1",
                   investigation_id=iid,
                   empirical_result=close_doc.get("rationale", "")[:2000],
@@ -385,7 +409,7 @@ def export_to_lc(root: Path, dest: Path,
         # (we skip the adjudication if there's no valid subject)
         design_dp = next((dp_id for did, dp_id in dp_id_map.items()), None)
         if design_dp:
-            store.add("adjudication",
+            _add("adjudication",
                       id=f"lc_adj_{iid}_challenge_{challenge['id']}",
                       subject_type="decision_point",
                       subject_id=design_dp,
@@ -431,7 +455,7 @@ def export_to_lc(root: Path, dest: Path,
                 summary.setdefault("unsourced_claims", []).append(
                     item.get("title", "untitled")[:80])
                 continue  # skip this claim rather than fabricate a ref
-            store.add("knowledge_claim",
+            _add("knowledge_claim",
                       id=f"lc_kc_{iid}_discovery_{i}",
                       version="1",
                       statement=item.get("title", item.get("finding", ""))[:2000],
@@ -453,7 +477,7 @@ def export_to_lc(root: Path, dest: Path,
         ev_ref = receipt_id_map.get(e["id"])
         if not ev_ref:
             continue
-        store.add("evidence_validity",
+        _add("evidence_validity",
                   id=f"lc_evv_{iid}_{e['id']}",
                   evidence_ref=ev_ref,
                   applicable_versions=meta.get("governing_design", "as captured"),
@@ -482,7 +506,7 @@ def export_to_lc(root: Path, dest: Path,
                 lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
             except (ValueError, IndexError):
                 pass
-        store.add("observation",
+        _add("observation",
                   id=lc_id,
                   investigation_id=iid,
                   intervention_id=lc_iv or {"status": "unknown"},
@@ -541,7 +565,7 @@ def export_to_lc(root: Path, dest: Path,
             summary.setdefault("unsourced_claims", []).append(
                 meta.get("statement", "")[:60])
             continue
-        store.add("knowledge_claim",
+        _add("knowledge_claim",
                   id=lc_id,
                   version=str(meta.get("version", 1)),
                   statement=meta.get("statement", "")[:2000],
@@ -596,7 +620,7 @@ def export_to_lc(root: Path, dest: Path,
             summary.setdefault("unresolved_applications", []).append(
                 f"application {e['id']}: claim ref {claim_ref!r} not resolved")
             continue
-        store.add("knowledge_application",
+        _add("knowledge_application",
                   id=f"lc_ka_{iid}_{e['id']}",
                   knowledge_claim_id=claim_lc,
                   knowledge_claim_version=str(meta.get("claim_version", 1)),

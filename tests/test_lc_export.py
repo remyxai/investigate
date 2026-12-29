@@ -190,6 +190,47 @@ class TestLCExport:
         assert len(designs_used) >= 2, \
             f"expected interventions under different designs, got {designs_used}"
 
+    def test_reexport_is_idempotent(self, tmp_path):
+        """Re-running export-lc against an exported destination succeeds and
+        changes nothing (REMYX-432 iteration-1 gap: duplicate-id abort)."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        s1 = json.loads(r1.stdout)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2["total_records"] == s1["total_records"]
+        assert not s2.get("conflicts"), s2.get("conflicts")
+        assert s2.get("unchanged", 0) > 0
+
+    def test_reexport_detects_conflicting_content(self, tmp_path):
+        """A same-id record whose content diverged is reported as a conflict
+        and the original is preserved — never silently overwritten."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        from learning_contract.contract import Contract
+        store = Contract(dest)
+        ev = store.all("evidence")[0]
+        # Tamper with one exported record in place (simulating divergence)
+        f = next(dest.glob("evidences.jsonl"), None) or next(
+            p for p in dest.iterdir() if p.name.startswith("evidence"))
+        lines = f.read_text().splitlines()
+        rec = json.loads(lines[0])
+        rec["summary"] = (rec.get("summary") or "") + " TAMPERED"
+        lines[0] = json.dumps(rec, sort_keys=True)
+        f.write_text("\n".join(lines) + "\n")
+        store._cache.clear() if hasattr(store, "_cache") else None
+        r = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        s = json.loads(r.stdout)
+        assert s.get("conflicts"), "expected a reported conflict"
+        assert any("TAMPERED" not in c for c in s["conflicts"])
+        # and the original (tampered, as left on disk) record is preserved
+        assert "TAMPERED" in f.read_text()
+
     def test_unsourced_claims_not_fabricated(self, tmp_path):
         """Findings without resolvable source refs must be skipped,
         not given fabricated design-evidence support."""
