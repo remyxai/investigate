@@ -202,3 +202,79 @@ def test_bundle_evidence_gets_sidecar_receipt_outside_bundle(tmp_path):
     assert out.name == "bundle.receipt.yaml"
     assert not [p for p in d.iterdir() if p.name != "evidence.json"
                 and p.name != "checksums.json"]  # bundle itself untouched
+
+
+# ─── review round 2: trust-boundary narrow corrections ─────────────────────
+
+
+def test_refused_external_path_is_never_hashed_or_read(tmp_path, monkeypatch):
+    """A rejected reference must not even be opened: hashing it would read
+    outside the bundle the receipt bounds."""
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"metric": "m", "value": 42.0}\n')
+    d = tmp_path / "b"
+    d.mkdir()
+    evidence = d / "evidence.json"
+    evidence.write_text(json.dumps({
+        "runner": "x", "observations": "../outside.jsonl",
+    }))
+    opened = []
+    real_read = Path.read_text
+
+    def spy(self, *a, **kw):
+        opened.append(str(self))
+        return real_read(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    out = emit_receipt(evidence, claims=["c"], scope={})
+    text = out.read_text()
+    assert 'status: "invalid"' in text
+    assert "escapes the evidence bundle" in text
+    assert "42.0" not in text
+    assert not any(p.endswith("outside.jsonl") for p in opened), opened
+
+
+def test_sibling_symlink_escape_is_refused(tmp_path, monkeypatch):
+    """A symlink inside the bundle pointing outside must not be followed."""
+    outside = tmp_path / "evil.jsonl"
+    outside.write_text('{"metric": "m", "value": 7.0}\n')
+    d = tmp_path / "b"
+    d.mkdir()
+    (d / "observations.jsonl").symlink_to(outside)
+    evidence = d / "evidence.json"
+    evidence.write_text(json.dumps({"runner": "x"}))
+    opened = []
+    real_read = Path.read_text
+
+    def spy(self, *a, **kw):
+        opened.append(str(self))
+        return real_read(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    out = emit_receipt(evidence, claims=["c"], scope={})
+    text = out.read_text()
+    assert 'status: "invalid"' in text
+    assert "resolves outside the bundle" in text
+    assert not any("evil.jsonl" in p for p in opened), opened
+
+
+def test_unusable_rows_marked_invalid_not_acquired(tmp_path):
+    """A nonempty observations file whose rows carry no usable measurement
+    must not read as acquired evidence."""
+    evidence = _write_bundle(
+        tmp_path, {"runner": "x"},
+        [{"note": "some prose"}, {"other": 1}],
+    )
+    out = emit_receipt(evidence, claims=["c"], scope={})
+    text = out.read_text()
+    assert 'status: "invalid"' in text
+    assert "no observation row carries a usable measurement" in text
+
+
+def test_usable_rows_still_acquired(tmp_path):
+    evidence = _write_bundle(
+        tmp_path, {"runner": "x"},
+        [{"note": "ignored extra key"}, {"metric": "m", "value": 1.0}],
+    )
+    out = emit_receipt(evidence, claims=["c"], scope={})
+    assert 'status: "acquired"' in out.read_text()

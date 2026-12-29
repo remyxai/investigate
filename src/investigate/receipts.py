@@ -95,22 +95,36 @@ def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
     obs = doc.get("observations", "__absent__")
 
     if obs != "__absent__" and isinstance(obs, list):
-        status = "acquired" if obs else "empty"
-        return (obs if isinstance(obs, list) else []), _descriptor(
-            "inline", status, None, None)
+        if not obs:
+            return [], _descriptor("inline", "empty", None, None)
+        if not any(_usable(r) for r in obs):
+            # A nonempty list of unusable rows is not acquired evidence.
+            return obs, _descriptor(
+                "inline", "invalid", None,
+                "no observation row carries a usable measurement "
+                "(metric+value or an eval-style field)")
+        return obs, _descriptor("inline", "acquired", None, None)
 
     if obs != "__absent__" and isinstance(obs, str):
         # Explicit reference: bundle-relative enforcement + preserved pointer.
         path = (evidence_path.parent / obs).resolve()
         if root != path and root not in path.parents:
-            return [], _descriptor(
-                obs, "invalid", path,
-                "reference escapes the evidence bundle; refused")
+            # Refused: the pointer is recorded but the external file is
+            # NEVER read or hashed — hashing it would reach outside the
+            # bundle the receipt is supposed to bound.
+            d = _descriptor(obs, "invalid", path,
+                            "reference escapes the evidence bundle; refused")
+            d["sha256_16"] = None
+            return [], d
         rows, err = _read_file(path)
         if err and "unreadable" in err:
             return [], _descriptor(obs, "missing", path, err)
-        status = "acquired" if (rows and err is None) else (
-            "invalid" if err else ("empty" if not rows else "invalid"))
+        if rows and not any(_usable(r) for r in rows):
+            return rows, _descriptor(
+                obs, "invalid", path,
+                "no observation row carries a usable measurement")
+        status = ("acquired" if (rows and err is None)
+                  else "invalid" if err else ("empty" if not rows else "invalid"))
         return rows, _descriptor(obs, status, path, err)
 
     if obs != "__absent__":
@@ -120,15 +134,41 @@ def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
             f"observations field has unsupported type {type(obs).__name__}")
 
     # Field absent: implicit sibling fallback (the only fallback case).
-    sibling = root / "observations.jsonl"
+    # The sibling is containment-checked AFTER resolving: a symlink inside
+    # the bundle pointing outside must not be followed into a read/hash.
+    sibling_resolved = (root / "observations.jsonl").resolve()
+    if (root != sibling_resolved
+            and root not in sibling_resolved.parents):
+        return [], _descriptor(
+            "observations.jsonl", "invalid", sibling_resolved,
+            "sibling observations.jsonl resolves outside the bundle "
+            "(symlink?); refused")
+    sibling = sibling_resolved
     if not sibling.exists():
         return [], _descriptor(
             "observations.jsonl", "missing", sibling,
             "no inline observations and no sibling observations.jsonl")
     rows, err = _read_file(sibling)
+    if rows and not any(_usable(r) for r in rows):
+        return rows, _descriptor(
+            "observations.jsonl", "invalid", sibling,
+            "no observation row carries a usable measurement")
     status = ("acquired" if (rows and err is None)
               else "invalid" if err else "empty")
     return rows, _descriptor("observations.jsonl", status, sibling, err)
+
+
+_EVAL_STYLE_KEYS = ("dev_accuracy", "value", "train_seconds",
+                    "trainable_params")
+
+
+def _usable(row) -> bool:
+    """Does this observation row carry a usable measurement?"""
+    if not isinstance(row, dict):
+        return False
+    if "metric" in row and "value" in row:
+        return True
+    return any(k in row for k in _EVAL_STYLE_KEYS)
 
 
 def _slot_put(slot: dict, name: str, value) -> None:
@@ -187,8 +227,7 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
             if obs.get("arm"):
                 name = f"{name}.{obs['arm']}"
             _slot_put(slot, name, obs["value"])
-        for k in ("dev_accuracy", "value", "train_seconds",
-                  "trainable_params"):
+        for k in _EVAL_STYLE_KEYS:
             if k in obs:
                 _slot_put(slot, k, obs[k])
     instrument = f"{instrument_path.name}@{digest(instrument_path)}" if instrument_path \
