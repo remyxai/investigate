@@ -63,6 +63,49 @@ def _design_at_time(led, design_ev_ids: dict, timestamp: str,
     return design_ev_ids[best[0]]
 
 
+def _supersession_only_gain(existing: dict, staged: dict) -> bool:
+    """lifecycle exception: the same knowledge_claim record
+    gaining a superseded_by edge (and nothing else). This is a
+    cross-investigation supersession materializing over a record the
+    destination already holds — not a content conflict. Any other field
+    difference is NOT this case and still conflicts."""
+    if existing.get("superseded_by"):
+        return False  # already carries an edge — a different one is a conflict
+    if not staged.get("superseded_by"):
+        return False
+    a = {k: v for k, v in existing.items() if k != "superseded_by"}
+    b = {k: v for k, v in staged.items() if k != "superseded_by"}
+    return a == b
+
+
+def _rewrite_claim_record(dest: Path, updated: dict) -> None:
+    """Replace exactly one knowledge_claim line in the destination store.
+
+    The LC store is append-only through the Contract API by design; this
+    is the single narrowly-defined lifecycle mutation : an
+    existing claim record gaining its superseded_by edge. Everything else
+    about the record is byte-identical; the caller has validated that and
+    the prospective gate validates the result before publication.
+    """
+    path = dest / "knowledge_claims.jsonl"
+    lines = path.read_text().splitlines()
+    out = []
+    hit = 0
+    for line in lines:
+        if line.strip():
+            rec = json.loads(line)
+            if rec.get("id") == updated["id"]:
+                out.append(json.dumps(updated))
+                hit += 1
+                continue
+        out.append(line)
+    if hit != 1:
+        raise RuntimeError(
+            f"lifecycle rewrite expected exactly one record "
+            f"{updated['id']} in destination, found {hit}")
+    path.write_text("\n".join(out) + "\n")
+
+
 def export_to_lc(root: Path, dest: Path,
                  include_bundles: Optional[list[Path]] = None) -> dict:
     """Export an investigate ledger into a learning-contract store.
@@ -115,6 +158,22 @@ def export_to_lc(root: Path, dest: Path,
     # This resolves cross-investigation claim refs: investigation B's
     # application can reference investigation A's exact claim version, and
     # the combined store validates cleanly without suppressing dangling refs.
+    #
+    # Cross-investigation supersession : a ledger claim may
+    # supersede an external claim by stable LC id. The edge is applied to
+    # the IMPORTED copy of the predecessor during import — a narrowly
+    # defined lifecycle operation, validated below. The source bundle on
+    # disk is never modified; general conflict protection (#25) is not
+    # relaxed: an imported predecessor already superseded by a DIFFERENT
+    # claim is an import error, not an overwrite.
+    ext_supersedes = {}  # external claim id -> this investigation's claim id
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        sup = meta.get("supersedes") if meta else None
+        if isinstance(sup, str) and sup.startswith("lc_kc_"):
+            ext_supersedes[sup] = f"lc_kc_{iid}_{e['id']}"
     imported_records = 0
     for bundle_path in (include_bundles or []):
         try:
@@ -124,6 +183,21 @@ def export_to_lc(root: Path, dest: Path,
                           "knowledge_application", "outcome",
                           "adjudication", "evidence_validity"):
                 for rec in ext_store.all(rtype):
+                    if rtype == "knowledge_claim" \
+                            and rec["id"] in ext_supersedes:
+                        by_lc = ext_supersedes[rec["id"]]
+                        prior_by = rec.get("superseded_by")
+                        if prior_by and prior_by != by_lc:
+                            summary.setdefault("import_errors", []).append(
+                                f"knowledge_claim/{rec['id']}: source bundle "
+                                f"already supersedes it with {prior_by}; "
+                                f"refusing to overwrite with {by_lc}")
+                            continue
+                        if prior_by != by_lc:
+                            rec = {**rec, "superseded_by": by_lc}
+                            summary.setdefault(
+                                "applied_supersessions", []).append(
+                                f"{rec['id']} -> {by_lc}")
                     existing = store.get(rtype, rec["id"])
                     if existing is not None:
                         # Compare contents: identical = skip; conflicting = error
@@ -542,6 +616,17 @@ def export_to_lc(root: Path, dest: Path,
         lc_id = claim_id_map[e["id"]]
         sup = meta.get("superseded_by")
         sup_lc = claim_id_map.get(sup) if sup else None
+        # Cross-investigation edge adoption : when this
+        # investigation's claim is itself superseded in another
+        # investigation's combined export (an imported copy carrying
+        # superseded_by), a re-export here must not resurrect it as
+        # active. The staged imported record wins — validated add-only:
+        # a ledger-recorded superseded_by of its own that DIFFERS from
+        # the imported one falls through to _add's conflict gate.
+        if sup_lc is None:
+            staged = store.get("knowledge_claim", lc_id)
+            if staged is not None and staged.get("superseded_by"):
+                sup_lc = staged["superseded_by"]
         # Map source refs to LC ids
         source_lc = []
         for ref in meta.get("source_refs", []):
@@ -583,9 +668,27 @@ def export_to_lc(root: Path, dest: Path,
                   **({"authority_ref": meta["authority_ref"]} if meta.get("authority_ref") else {}),
                   **({"established_scope": meta["established_scope"]} if meta.get("established_scope") else {}),
                   **({"claim_scope": meta["claim_scope"]} if meta.get("claim_scope") else {}),
+                  # local supersedes resolves to this export's claim id;
+                  # external supersedes is the stable LC identity verbatim
+                  # (resolved by include-bundles; unresolved targets are
+                  # reported after emission)
                   **({"supersedes": claim_id_map[meta["supersedes"]]}
                      if meta.get("supersedes") and meta["supersedes"] in claim_id_map else {}),
+                  **({"supersedes": meta["supersedes"]}
+                     if isinstance(meta.get("supersedes"), str)
+                     and meta["supersedes"].startswith("lc_kc_") else {}),
                   **({"superseded_by": sup_lc} if sup_lc else {}))
+
+    # External supersedes that resolved nowhere: the predecessor is in
+    # neither this export nor any include-bundle. Publication is blocked
+    # by the contract's dangling-supersedes validation (exit 3); this
+    # diagnostic names the fix for the operator.
+    for ext_id, by_lc in ext_supersedes.items():
+        if store.get("knowledge_claim", ext_id) is None:
+            summary.setdefault("unresolved_supersessions", []).append(
+                f"{by_lc}: supersedes {ext_id}, which is not present in "
+                f"this export or any include-bundle; pass the predecessor "
+                f"investigation's store via --include-bundle")
 
     # --- Knowledge applications: which claim influenced which decision -------
     for e in led.entries():
@@ -682,6 +785,7 @@ def export_to_lc(root: Path, dest: Path,
         # records the export's own references may point at — publishing
         # over that hole would harden a gap into the knowledge store.
         conflict_free = False
+    lifecycle_updates: list[dict] = []
     for rtype in _LC_RECORD_TYPES:
         for rec in store.all(rtype):
             existing = _dest_store.get(rtype, rec["id"])
@@ -689,12 +793,29 @@ def export_to_lc(root: Path, dest: Path,
                 continue  # appended below, after the full scan
             if existing == rec:
                 summary["unchanged"] = summary.get("unchanged", 0) + 1
+            elif rtype == "knowledge_claim" \
+                    and _supersession_only_gain(existing, rec):
+                #the destination's copy of this claim is
+                # gaining a superseded_by edge from a cross-investigation
+                # supersession. Applied below as a validated lifecycle
+                # update; any other content difference still conflicts.
+                lifecycle_updates.append(rec)
             else:
                 summary.setdefault("conflicts", []).append(
                     f"{rtype}/{rec['id']}: exported content differs from "
                     "the existing record with the same id; existing record "
                     "preserved")
                 conflict_free = False
+    if lifecycle_updates:
+        for rec in lifecycle_updates:
+            existing = _dest_store.get("knowledge_claim", rec["id"])
+            _rewrite_claim_record(dest,
+                                  {**existing,
+                                   "superseded_by": rec["superseded_by"]})
+        summary["lifecycle_updates"] = [r["id"] for r in lifecycle_updates]
+        # the destination files changed under the store handle — reload
+        # so the prospective gate validates the true end state
+        _dest_store = Contract(dest, create=True)
     # Normative gate BEFORE commit — against the PROSPECTIVE COMBINED
     # destination, not the staged store alone. A staged record may
     # legitimately reference an existing destination record (historical

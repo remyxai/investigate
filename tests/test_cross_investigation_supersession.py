@@ -1,0 +1,276 @@
+"""Regression tests for— cross-investigation claim supersession.
+
+Scenario matrix under test (review-bound):
+  A establishes v1 -> standalone export valid
+  B imports + consults v1 -> exact historical identity preserved
+  B establishes v2 supersedes v1 -> explicit supersession relationship
+  B combined export -> valid, connected, v2 active / v1 historical
+  repeated combined export -> idempotent
+  A re-export (registry auto-discovery) -> does NOT resurrect v1
+  missing predecessor -> explicit unresolved, nonzero exit
+  conflicting predecessor in source bundle -> import error, nonzero exit
+"""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_context import init_with_prereg, prereg, run  # noqa: E402
+
+from investigate.ledger import Ledger
+
+
+def seed_investigation(tmp_path, name):
+    """A full investigation with one evidence-backed claim; returns
+    (dir, claim_entry, claim_lc_id, investigation_id)."""
+    d = tmp_path / name
+    d.mkdir()
+    init_with_prereg(d, lock=True)
+    assert run("record-external", "--command", "echo x", "--actor",
+               "developer", "--exit", "0", cwd=d).returncode == 0
+    assert run("observe", "--property", "mrr", "--conditions", "c",
+               "--instrument", "i", "--provenance", "tool_attested",
+               "--intervention-ref", "external_execution:1", "0.5",
+               cwd=d).returncode == 0
+    assert run("claim", "--type", "scoped_finding", f"{name} finding",
+               "--sources", "observation:2",
+               "--applicability", "when it holds",
+               "--exclusions", "when it does not", cwd=d).returncode == 0
+    led = Ledger(d / ".investigate")
+    entry = led.db.execute(
+        "SELECT id FROM entries WHERE kind='knowledge_claim' "
+        "ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    iid = led.investigation_id()
+    led.close()
+    return d, entry, f"lc_kc_{iid}_{entry}", iid
+
+
+def add_claim(d, statement, sources, supersedes=None):
+    argv = ["claim", "--type", "scoped_finding", statement,
+            "--sources", *sources,
+            "--applicability", "when it holds",
+            "--exclusions", "when it does not"]
+    if supersedes:
+        argv += ["--supersedes", supersedes]
+    return run(*argv, cwd=d)
+
+
+class TestCrossInvestigationSupersession:
+    def test_full_lifecycle(self, tmp_path):
+        from learning_contract.access import StoreAccessor
+        from learning_contract.consultation import ConsultationIndex
+
+        d_a, e_a, v1, iid_a = seed_investigation(tmp_path, "inv_a")
+
+        # 1. A standalone export is valid
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        store_a = StoreAccessor(d_a / "learning_contract")
+        assert not store_a.validate()
+
+        # 2. B consults v1 from A's store (exact historical identity)
+        idx = ConsultationIndex(store_a)
+        assert any(c["id"] == v1 for c in idx._claims)
+
+        # 3. B establishes v2 superseding v1 by stable LC id
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.95",
+                   cwd=d_b).returncode == 0
+        r = add_claim(d_b, "inv_b revised finding", ["observation:2"],
+                      supersedes=v1)
+        assert r.returncode == 0, r.stderr
+        out = json.loads(r.stdout)
+        assert out["version"] == 1
+        assert out["supersedes"] == v1
+
+        # 4. B's combined export: valid, connected, edge materialized
+        r = run("export-lc", "--dest", "learning_contract",
+                "--include-bundle", str(d_a / "learning_contract"),
+                cwd=d_b)
+        assert r.returncode == 0, r.stderr
+        summary = json.loads(r.stdout)
+        assert summary.get("unresolved_supersessions") is None
+        assert not summary.get("validation_problems")
+        assert summary.get("applied_supersessions")
+        store_b = StoreAccessor(d_b / "learning_contract")
+        assert not store_b.validate()
+        hist = store_b.filter("knowledge_claim", include_superseded=True)
+        v1_rec = next(c for c in hist if c["id"] == v1)
+        v2_rec = next(c for c in hist
+                      if c.get("supersedes") == v1)
+        assert v1_rec["superseded_by"] == v2_rec["id"]
+
+        # 5. Fresh consultation: v2 active, v1 historically accessible
+        active = StoreAccessor(d_b / "learning_contract").filter(
+            "knowledge_claim")
+        assert v2_rec["id"] in {c["id"] for c in active}
+        assert v1 not in {c["id"] for c in active}
+        # 6. Historical replay: v1 still resolvable
+        hist_ids = {c["id"] for c in store_b.filter("knowledge_claim", include_superseded=True)}
+        assert v1 in hist_ids
+
+        # 7. Repeated combined export is idempotent
+        r2 = run("export-lc", "--dest", "learning_contract",
+                 "--include-bundle", str(d_a / "learning_contract"),
+                 cwd=d_b)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert not s2.get("validation_problems")
+        assert not s2.get("conflicts")
+
+        # 8. Re-export of A does NOT resurrect v1 as active
+        #    (incoming-edge discovery under an authorized --scan-dir; the
+        #    default scan covers only the investigation's own directory —
+        #    sibling stores require explicit authorization)
+        r3 = run("export-lc", "--dest", "learning_contract",
+                 "--scan-dir", str(tmp_path), cwd=d_a)
+        assert r3.returncode == 0, r3.stderr
+        store_a2 = StoreAccessor(d_a / "learning_contract")
+        assert not store_a2.validate()
+        active_a = {c["id"] for c in store_a2.filter("knowledge_claim")}
+        assert v1 not in active_a
+        v1_after = next(
+            c for c in store_a2.filter("knowledge_claim",
+                                       include_superseded=True)
+            if c["id"] == v1)
+        assert v1_after.get("superseded_by") == v2_rec["id"]
+
+    def test_missing_predecessor_reported_not_silent(self, tmp_path):
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.9",
+                   cwd=d_b).returncode == 0
+        assert add_claim(d_b, "s", ["observation:2"],
+                         supersedes=v1).returncode == 0
+        # export WITHOUT A's bundle -> explicit dangling-supersedes
+        # validation problem, nonzero exit (the contract flags the
+        # missing predecessor; the export's summary carries the
+        # diagnostic pointer to --include-bundle)
+        r = run("export-lc", "--dest", "learning_contract",
+                "--no-auto-discover", cwd=d_b)
+        assert r.returncode == 3
+        assert "dangling supersedes" in r.stderr
+        assert v1 in r.stderr
+
+    def test_source_bundle_conflict_refused(self, tmp_path):
+        """A source bundle already superseding the predecessor with a
+        DIFFERENT claim is an import error, never an overwrite (#25
+        protections not relaxed)."""
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        # forge a bundle whose v1 is superseded by some other claim
+        forged = tmp_path / "forged"
+        forged.mkdir()
+        for f in (d_a / "learning_contract").iterdir():
+            (forged / f.name).write_text(f.read_text())
+        claims = [json.loads(l) for l in
+                  (forged / "knowledge_claims.jsonl").read_text().splitlines()
+                  if l.strip()]
+        for c in claims:
+            if c["id"] == v1:
+                c["superseded_by"] = "lc_kc_inv_other_99"
+        (forged / "knowledge_claims.jsonl").write_text(
+            "\n".join(json.dumps(c) for c in claims))
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.9",
+                   cwd=d_b).returncode == 0
+        assert add_claim(d_b, "s", ["observation:2"],
+                         supersedes=v1).returncode == 0
+        r = run("export-lc", "--dest", "learning_contract",
+                "--include-bundle", str(forged),
+                "--no-auto-discover", cwd=d_b)
+        assert r.returncode == 3
+        # publication blocked; the forged edge was NOT overwritten — the
+        # import refusal is recorded in the summary (printed with the
+        # validation branch's nonzero exit)
+        summary = json.loads(r.stdout)
+        assert any("refusing to overwrite" in e
+                   for e in summary.get("import_errors", []))
+        assert not summary.get("applied_supersessions")
+
+    def test_capture_refusals(self, tmp_path):
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        # malformed supersedes
+        r = add_claim(d_b, "s", ["observation:2"], supersedes="not-an-id")
+        assert r.returncode == 2
+        assert "stable LC claim id" in r.stderr
+        # double supersede of the same external claim
+        assert add_claim(d_b, "first", ["observation:2"],
+                         supersedes="lc_kc_inv_ghost_1").returncode == 0
+        r = add_claim(d_b, "second", ["observation:2"],
+                      supersedes="lc_kc_inv_ghost_1")
+        assert r.returncode == 3
+        assert "already superseded by this investigation" in r.stderr
+
+    def test_affected_applications_surfaced(self, tmp_path):
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        # B applies A's v1 to a B decision, then supersedes it
+        assert run("decide-apply", "route on v1", cwd=d_b).returncode == 0
+        r = run("apply", "--claim", v1, "--decision", "route on v1",
+                "--applicability", "applicable", "--rationale", "r",
+                "--influenced", "i", "--revalidation", "rv", cwd=d_b)
+        assert r.returncode == 0, r.stderr
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.9",
+                   cwd=d_b).returncode == 0
+        r = add_claim(d_b, "s", ["observation:2"], supersedes=v1)
+        affected = json.loads(r.stdout)["supersession"]["affected_applications"]
+        assert len(affected) == 1
+        assert affected[0]["target_decision"]
+
+    def test_registry_dedup_treats_edge_only_diff_as_same_claim(self, tmp_path):
+        from investigate import registry as R
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        # same claim, one copy with an edge, one without
+        base = json.loads((d_a / "learning_contract" /
+                           "knowledge_claims.jsonl").read_text().splitlines()[0])
+        with_edge = {**base, "superseded_by": "lc_kc_inv_b_9"}
+        store1, store2 = tmp_path / "s1", tmp_path / "s2"
+        for d, rec in ((store1, base), (store2, with_edge)):
+            d.mkdir()
+            (d / "knowledge_claims.jsonl").write_text(json.dumps(rec))
+        reg = R.scan([tmp_path])
+        conflicts = [c for e in reg for c in e.get("conflicts", [])]
+        assert not conflicts
+
+
+class TestIncomingSupersessions:
+    def test_discovers_edges_for_own_claims_only(self, tmp_path):
+        from investigate import registry as R
+        d_a, _, v1, iid_a = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        # no edges yet
+        stores, edges = R.incoming_supersessions([tmp_path], iid_a)
+        assert edges == {} and stores == []
+        # write an edge into a sibling copy
+        edged = tmp_path / "inv_b" / "learning_contract"
+        edged.mkdir(parents=True)
+        rec = json.loads((d_a / "learning_contract" /
+                          "knowledge_claims.jsonl").read_text().splitlines()[0])
+        rec["superseded_by"] = "lc_kc_inv_bb_7"
+        (edged / "knowledge_claims.jsonl").write_text(json.dumps(rec))
+        stores, edges = R.incoming_supersessions([tmp_path], iid_a)
+        assert edges == {v1: "lc_kc_inv_bb_7"}
+        assert edged.resolve() in stores

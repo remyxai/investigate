@@ -233,7 +233,11 @@ def scan(search_dirs: list[Path],
                 _try_index(lc_child)
     # Deduplicate across stores: if the same claim (id + version) appears
     # in multiple scanned stores, keep one and report conflicts.
-    # Compare the COMPLETE claim record — any field difference is a conflict.
+    # Compare the COMPLETE claim record — any field difference is a
+    # conflict, with one lifecycle exception: records differing ONLY in
+    # superseded_by are the SAME claim before/after a cross-investigation
+    # supersession materialized in one store  — the copy
+    # carrying the edge is kept, never reported as conflicting content.
     seen_claims: dict[tuple, dict] = {}  # (id, version) -> first claim
     conflicts = []
     for entry in registry:
@@ -242,6 +246,10 @@ def scan(search_dirs: list[Path],
             key = (c["id"], c["version"])
             if key in seen_claims:
                 prior = seen_claims[key]
+                if _supersession_only_diff(prior, c):
+                    if c.get("superseded_by") and not prior.get("superseded_by"):
+                        seen_claims[key] = c  # keep the edge-carrying copy
+                    continue
                 if prior != c:
                     conflicts.append({
                         "claim_id": c["id"], "version": c["version"],
@@ -263,6 +271,55 @@ def scan(search_dirs: list[Path],
             entry["claims"] = [c for c in entry["claims"]
                                if (c["id"], c["version"]) not in conflict_ids]
     return registry
+
+
+def _supersession_only_diff(a: dict, b: dict) -> bool:
+    """True when two claim records differ only in superseded_by."""
+    ka = {k: v for k, v in a.items() if k != "superseded_by"}
+    kb = {k: v for k, v in b.items() if k != "superseded_by"}
+    return ka == kb
+
+
+def incoming_supersessions(search_dirs: list[Path],
+                           own_iid: str) -> tuple[list[Path], dict]:
+    """Discover cross-investigation supersession edges targeting THIS
+    investigation's claims .
+
+    Scans authorized directories for LC stores whose knowledge_claim
+    records carry a superseded_by link on one of this investigation's
+    claim ids (a combined export performed the supersession). Returns
+    (store paths holding the edges, {superseded claim id -> superseding
+    claim id}). Stores are read directly rather than through the
+    deduplicated registry view because the edge may live only in the
+    superseding investigation's copy of the record.
+    """
+    prefix = f"lc_kc_{own_iid}_"
+    edges: dict[str, str] = {}
+    stores: set[Path] = set()
+    if not own_iid or own_iid == "unknown":
+        return [], edges
+    authorized = [d.resolve() for d in search_dirs]
+
+    def _visit(path: Path):
+        if not _safe_path(path, authorized) or not _is_lc_store(path):
+            return
+        for c in _load_records(path, "knowledge_claim"):
+            cid = c.get("id", "")
+            by = c.get("superseded_by")
+            if cid.startswith(prefix) and by:
+                edges[cid] = by
+                stores.add(path.resolve())
+
+    for search_dir in search_dirs:
+        if not search_dir.is_dir():
+            continue
+        _visit(search_dir)
+        for child in sorted(search_dir.iterdir()):
+            if child.is_dir():
+                _visit(child)
+                if (child / "learning_contract").is_dir():
+                    _visit(child / "learning_contract")
+    return sorted(stores), edges
 
 
 def _tokenize(text: str) -> list[str]:
