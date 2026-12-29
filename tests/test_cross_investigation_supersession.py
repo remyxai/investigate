@@ -16,10 +16,15 @@ from pathlib import Path
 
 import pytest
 
-# Nearly every scenario exports to a Learning Contract store; without
-# the package these skip cleanly and run for real in the lc-integration
-# CI matrix (which fails on any skip).
-pytest.importorskip("learning_contract")
+# Nearly every scenario exports to a Learning Contract store and reads
+# it back through StoreAccessor; without the access module these skip
+# cleanly and run for real in the lc-integration CI matrix. The a1 leg
+# of the matrix tolerates exactly this skip reason (that wheel predates
+# learning_contract.access); everything else is zero-tolerance.
+pytest.importorskip(
+    "learning_contract.access",
+    reason="learning_contract.access not in this release "
+           "(0.1.0a1 wheel predates it)")
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_context import init_with_prereg, prereg, run  # noqa: E402

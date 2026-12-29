@@ -124,8 +124,19 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest tests/test_cross_investigation_supersession.py tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
-            tests/test_registry.py tests/test_compiler.py -q --no-header | tee /tmp/lc-tests.txt
-          if grep -qE '[0-9]+ skipped' /tmp/lc-tests.txt; then
+            tests/test_registry.py tests/test_compiler.py -q --no-header -rs | tee /tmp/lc-tests.txt
+          # Zero tolerance for skips, with one documented floor gap: the
+          # 0.1.0a1 wheel predates learning_contract.access (StoreAccessor);
+          # access-API tests may skip ONLY on that leg, with that reason.
+          # Any other skip means the wheel was not exercised.
+          nonaccess=$(grep '^SKIPPED' /tmp/lc-tests.txt | grep -vc "learning_contract.access" || true)
+          access=$(grep '^SKIPPED' /tmp/lc-tests.txt | grep -c "learning_contract.access" || true)
+          if [ "${{ matrix.lc-version }}" = "0.1.0a2" ]; then
+            if [ "${access:-0}" -ne 0 ] || [ "${nonaccess:-0}" -ne 0 ]; then
+              echo "::error::integration tests were skipped — Learning Contract ${{ matrix.lc-version }} wheel not exercised"
+              exit 1
+            fi
+          elif [ "${nonaccess:-0}" -ne 0 ]; then
             echo "::error::integration tests were skipped — Learning Contract wheel not exercised"
             exit 1
           fi
