@@ -18,6 +18,53 @@ def digest(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
+def _load_observations(doc: dict, evidence_path: Path) -> list:
+    """Accept observations inline (list of dicts) or by reference.
+
+    Controlled-comparison harnesses (e.g. remyx-validate evidence.json)
+    keep observations in a sibling file and reference it by name, to keep
+    the evidence doc small. A string ``observations`` is resolved relative
+    to the evidence file: JSON array or JSONL, both accepted. Unresolvable
+    references yield [] — the receipt records the pointer in
+    ``observation.source`` either way, never a fabricated count.
+    """
+    obs = doc.get("observations", [])
+    source = "inline"
+    if isinstance(obs, str):
+        source = obs
+        path = (evidence_path.parent / obs).resolve()
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return []
+        try:
+            loaded = json.loads(text)
+            obs = loaded if isinstance(loaded, list) else []
+        except json.JSONDecodeError:
+            obs = [
+                json.loads(line) for line in text.splitlines() if line.strip()
+            ]
+    elif not isinstance(obs, list):
+        obs = []
+    if not obs:
+        # Controlled-comparison bundles (remyx-validate) keep observations
+        # in a sibling observations.jsonl rather than inlining them in the
+        # evidence doc. Fall back to that canonical sibling, recording the
+        # pointer so the receipt never presents someone else's numbers as
+        # inline ones.
+        sibling = (evidence_path.parent / "observations.jsonl").resolve()
+        try:
+            text = sibling.read_text(encoding="utf-8").strip()
+            obs = [
+                json.loads(line) for line in text.splitlines() if line.strip()
+            ]
+            source = "observations.jsonl"
+        except OSError:
+            pass
+    doc["_observation_source"] = source
+    return obs if isinstance(obs, list) else []
+
+
 def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
                  out_path: Optional[Path] = None,
                  instrument_path: Optional[Path] = None,
@@ -27,13 +74,27 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
                  governing_design: Optional[str] = None,
                  execution_ref: Optional[str] = None) -> Path:
     doc = json.loads(Path(evidence_path).read_text())
-    observations = doc.get("observations", [])
+    observations = _load_observations(doc, evidence_path)
     values = {}
     for obs in observations:
+        if not isinstance(obs, dict):
+            continue
         key = str(obs.get("seed", obs.get("name", len(values))))
-        values[key] = {k: obs[k] for k in ("dev_accuracy", "value", "train_seconds",
-                                           "trainable_params", "metric")
-                       if k in obs}
+        slot = values.setdefault(key, {})
+        # Generic (metric, value) rows (the shape controlled-comparison
+        # harnesses emit) contribute one entry each; eval-style rows
+        # (dev_accuracy / train_seconds / ...) keep their per-field shape.
+        # Both may coexist on one key; a metric colliding with an
+        # eval-style field name is suffixed to avoid a silent overwrite.
+        if "metric" in obs and "value" in obs:
+            name = str(obs["metric"])
+            if name in slot:
+                name = f"{name}.{obs.get('arm', len(slot))}"
+            slot[name] = obs["value"]
+        for k in ("dev_accuracy", "value", "train_seconds",
+                  "trainable_params"):
+            if k in obs and k not in slot:
+                slot[k] = obs[k]
     instrument = f"{instrument_path.name}@{digest(instrument_path)}" if instrument_path \
         else doc.get("runner", "unknown")
     receipt = {
@@ -41,6 +102,7 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
         "scope": scope,
         "observation": {
             "count": len(observations),
+            "source": doc.get("_observation_source", "inline"),
             "values": values,
             "status": "executed",
         },
