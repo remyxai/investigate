@@ -1846,6 +1846,12 @@ def record_observation(measured_property: str, value, conditions: str,
         led.close()
 
 
+#: Source-reference kinds the LC projection resolves (lc_export's maps).
+#: Keep in sync with lc_export.py - anything else is carried through as
+#: an unresolved string and can never ground the claim.
+_CLAIM_SOURCE_KINDS = ("observation", "evidence", "receipt")
+
+
 def record_claim(statement: str, knowledge_type: str,
                  source_refs: list[str],
                  applicability_conditions: str,
@@ -1868,6 +1874,26 @@ def record_claim(statement: str, knowledge_type: str,
         raise InvestigateError(
             "source_refs is required: a claim must reference its supporting "
             "evidence (use 'investigate observe' to capture measurements first)", 2)
+    # Malformed refs are refused AT CAPTURE — a claim citing `receipt:` (no
+    # id) or `receipt:abc` never met capture requirements, and LC will
+    # flag it dangling forever; supersession repairs history, not
+    # structure. Valid-but-future refs (the id does not exist YET) stay
+    # allowed: "evidence not yet available" is an unresolved state the
+    # projection reports, not a malformed record.
+    for ref in source_refs:
+        kind, _, num = str(ref).partition(":")
+        if not num or not num.isdigit() or int(num) <= 0 or not kind:
+            raise InvestigateError(
+                f"malformed source ref {ref!r}: expected '<kind>:<id>' with "
+                f"a positive integer id (e.g. 'receipt:4')", 2)
+        if kind not in _CLAIM_SOURCE_KINDS:
+            # An unsupported kind can NEVER become resolvable by acquiring
+            # more evidence (unlike a future receipt:99, which resolves
+            # once entry 99 exists) - refusing it here is the difference
+            # between "unresolved" and "unresolvable".
+            raise InvestigateError(
+                f"unsupported source ref kind {kind!r} in {ref!r}: supported "
+                f"kinds are {', '.join(_CLAIM_SOURCE_KINDS)}", 2)
     if not applicability_conditions:
         raise InvestigateError(
             "applicability_conditions is required: state when this finding holds", 2)
