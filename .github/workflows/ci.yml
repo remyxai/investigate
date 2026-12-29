@@ -153,6 +153,8 @@ jobs:
     # `remyxai` installs from git until a wheel carrying the #58
     # correlation contract (bind_dispatch_runs) is published; switch to
     # the pinned PyPI version when that release exists.
+          # Pinned to the reviewed #58 merge commit — a moving @main would
+          # make the regression environment non-reproducible.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,7 +166,7 @@ jobs:
           set -e
           pip install "learning-contract==0.1.0a2"
           pip install "remyx-validate==0.1.0a1"
-          pip install "remyxai @ git+https://github.com/remyxai/remyxai-cli.git@main"
+          pip install "remyxai @ git+https://github.com/remyxai/remyxai-cli.git@c380cef"
           pip install -e ".[test,lc]"
       - name: Run the cross-product acceptance chain (a skip fails the job)
         run: |

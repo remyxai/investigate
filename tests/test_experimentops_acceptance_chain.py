@@ -120,17 +120,23 @@ def test_full_producer_consumer_chain(tmp_path):
     )
     assert parsed is not None
 
-    # ── 5. Investigate receipt over the bundle (digest + states) ──
-    rcpt = emit_receipt(
-        bundle / "evidence.json",
-        claims=["parity holds"],
-        scope={"client_ref": CLIENT_REF, "run_id": RUN_ID},
-        rung=2,
-        governing_design="preregistration:1",
-        execution_ref=f"run_{RUN_ID}",
-        validity=["CPU torch"],
-    )
-    rcpt_text = rcpt.read_text()
+    # ── 5. Investigate receipt INGESTED into the investigation ──
+    # The receipt is captured through the CLI into THIS investigation's
+    # ledger (not just emitted as a file), so the export below carries it
+    # as LC evidence — the chain's own receipt must be retrievable from
+    # the resulting store, not merely known to be exportable in general.
+    ready_and_close(tmp_path)
+    (tmp_path / "instrument.txt").write_text("chain-instrument\n")
+    rc = run("receipt", str(bundle / "evidence.json"),
+             "--claim", "parity holds",
+             "--scope", json.dumps(
+                 {"client_ref": CLIENT_REF, "run_id": RUN_ID}),
+             "--rung", "2", "--validity", "CPU torch",
+             cwd=tmp_path)
+    assert rc.returncode == 0, rc.stderr
+    receipt_out = json.loads(rc.stdout)
+    receipt_entry = receipt_out["ledger_entry"]
+    rcpt_text = (tmp_path / receipt_out["path"]).read_text()
     if RECEIPTS_V2:
         assert 'status: "acquired"' in rcpt_text
         assert "source_sha256_16:" in rcpt_text
@@ -138,17 +144,27 @@ def test_full_producer_consumer_chain(tmp_path):
         assert "max_delta.candidate: 0.5116" in rcpt_text
     else:  # pre-#24 receipts: observations inline-or-missing
         assert "receipt_sha" in rcpt_text
+    evidence_sha = __import__("hashlib").sha256(
+        (bundle / "evidence.json").read_bytes()).hexdigest()[:16]
+    assert f'receipt_sha: "{evidence_sha}"' in rcpt_text
 
-    # ── 6. Investigate → LC export ──
-    ready_and_close(tmp_path)
+    # ── 6. Investigate → LC export (the chain's own receipt rides along) ──
     dest = tmp_path / "lc_out"
-    r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+    r1 = run("export-lc", "--dest", str(dest), "--no-auto-discover",
+             cwd=tmp_path)
     assert r1.returncode == 0, r1.stderr
     s1 = json.loads(r1.stdout)
     assert s1["validation_problems"] == []
     assert s1.get("committed") is True
 
     store = Contract(dest)
+    iid = s1["investigation_id"]
+    receipt_lc_id = f"lc_ev_{iid}_receipt_{receipt_entry}"
+    receipt_ev = store.get("evidence", receipt_lc_id)
+    assert receipt_ev is not None, \
+        "the chain's generated receipt was not carried into the export"
+    assert receipt_ev["ref"] == f"sha256:{evidence_sha}"
+    assert receipt_ev["kind"] == "receipt"
     expected_ids = [rec["id"] for rec in store.all("evidence")][:3]
     assert expected_ids, "export produced no evidence records"
 
@@ -165,6 +181,8 @@ def test_full_producer_consumer_chain(tmp_path):
     for rid in expected_ids:
         assert fresh.resolve(rid) is not None, rid
 
+    # the chain's own receipt is independently retrievable, digest-bound
+    assert fresh.resolve(receipt_lc_id) is not None, receipt_lc_id
     # the chain's knowledge claims are retrievable by fresh consumer too
     claims = store.all("knowledge_claim")
     for c in claims:
