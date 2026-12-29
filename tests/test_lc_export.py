@@ -120,6 +120,55 @@ class TestLCExport:
         summary = json.loads(r.stdout)
         assert any("observation" in u for u in summary["unavailable"])
 
+    def test_stale_staged_problems_resolved_by_combined_view(self, tmp_path):
+        """A staged record referencing a historical record that exists ONLY
+        in the destination fails standalone validation but passes the
+        combined view — the combined result is authoritative, so the
+        incremental export commits with exit 0 (the round-4 finding: the
+        old summary retained staged problems and returned 3 after a
+        successful commit)."""
+        ready_and_close(tmp_path)
+        dest = tmp_path / "lc_out"
+        r1 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        import sqlite3
+        db = sqlite3.connect(tmp_path / ".investigate" / "ledger.db")
+        rec_id = next(i for i, k in db.execute(
+            "select id, kind from entries") if k == "receipt")
+        # a knowledge application referencing the destination's stable LC
+        # identity — resolvable ONLY against the combined store
+        # a sourced claim in the first export, whose LC identity only
+        # exists in the destination at apply time
+        run("claim", "--type", "scoped_finding",
+            "--sources", f"receipt:{rec_id}",
+            "--applicability", "holds while the rig is unchanged",
+            "--exclusions", "does not hold on a changed rig",
+            "first finding", cwd=tmp_path)
+        r1b = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r1b.returncode == 0, r1b.stderr
+        from learning_contract.contract import Contract
+        a_store = Contract(dest)
+        lc_claim = next(c["id"] for c in a_store.all("knowledge_claim"))
+        dec = run("decide-apply", "reuse the verified finding", cwd=tmp_path)
+        assert dec.returncode == 0, dec.stderr
+        decision_id = json.loads(dec.stdout).get(
+            "id") or json.loads(dec.stdout).get("decision", {}).get("id")
+        run("apply", "--claim", lc_claim,
+            "--decision", str(decision_id),
+            "--applicability", "applicable",
+            "--rationale", "verified parity carries over",
+            "--influenced", "yes",
+            "--revalidation", "re-run if the port moves", cwd=tmp_path)
+        r2 = run("export-lc", "--dest", str(dest), cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        s2 = json.loads(r2.stdout)
+        assert s2.get("committed") is True
+        assert not s2.get("conflicts")
+        # the staged diagnostics were retained SEPARATELY, and the
+        # authoritative problems describe the combined store (empty here)
+        assert s2.get("validation_problems") == []
+        assert "staged_validation_problems" in s2
+
     def test_incremental_export_appends_new_observation(self, tmp_path):
         """A legitimately evolved investigation (new observation added after
         the first export) exports incrementally: new record appended,

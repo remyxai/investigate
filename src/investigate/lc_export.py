@@ -91,10 +91,23 @@ def export_to_lc(root: Path, dest: Path,
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
 
     def _add(rtype: str, **fields) -> Optional[str]:
-        # The stage store is always fresh, so this is a plain write; the
-        # destination comparison happens once, at reconcile time.
+        rid = fields.get("id")
+        existing = store.get(rtype, rid) if rid else None
+        if existing is not None:
+            # Stage-side idempotence: an auto-discovered bundle can import
+            # THIS investigation's own exported records (e.g. an
+            # application referencing one of this store's claims), which
+            # then collide with the ledger-derived records. Identical
+            # content is one record, not a duplicate; divergence is a
+            # conflict recorded for the reconcile gate.
+            if existing == {"record_type": rtype, **fields}:
+                return rid
+            summary.setdefault("conflicts", []).append(
+                f"{rtype}/{rid}: two different records under one id during "
+                "staging")
+            return rid
         store.add(rtype, **{k: v for k, v in fields.items()})
-        return fields.get("id")
+        return rid
 
     # --- Import referenced knowledge from external bundles ------------------
     # When include_bundles is supplied, records from those LC stores are
@@ -627,7 +640,14 @@ def export_to_lc(root: Path, dest: Path,
     # re-reports on the combined view).
     problems = store.validate()
     manifest = store.manifest()
-    summary["validation_problems"] = problems
+    # Staged-store diagnostics are RETAINED SEPARATELY and are NOT
+    # authoritative: a staged record may reference a historical record
+    # that exists only in the destination, so standalone validation can
+    # legitimately fail on an export that the COMBINED view proves fine.
+    # summary["validation_problems"] is written once, by the prospective
+    # combined check at reconcile time (the store we would actually
+    # publish), and is what drives the nonzero exit.
+    summary["staged_validation_problems"] = problems
     summary["staged_record_counts"] = manifest["record_counts"]
     summary["total_records"] = sum(manifest["record_counts"].values())
 
@@ -706,9 +726,12 @@ def export_to_lc(root: Path, dest: Path,
     finally:
         if prospective_dir is not None:
             _sh.rmtree(prospective_dir, ignore_errors=True)
+    # AUTHORITATIVE: the combined-destination view is the only writer of
+    # summary["validation_problems"] (empty list = the published store is
+    # clean) — resolved historical references must not produce a nonzero
+    # exit after a successful combined commit.
+    summary["validation_problems"] = stage_problems
     if stage_problems:
-        summary["validation_problems"] = (
-            summary.get("validation_problems") or []) + stage_problems
         conflict_free = False
     if conflict_free:
         for rtype in _LC_RECORD_TYPES:
