@@ -1868,6 +1868,18 @@ def record_claim(statement: str, knowledge_type: str,
         raise InvestigateError(
             "source_refs is required: a claim must reference its supporting "
             "evidence (use 'investigate observe' to capture measurements first)", 2)
+    # Malformed refs are refused AT CAPTURE — a claim citing `receipt:` (no
+    # id) or `receipt:abc` never met capture requirements, and LC will
+    # flag it dangling forever; supersession repairs history, not
+    # structure. Valid-but-future refs (the id does not exist YET) stay
+    # allowed: "evidence not yet available" is an unresolved state the
+    # projection reports, not a malformed record.
+    for ref in source_refs:
+        kind, _, num = str(ref).partition(":")
+        if not num or not num.isdigit() or int(num) <= 0 or not kind:
+            raise InvestigateError(
+                f"malformed source ref {ref!r}: expected '<kind>:<id>' with "
+                f"a positive integer id (e.g. 'receipt:4')", 2)
     if not applicability_conditions:
         raise InvestigateError(
             "applicability_conditions is required: state when this finding holds", 2)

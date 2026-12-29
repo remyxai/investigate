@@ -273,3 +273,25 @@ class TestCrossInvestigation:
                 cwd=tmp_path)
         assert r.returncode != 0
         assert "does not exist" in r.stderr
+
+
+def test_malformed_source_refs_are_refused_at_capture(tmp_path):
+    """`receipt:` (empty id) is a malformed record that never met capture
+    requirements — refused here, not dangling in the store forever
+    (supersession repairs history, not structure)."""
+    init_with_prereg(tmp_path, lock=True)
+    r = run("run", "--rung", "0", "--timeout", "5", "echo", "probe",
+            cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    for bad in ("receipt:", "receipt:abc", "receipt:0", "receipt:-1", ":4"):
+        res = run("claim", "--type", "scoped_finding", "--sources", bad,
+                  "--applicability", "a", "--exclusions", "e",
+                  "statement", cwd=tmp_path)
+        assert res.returncode != 0, bad
+        assert "malformed source ref" in res.stderr, (bad, res.stderr)
+    # a well-formed ref is accepted even when the entry does not exist
+    # yet (unresolved state is the projection's job to report)
+    ok = run("claim", "--type", "scoped_finding", "--sources", "receipt:99",
+             "--applicability", "a", "--exclusions", "e",
+             "future-ref claim", cwd=tmp_path)
+    assert ok.returncode == 0, ok.stderr
