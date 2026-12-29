@@ -1796,16 +1796,51 @@ def capture_audit(led: Ledger, pr: dict) -> dict:
 # which decision). These are thin capture primitives — the intelligence
 # that decides what to capture is the agent, not this code.
 
+def _claims_citing(led: Ledger, ref: str) -> list[dict]:
+    """Claims whose source_refs cite ``ref`` (e.g. 'observation:4')."""
+    out = []
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = doc_notes(e)
+        if not meta:
+            continue
+        refs = [str(r) for r in meta.get("source_refs", [])]
+        if ref in refs:
+            out.append({"entry": e["id"],
+                        "statement": (meta.get("statement", "") or "")[:80]})
+    return out
+
+
+def _observation_supersede_state(meta: dict) -> Optional[str]:
+    """Refusal reason if the observation is no longer active, else None."""
+    if meta.get("voided_by"):
+        reason = meta.get("void_reason", "no reason recorded")
+        return f"already voided ({reason})"
+    if meta.get("superseded_by"):
+        return f"already superseded by {meta['superseded_by']}"
+    return None
+
+
 def record_observation(measured_property: str, value, conditions: str,
                        instrument: str, provenance: str = "directly_observed",
                        established_scope: Optional[str] = None,
                        intervention_ref: Optional[str] = None,
+                       supersedes: Optional[int] = None,
                        root=None) -> dict:
     """Record an explicit measurement with its scope and provenance.
 
     intervention_ref is required (the LC contract requires it): the
     execution that produced this measurement must be recorded first.
-    Validates at capture time."""
+    Validates at capture time.
+
+    supersedes records a CORRECTION: the new observation replaces the
+    mis-captured entry ``supersedes``. The original row is preserved with
+    a forward superseded_by link (the claim-lifecycle pattern) — nothing
+    retro-edits its values, historical receipts, or decision-time
+    knowledge. Claims citing the corrected observation are surfaced in
+    the return value for reassessment.
+    """
     if not intervention_ref:
         raise InvestigateError(
             "intervention_ref is required: record the execution that produced "
@@ -1840,8 +1875,99 @@ def record_observation(measured_property: str, value, conditions: str,
             meta["established_scope"] = established_scope
         if intervention_ref:
             meta["intervention_ref"] = intervention_ref
-        eid = led.entry_add("observation", 0.0, notes=json.dumps(meta))
-        return {"record_type": "observation", "entry": eid, **meta}
+        affected_claims: list[dict] = []
+        if supersedes is not None:
+            prior = led.entry_get(supersedes)
+            if prior is None:
+                raise InvestigateError(
+                    f"supersedes entry {supersedes} does not exist", 3)
+            if prior["kind"] != "observation":
+                raise InvestigateError(
+                    f"supersedes entry {supersedes} is a {prior['kind']}, "
+                    f"not an observation", 3)
+            prior_meta = doc_notes(prior) or {}
+            inactive = _observation_supersede_state(prior_meta)
+            if inactive:
+                raise InvestigateError(
+                    f"refused: observation {supersedes} is {inactive}; "
+                    f"supersede the active replacement instead", 3)
+            meta["supersedes"] = f"observation:{supersedes}"
+            affected_claims = _claims_citing(led, f"observation:{supersedes}")
+        # Atomic correction: insert the replacement and mark the prior in
+        # one transaction — if either fails, neither takes effect.
+        with led.db:
+            cur = led.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "observation", 0.0, json.dumps(meta), utc_now()))
+            eid = cur.lastrowid
+            if supersedes is not None:
+                prior_meta = json.loads(
+                    led.entry_get(supersedes).get("notes") or "{}")
+                prior_meta["superseded_by"] = f"observation:{eid}"
+                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                               (json.dumps(prior_meta), supersedes))
+        out = {"record_type": "observation", "entry": eid, **meta}
+        if supersedes is not None:
+            out["correction"] = {
+                "superseded_entry": supersedes,
+                # reassessment surface: claims still citing the corrected
+                # observation. Read-only — revising them is a human decision.
+                "affected_claims": affected_claims,
+            }
+        return out
+    finally:
+        led.close()
+
+
+def void_observation(entry_id: int, reason: str, root=None) -> dict:
+    """Mark an observation unusable WITHOUT a replacement .
+
+    An accident or invalid capture that has no corrected value to offer
+    is voided, not superseded. The original row is preserved with a
+    forward voided_by link; an audit entry (kind observation_void)
+    carries the reason; claims citing the voided observation are
+    surfaced in the return value for reassessment. Nothing retro-edits
+    the original values, historical receipts, or decision-time records.
+    """
+    if not reason or not reason.strip():
+        raise InvestigateError(
+            "reason is required: state why the observation is unusable "
+            "(no replacement is being offered)", 2)
+    led = Ledger(resolve_root(root))
+    try:
+        target = led.entry_get(entry_id)
+        if target is None:
+            raise InvestigateError(
+                f"entry {entry_id} does not exist", 3)
+        if target["kind"] != "observation":
+            raise InvestigateError(
+                f"entry {entry_id} is a {target['kind']}, not an "
+                f"observation (claims supersede via 'claim --supersedes')", 3)
+        target_meta = doc_notes(target) or {}
+        inactive = _observation_supersede_state(target_meta)
+        if inactive:
+            raise InvestigateError(
+                f"refused: observation {entry_id} is {inactive}", 3)
+        affected_claims = _claims_citing(led, f"observation:{entry_id}")
+        audit = {"target_entry": entry_id,
+                 "target_kind": "observation",
+                 "reason": reason.strip(),
+                 "affected_claims": affected_claims}
+        with led.db:
+            cur = led.db.execute(
+                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                ("", "", "observation_void", 0.0, json.dumps(audit),
+                 utc_now()))
+            void_id = cur.lastrowid
+            target_meta["voided_by"] = f"observation_void:{void_id}"
+            target_meta["void_reason"] = reason.strip()
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(target_meta), entry_id))
+        return {"record_type": "observation_void", "entry": void_id,
+                "voided": entry_id, "reason": reason.strip(),
+                "affected_claims": affected_claims}
     finally:
         led.close()
 
@@ -1914,6 +2040,27 @@ def record_claim(statement: str, knowledge_type: str,
                     f"not a knowledge_claim", 3)
             prior_meta = json.loads(prior.get("notes") or "{}")
             version = int(prior_meta.get("version", 0)) + 1
+        # Active-evidence boundary : a NEW claim must not ground
+        # on an observation that was superseded or voided. Existing claims
+        # keep their historical sources — they are surfaced for
+        # reassessment by observe --supersedes / void, never rewritten.
+        for ref in source_refs:
+            kind, _, num = str(ref).partition(":")
+            if kind != "observation" or not num.isdigit():
+                continue
+            src = led.entry_get(int(num))
+            if src is None or src["kind"] != "observation":
+                continue  # future/unresolved refs stay allowed
+            src_meta = doc_notes(src) or {}
+            if src_meta.get("superseded_by"):
+                raise InvestigateError(
+                    f"source ref {ref} cites a superseded observation; cite "
+                    f"its replacement {src_meta['superseded_by']} instead", 3)
+            if src_meta.get("voided_by"):
+                raise InvestigateError(
+                    f"source ref {ref} cites a voided observation "
+                    f"({src_meta.get('void_reason', 'no reason recorded')}); "
+                    f"capture a new observation instead", 3)
         meta = {"version": version,
                 "statement": statement,
                 "knowledge_type": knowledge_type,

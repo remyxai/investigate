@@ -1074,7 +1074,19 @@ def cmd_observe(args) -> int:
             instrument=args.instrument,
             provenance=args.provenance or "directly_observed",
             established_scope=args.scope,
-            intervention_ref=args.intervention_ref)
+            intervention_ref=args.intervention_ref,
+            supersedes=args.supersedes)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
+def cmd_void(args) -> int:
+    """Void an observation: audited, preserved, excluded from active use."""
+    try:
+        out = K.void_observation(args.entry, args.reason)
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
@@ -1416,7 +1428,21 @@ def main() -> int:
                    help="what this measurement actually establishes")
     s.add_argument("--intervention-ref", dest="intervention_ref", default=None,
                    help="the execution that produced it (direct_execution:N)")
+    s.add_argument("--supersedes", type=int, default=None,
+                   help="ENTRY_ID of the mis-captured observation this "
+                        "corrects; the original is preserved with a "
+                        "superseded_by link and claims citing it are "
+                        "surfaced for reassessment")
     s.set_defaults(func=cmd_observe)
+
+    s = sub.add_parser("void",
+                       help="mark an observation unusable without a "
+                            "replacement (audited; original preserved)")
+    s.add_argument("entry", type=int,
+                   help="ENTRY_ID of the observation to void")
+    s.add_argument("--reason", required=True,
+                   help="why the observation is unusable")
+    s.set_defaults(func=cmd_void)
 
     s = sub.add_parser("claim",
                        help="record a scoped knowledge claim")
