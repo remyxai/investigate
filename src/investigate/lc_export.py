@@ -620,11 +620,15 @@ def export_to_lc(root: Path, dest: Path,
                   action_influenced=meta.get("action_influenced", {"status": "unknown"}),
                   revalidation_required=meta.get("revalidation_required", ""))
 
-    # --- Validate the complete store ----------------------------------------
+    # --- Validate the staged store (field-level problems surface early) -----
+    # NOTE: the authoritative validation is the prospective COMBINED
+    # destination check at reconcile time; these staged-store problems are
+    # reported for diagnosis but do not double-count (the reconcile gate
+    # re-reports on the combined view).
     problems = store.validate()
     manifest = store.manifest()
-    summary["record_counts"] = manifest["record_counts"]
     summary["validation_problems"] = problems
+    summary["staged_record_counts"] = manifest["record_counts"]
     summary["total_records"] = sum(manifest["record_counts"].values())
 
     if not close_doc:
@@ -653,6 +657,11 @@ def export_to_lc(root: Path, dest: Path,
                         "knowledge_application", "outcome", "adjudication",
                         "evidence_validity")
     conflict_free = True
+    if summary.get("import_errors"):
+        # External-bundle import failures mean the staged store is missing
+        # records the export's own references may point at — publishing
+        # over that hole would harden a gap into the knowledge store.
+        conflict_free = False
     for rtype in _LC_RECORD_TYPES:
         for rec in store.all(rtype):
             existing = _dest_store.get(rtype, rec["id"])
@@ -666,10 +675,37 @@ def export_to_lc(root: Path, dest: Path,
                     "the existing record with the same id; existing record "
                     "preserved")
                 conflict_free = False
-    # Normative gate BEFORE commit: a record violating the LC schema must
-    # abort the export with nothing written, not fail halfway through a
-    # partial commit.
-    stage_problems = store.validate()
+    # Normative gate BEFORE commit — against the PROSPECTIVE COMBINED
+    # destination, not the staged store alone. A staged record may
+    # legitimately reference an existing destination record (historical
+    # references), and staged records may resolve dangling refs in
+    # destination records; validating either side alone would lie in both
+    # directions. Implementation: copy the destination, append the
+    # pending records, validate the copy. (No transaction framework —
+    # just validate the store we would actually publish.)
+    prospective_dir = None
+    try:
+        import shutil as _sh
+        if any(_dest_store.all(t) for t in _LC_RECORD_TYPES):
+            prospective_dir = Path(tempfile.mkdtemp(prefix="lc_prospective_"))
+            for rtype in _LC_RECORD_TYPES:
+                src_file = Path(dest) / _dest_store._path(rtype).name
+                if src_file.exists():
+                    (prospective_dir / src_file.name).write_text(
+                        src_file.read_text())
+            prospective = Contract(prospective_dir)
+        else:
+            prospective = store  # fresh destination == staged store
+        if prospective is not store:
+            for rtype in _LC_RECORD_TYPES:
+                for rec in store.all(rtype):
+                    if _dest_store.get(rtype, rec["id"]) is None:
+                        prospective.add(rtype, **{k: v for k, v in rec.items()
+                                                  if k != "record_type"})
+        stage_problems = prospective.validate()
+    finally:
+        if prospective_dir is not None:
+            _sh.rmtree(prospective_dir, ignore_errors=True)
     if stage_problems:
         summary["validation_problems"] = (
             summary.get("validation_problems") or []) + stage_problems
@@ -685,6 +721,11 @@ def export_to_lc(root: Path, dest: Path,
     else:
         summary["committed"] = False
         summary["status"] = "conflict"
+    # The counts that matter are the DESTINATION's (what a consumer will
+    # actually see), not the staged projection.
+    dest_manifest = _dest_store.manifest()
+    summary["record_counts"] = dest_manifest["record_counts"]
+    summary["total_records"] = sum(dest_manifest["record_counts"].values())
     import shutil
     shutil.rmtree(_stage_dir, ignore_errors=True)
 
