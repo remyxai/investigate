@@ -1965,6 +1965,18 @@ def record_application(claim_ref: str, claim_version: int,
       - A stable LC identity ("lc_kc_inv_abc_11") — from a portable bundle
     This enables cross-investigation knowledge application: investigation B
     can reference a claim from investigation A's exported LC store.
+
+    target_decision can be a local decision id, a UNIQUE decision label
+    (resolved to the stable id at capture; the label is retained as
+    target_decision_label for readability), or an LC identity ("lc_...").
+    Unknown or ambiguous LOCAL decision references are refused at
+    capture — an application that cannot bind now must not surface as an
+    unresolved_applications gap at export time. External LC identities
+    are the deliberate exception: they cannot be validated locally by
+    construction, so they are accepted as pending-resolution (marked
+    ``external_decision``) and bind at export time against
+    include-bundles — a genuinely external ref is distinguishable from a
+    typo'd local one by the lc_ prefix contract.
     """
     led = Ledger(resolve_root(root))
     try:
@@ -1979,15 +1991,54 @@ def record_application(claim_ref: str, claim_version: int,
                     f"not a knowledge_claim", 3)
         except ValueError:
             pass  # non-integer = stable LC identity from another investigation
-        # Validate target_decision exists locally
-        decisions = list(led.db.execute(
-            "SELECT id FROM decisions WHERE id=?", (target_decision,)))
-        if not decisions and not target_decision.startswith("lc_"):
-            # Not a local decision and not an LC identity — warn but allow
-            pass
+        # Resolve target_decision at capture: canonical id, unique label, or
+        # LC identity. Labels are operator convenience — the ledger stores
+        # the stable decision id so export resolution cannot fail later on
+        # a reference that was never checkable at capture time.
+        resolved_label = None
+        if not target_decision.startswith("lc_"):
+            by_id = list(led.db.execute(
+                "SELECT id FROM decisions WHERE id=?", (target_decision,)))
+            if not by_id:
+                by_label = list(led.db.execute(
+                    "SELECT id FROM decisions WHERE label=?",
+                    (target_decision,)))
+                if len(by_label) == 1:
+                    resolved_label = target_decision
+                    target_decision = by_label[0]["id"]
+                elif len(by_label) > 1:
+                    ids = ", ".join(r["id"] for r in by_label)
+                    raise InvestigateError(
+                        f"refused: --decision '{target_decision}' is an "
+                        f"ambiguous label matching several decisions "
+                        f"({ids}); pass the decision id", 3)
+                else:
+                    recent = list(led.db.execute(
+                        "SELECT id, label FROM decisions "
+                        "ORDER BY created_at DESC LIMIT 5"))
+                    alt = "; ".join(
+                        f"{r['id']} ({r['label'][:40]}...)"
+                        if len(r["label"]) > 40
+                        else f"{r['id']} ({r['label']})"
+                        for r in recent) or "none recorded yet"
+                    raise InvestigateError(
+                        f"refused: --decision '{target_decision}' matches "
+                        f"no decision id or label. Available: {alt}. Record "
+                        f"a decision first with 'investigate decide-apply "
+                        f"<label>'", 3)
         meta = {"claim_ref": str(claim_ref),
                 "claim_version": claim_version,
                 "target_decision": target_decision,
+                **({"target_decision_label": resolved_label}
+                   if resolved_label else {}),
+                # An lc_ decision ref is EXTERNAL: accepted without local
+                # validation because it names another investigation's
+                # decision point — it is pending resolution at export time
+                # (against include-bundles), not a refused unknown local
+                # ref. Consumers distinguish resolved from pending on this
+                # flag rather than inferring from the prefix.
+                **({"external_decision": True}
+                   if target_decision.startswith("lc_") else {}),
                 "applicability_assessment": applicability,
                 "applicability_rationale": rationale,
                 "action_influenced": influenced,
