@@ -403,7 +403,12 @@ def export_to_lc(root: Path, dest: Path,
         gov_at_time = _design_at_time(led, design_ev_ids, d_time, iid)
         evidence_known = [gov_at_time] if gov_at_time else []
         if not evidence_known:
-            evidence_known = ["no_evidence_registered"]
+            # No committed design existed at decision time. Emitting a
+            # placeholder string here produces a DANGLING reference on
+            # export validation (nothing named "no_evidence_registered"
+            # exists); the honest representation is an empty list — the
+            # decision point simply had no registered design evidence.
+            evidence_known = []
         # Eligible actions: preserve what was actually recorded.
         # For dispatched decisions, the hand's intervention is the action.
         # For decide-apply decisions (knowledge application), no eligible

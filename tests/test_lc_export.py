@@ -407,3 +407,26 @@ class TestLCExport:
                     assert ev["kind"] != "design_document" or \
                         kc.get("knowledge_type") == "applicability_condition", \
                         f"claim {kc['id']} fabricates design-evidence support"
+
+
+def test_decide_apply_without_prereg_exports_clean(tmp_path, monkeypatch):
+    """A decision point recorded without any committed design must not
+    produce a dangling evidence_known placeholder on export (the
+    regression that blocked a live knowledge-capture batch: decide-apply
+    decisions exported as validation failures)."""
+    import subprocess, sys, json, shutil, os
+    env = dict(os.environ)
+    monkeypatch.chdir(tmp_path)
+    run = lambda *a: subprocess.run(
+        [sys.executable, "-m", "investigate.cli", *a],
+        cwd=str(tmp_path), capture_output=True, text=True, env=env)
+    assert run("init", "q?").returncode == 0
+    assert run("decide-apply", "decide without any design").returncode == 0
+    r = run("export-lc", "--dest", "lc_out", "--no-auto-discover")
+    assert r.returncode == 0, r.stderr
+    s = json.loads(r.stdout)
+    assert s["validation_problems"] == []
+    from learning_contract.contract import Contract
+    c = Contract(tmp_path / "lc_out")
+    dps = c.all("decision_point")
+    assert dps and dps[0].get("evidence_known", []) == []
