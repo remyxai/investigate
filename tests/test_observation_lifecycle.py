@@ -116,6 +116,7 @@ class TestSupersede:
         assert "not an observation" in r.stderr
 
     def test_export_excludes_superseded_from_active_keeps_history(self, tmp_path):
+        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="mrr", value="0.9")
@@ -138,6 +139,7 @@ class TestSupersede:
         assert prior_row["superseded_by"] == repl_row["id"]
 
     def test_repeat_export_preserves_correction(self, tmp_path):
+        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path)
@@ -232,6 +234,7 @@ class TestVoid:
         assert "already voided" in r.stderr
 
     def test_export_carries_void_as_evidence_validity(self, tmp_path):
+        pytest.importorskip("learning_contract", reason="lc-integration matrix runs this for real")
         ready(tmp_path)
         execution(tmp_path)
         first = observe(tmp_path, prop="smoke", value="1")
@@ -249,3 +252,97 @@ class TestVoid:
         r2 = run("export-lc", "--dest", "lc_out", cwd=tmp_path)
         assert r2.returncode == 0 and \
             json.loads(r2.stdout).get("validation_problems", []) == []
+
+
+class TestPostExportCorrection:
+    """Corrections captured AFTER the observation already exported into a
+    destination — the incremental path. A destination observation whose
+    only change is gaining superseded_by is a lifecycle update applied to
+    the PROSPECTIVE copy; the real destination is never mutated unless
+    the prospective store validates clean."""
+
+    def _snapshot(self, dest):
+        return {p.name: p.read_bytes()
+                for p in dest.iterdir() if p.is_file()}
+
+    def test_supersede_after_export_updates_destination(self, tmp_path):
+        pytest.importorskip("learning_contract")
+        ready(tmp_path)
+        execution(tmp_path)
+        first = observe(tmp_path, prop="mrr", value="0.9")
+        assert run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                   cwd=tmp_path).returncode == 0
+        # correction captured AFTER the export
+        second = observe(tmp_path, prop="mrr", value="0.95",
+                         supersedes=first["entry"])
+        r = run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        summary = json.loads(r.stdout)
+        assert summary.get("lifecycle_updates"), "edge not applied"
+        from learning_contract.access import StoreAccessor
+        a = StoreAccessor(tmp_path / "lc_out")
+        assert not a.validate()
+        active_vals = {str(o.get("value"))
+                       for o in a.filter("observation")}
+        assert "0.95" in active_vals and "0.9" not in active_vals
+        # repeat export after the update is idempotent
+        r2 = run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                 cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        assert not json.loads(r2.stdout).get("conflicts")
+
+    def test_failed_export_leaves_destination_byte_identical(self, tmp_path):
+        """A run combining a valid lifecycle update with an unrelated
+        CONFLICTING record must leave the destination untouched — the
+        update never lands ahead of the gate."""
+        pytest.importorskip("learning_contract")
+        ready(tmp_path)
+        execution(tmp_path)
+        first = observe(tmp_path, prop="mrr", value="0.9")
+        other = observe(tmp_path, prop="latency_ms", value="12.0")
+        assert run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                   cwd=tmp_path).returncode == 0
+        before = self._snapshot(tmp_path / "lc_out")
+        # a valid correction (lifecycle update) PLUS a content mutation
+        # under a stable id (conflict) in the same run
+        observe(tmp_path, prop="mrr", value="0.95", supersedes=first["entry"])
+        led = Ledger(tmp_path / ".investigate")
+        row = led.entry_get(other["entry"])
+        meta = json.loads(row["notes"])
+        meta["value"] = "999.0"  # same id, different content -> conflict
+        led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                       (json.dumps(meta), other["entry"]))
+        led.db.commit()
+        led.close()
+        r = run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                cwd=tmp_path)
+        assert r.returncode != 0
+        assert json.loads(r.stdout).get("conflicts")
+        assert self._snapshot(tmp_path / "lc_out") == before
+
+    def test_void_known_since_is_the_void_event_time(self, tmp_path):
+        """known_since = when the invalidation became KNOWN (the
+        observation_void event), never the original observation's
+        creation time — otherwise historical replay would see the
+        invalidation before the void existed."""
+        pytest.importorskip("learning_contract")
+        ready(tmp_path)
+        execution(tmp_path)
+        first = observe(tmp_path, prop="smoke", value="1")
+        out = run("void", str(first["entry"]), "--reason", "probe",
+                  cwd=tmp_path)
+        void_entry = json.loads(out.stdout)["entry"]
+        assert run("export-lc", "--dest", "lc_out", "--no-auto-discover",
+                   cwd=tmp_path).returncode == 0
+        led = Ledger(tmp_path / ".investigate")
+        void_created = led.entry_get(void_entry)["created_at"]
+        obs_created = led.entry_get(first["entry"])["created_at"]
+        led.close()
+        from learning_contract.access import StoreAccessor
+        a = StoreAccessor(tmp_path / "lc_out")
+        evv = next(e for e in
+                   a.filter("evidence_validity", include_superseded=True)
+                   if e.get("invalidation_reason") == "probe")
+        assert evv["known_since"] == void_created
+        assert void_created >= obs_created
