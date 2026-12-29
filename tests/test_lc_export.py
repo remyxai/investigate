@@ -409,12 +409,42 @@ class TestLCExport:
                         f"claim {kc['id']} fabricates design-evidence support"
 
 
+def _lc_handles_ref_list_markers():
+    """Capability probe: does the installed learning-contract skip a
+    well-formed unknown marker inside a list-typed reference field?
+    (Added in 0.1.0a3; older wheels either crash unhashable or flag the
+    marker dangling — the dp-without-prereg representation below is only
+    exportable against a3+.)"""
+    import tempfile
+    from learning_contract.contract import Contract
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            c = Contract(td, create=True)
+            c._append("decision_point", {
+                "record_type": "decision_point", "id": "probe",
+                "investigation_id": "i", "objective": "o",
+                "evidence_known": [{"status": "no_evidence_registered"}],
+                "eligible_actions": [{"status": "not_yet"}],
+                "uncertainty_summary": "u",
+                "selected_action": {"status": "not_yet"},
+                "selection_rationale": "r", "sequence": "s",
+                "selection_policy": "p", "selection_policy_version": "0",
+                "created_at": "2026-01-01T00:00:00+00:00"})
+            return c.validate() == []
+    except Exception:
+        return False
+
+
 def test_decide_apply_without_prereg_exports_clean(tmp_path, monkeypatch):
     """A decision point recorded without any committed design must not
     produce a dangling evidence_known placeholder on export (the
     regression that blocked a live knowledge-capture batch: decide-apply
     decisions exported as validation failures)."""
     import subprocess, sys, json, shutil, os
+    pytest.importorskip("learning_contract")
+    if not _lc_handles_ref_list_markers():
+        pytest.skip("learning_contract.access marker-in-ref-lists "
+                    "capability missing (pre-0.1.0a3 wheel)")
     env = dict(os.environ)
     monkeypatch.chdir(tmp_path)
     run = lambda *a: subprocess.run(
