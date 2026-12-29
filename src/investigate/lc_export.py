@@ -797,8 +797,10 @@ def export_to_lc(root: Path, dest: Path,
                     and _supersession_only_gain(existing, rec):
                 #the destination's copy of this claim is
                 # gaining a superseded_by edge from a cross-investigation
-                # supersession. Applied below as a validated lifecycle
-                # update; any other content difference still conflicts.
+                # supersession. Collected and applied to the PROSPECTIVE
+                # copy below; the real destination is never mutated
+                # unless the prospective store validates clean; any other
+                # content difference still conflicts.
                 lifecycle_updates.append(rec)
             else:
                 summary.setdefault("conflicts", []).append(
@@ -806,24 +808,25 @@ def export_to_lc(root: Path, dest: Path,
                     "the existing record with the same id; existing record "
                     "preserved")
                 conflict_free = False
+    # Stage-side conflicts (two different records under one id during
+    # staging) are recorded by the _add gate before this scan; they must
+    # drive the same nonzero-exit conflict status — an export that could
+    # not publish cleanly must never report success.
+    if summary.get("conflicts"):
+        conflict_free = False
     if lifecycle_updates:
-        for rec in lifecycle_updates:
-            existing = _dest_store.get("knowledge_claim", rec["id"])
-            _rewrite_claim_record(dest,
-                                  {**existing,
-                                   "superseded_by": rec["superseded_by"]})
         summary["lifecycle_updates"] = [r["id"] for r in lifecycle_updates]
-        # the destination files changed under the store handle — reload
-        # so the prospective gate validates the true end state
-        _dest_store = Contract(dest, create=True)
     # Normative gate BEFORE commit — against the PROSPECTIVE COMBINED
     # destination, not the staged store alone. A staged record may
     # legitimately reference an existing destination record (historical
     # references), and staged records may resolve dangling refs in
     # destination records; validating either side alone would lie in both
-    # directions. Implementation: copy the destination, append the
-    # pending records, validate the copy. (No transaction framework —
-    # just validate the store we would actually publish.)
+    # directions. Implementation: copy the destination, apply any
+    # lifecycle updates TO THE COPY, append the pending records, validate
+    # the copy. (No transaction framework — just validate the store we
+    # would actually publish; the destination stays untouched until the
+    # copy proves clean, so a conflicting or invalid run leaves it
+    # byte-identical.)
     prospective_dir = None
     try:
         import shutil as _sh
@@ -834,6 +837,13 @@ def export_to_lc(root: Path, dest: Path,
                 if src_file.exists():
                     (prospective_dir / src_file.name).write_text(
                         src_file.read_text())
+            if lifecycle_updates:
+                for rec in lifecycle_updates:
+                    existing = _dest_store.get("knowledge_claim", rec["id"])
+                    _rewrite_claim_record(
+                        prospective_dir,
+                        {**existing,
+                         "superseded_by": rec["superseded_by"]})
             prospective = Contract(prospective_dir)
         else:
             prospective = store  # fresh destination == staged store
@@ -855,6 +865,18 @@ def export_to_lc(root: Path, dest: Path,
     if stage_problems:
         conflict_free = False
     if conflict_free:
+        # Publish: lifecycle updates land on the real destination ONLY
+        # now — after the prospective store validated clean. Any earlier
+        # exit path (conflict, import error, validation problem) leaves
+        # the destination byte-identical.
+        if lifecycle_updates:
+            for rec in lifecycle_updates:
+                existing = _dest_store.get("knowledge_claim", rec["id"])
+                _rewrite_claim_record(
+                    dest, {**existing,
+                           "superseded_by": rec["superseded_by"]})
+            # the destination files changed under the store handle
+            _dest_store = Contract(dest, create=True)
         for rtype in _LC_RECORD_TYPES:
             for rec in store.all(rtype):
                 if _dest_store.get(rtype, rec["id"]) is None:

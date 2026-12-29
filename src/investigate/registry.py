@@ -274,30 +274,43 @@ def scan(search_dirs: list[Path],
 
 
 def _supersession_only_diff(a: dict, b: dict) -> bool:
-    """True when two claim records differ only in superseded_by."""
+    """True when exactly ONE side carries a superseded_by edge and every
+    other field is identical — the same claim before/after a lifecycle
+    edge materialized in one store . Two DIFFERENT nonempty
+    edges are COMPETING lifecycle assertions (v1->v2 vs v1->v3), never
+    this case; they must surface as conflicts, not be deduplicated away.
+    """
+    a_edge = bool(a.get("superseded_by"))
+    b_edge = bool(b.get("superseded_by"))
+    if a_edge == b_edge:
+        return False  # identical records, or competing edges -> conflict
     ka = {k: v for k, v in a.items() if k != "superseded_by"}
     kb = {k: v for k, v in b.items() if k != "superseded_by"}
     return ka == kb
 
 
 def incoming_supersessions(search_dirs: list[Path],
-                           own_iid: str) -> tuple[list[Path], dict]:
+                           own_iid: str) -> tuple[list[Path], dict, dict]:
     """Discover cross-investigation supersession edges targeting THIS
     investigation's claims .
 
     Scans authorized directories for LC stores whose knowledge_claim
     records carry a superseded_by link on one of this investigation's
     claim ids (a combined export performed the supersession). Returns
-    (store paths holding the edges, {superseded claim id -> superseding
-    claim id}). Stores are read directly rather than through the
-    deduplicated registry view because the edge may live only in the
-    superseding investigation's copy of the record.
+    (store paths holding edges, {superseded claim id -> superseding
+    claim id} for UNAMBIGUOUS edges, {claim id -> [successor ids]} for
+    claims superseded by DIFFERENT successors across stores). Competing
+    successors are reported, never silently resolved — the caller
+    surfaces them and the export's conflict gates refuse the ambiguity.
+    Stores are read directly rather than through the deduplicated
+    registry view because the edge may live only in the superseding
+    investigation's copy of the record.
     """
     prefix = f"lc_kc_{own_iid}_"
-    edges: dict[str, str] = {}
+    successors: dict[str, set[str]] = {}
     stores: set[Path] = set()
     if not own_iid or own_iid == "unknown":
-        return [], edges
+        return [], {}, {}
     authorized = [d.resolve() for d in search_dirs]
 
     def _visit(path: Path):
@@ -307,7 +320,7 @@ def incoming_supersessions(search_dirs: list[Path],
             cid = c.get("id", "")
             by = c.get("superseded_by")
             if cid.startswith(prefix) and by:
-                edges[cid] = by
+                successors.setdefault(cid, set()).add(by)
                 stores.add(path.resolve())
 
     for search_dir in search_dirs:
@@ -319,7 +332,11 @@ def incoming_supersessions(search_dirs: list[Path],
                 _visit(child)
                 if (child / "learning_contract").is_dir():
                     _visit(child / "learning_contract")
-    return sorted(stores), edges
+    edges = {cid: next(iter(succs)) for cid, succs in successors.items()
+             if len(succs) == 1}
+    competing = {cid: sorted(succs) for cid, succs in successors.items()
+                 if len(succs) > 1}
+    return sorted(stores), edges, competing
 
 
 def _tokenize(text: str) -> list[str]:

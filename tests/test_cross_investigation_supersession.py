@@ -16,6 +16,11 @@ from pathlib import Path
 
 import pytest
 
+# Nearly every scenario exports to a Learning Contract store; without
+# the package these skip cleanly and run for real in the lc-integration
+# CI matrix (which fails on any skip).
+pytest.importorskip("learning_contract")
+
 sys.path.insert(0, str(Path(__file__).parent))
 from test_context import init_with_prereg, prereg, run  # noqa: E402
 
@@ -262,8 +267,8 @@ class TestIncomingSupersessions:
         assert run("export-lc", "--dest", "learning_contract",
                    "--no-auto-discover", cwd=d_a).returncode == 0
         # no edges yet
-        stores, edges = R.incoming_supersessions([tmp_path], iid_a)
-        assert edges == {} and stores == []
+        stores, edges, competing = R.incoming_supersessions([tmp_path], iid_a)
+        assert edges == {} and stores == [] and competing == {}
         # write an edge into a sibling copy
         edged = tmp_path / "inv_b" / "learning_contract"
         edged.mkdir(parents=True)
@@ -271,6 +276,156 @@ class TestIncomingSupersessions:
                           "knowledge_claims.jsonl").read_text().splitlines()[0])
         rec["superseded_by"] = "lc_kc_inv_bb_7"
         (edged / "knowledge_claims.jsonl").write_text(json.dumps(rec))
-        stores, edges = R.incoming_supersessions([tmp_path], iid_a)
+        stores, edges, competing = R.incoming_supersessions([tmp_path], iid_a)
         assert edges == {v1: "lc_kc_inv_bb_7"}
+        assert competing == {}
         assert edged.resolve() in stores
+
+
+class TestPublicationIntegrity:
+    """A successful lifecycle must handle unsuccessful updates safely:
+    a failed export leaves the destination byte-identical."""
+
+    def _snapshot(self, dest):
+        return {p.name: p.read_bytes() for p in dest.iterdir()
+                if p.is_file()}
+
+    def test_conflicted_export_preserves_destination(self, tmp_path):
+        """Valid supersession + unrelated conflicting record in one run:
+        nonzero exit, destination byte-identical (the lifecycle update
+        must NOT land ahead of the gate)."""
+        pytest.importorskip("learning_contract")
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.9",
+                   cwd=d_b).returncode == 0
+        assert add_claim(d_b, "superseding claim", ["observation:2"],
+                         supersedes=v1).returncode == 0
+        # an unrelated CONFLICT: mutate a destination record's content
+        # under its stable id by editing B's own exported obs? Instead:
+        # pre-seed the destination with a different record under an id
+        # B's export will emit. B's observation 2 exports as
+        # lc_obs_<iidB>_2 — plant a conflicting copy in A's dest first.
+        from learning_contract.contract import Contract
+        dest = d_a / "learning_contract"
+        c = Contract(dest)
+        led_b = Ledger(d_b / ".investigate")
+        iid_b = led_b.investigation_id()
+        obs_entry = led_b.db.execute(
+            "SELECT id FROM entries WHERE kind='observation' "
+            "ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        led_b.close()
+        any_iv = c.all("intervention")[0]["id"]
+        c.add("observation", id=f"lc_obs_{iid_b}_{obs_entry}",
+              investigation_id=iid_b,
+              intervention_id=any_iv,
+              measured_property="PLANTED CONFLICT", value="x",
+              conditions="c", instrument="i",
+              provenance="directly_observed",
+              created_at="2020-01-01T00:00:00+00:00")
+        before = self._snapshot(dest)
+        r = run("export-lc", "--dest", "learning_contract",
+                "--include-bundle", str(d_a / "learning_contract"),
+                "--no-auto-discover", cwd=d_b)
+        assert r.returncode != 0
+        assert json.loads(r.stdout).get("conflicts")
+        # the supersession lifecycle update did NOT land
+        assert self._snapshot(dest) == before
+
+
+class TestCompetingEdges:
+    def test_registry_rejects_distinct_successors(self, tmp_path):
+        """v1->v2 in one store and v1->v3 in another are competing
+        lifecycle assertions — reported as conflicts, never deduplicated
+        into equivalence."""
+        from investigate import registry as R
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        base = json.loads((d_a / "learning_contract" /
+                           "knowledge_claims.jsonl").read_text()
+                          .splitlines()[0])
+        s2, s3 = tmp_path / "s2", tmp_path / "s3"
+        for d, succ in ((s2, "lc_kc_inv_b_2"), (s3, "lc_kc_inv_c_9")):
+            d.mkdir()
+            (d / "knowledge_claims.jsonl").write_text(
+                json.dumps({**base, "superseded_by": succ}))
+        reg = R.scan([tmp_path])
+        conflicts = [c for e in reg for c in e.get("conflicts", [])]
+        assert conflicts and any(c["claim_id"] == v1 for c in conflicts)
+
+    def test_incoming_discovery_reports_competing_successors(self, tmp_path):
+        from investigate import registry as R
+        d_a, _, v1, iid_a = seed_investigation(tmp_path, "inv_a")
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        base = json.loads((d_a / "learning_contract" /
+                           "knowledge_claims.jsonl").read_text()
+                          .splitlines()[0])
+        for name, succ in (("e1", "lc_kc_inv_b_2"), ("e2", "lc_kc_inv_c_9")):
+            d = tmp_path / name
+            d.mkdir()
+            (d / "knowledge_claims.jsonl").write_text(
+                json.dumps({**base, "superseded_by": succ}))
+        stores, edges, competing = R.incoming_supersessions([tmp_path],
+                                                            iid_a)
+        assert v1 not in edges  # ambiguous edge is never selected
+        assert competing.get(v1) == ["lc_kc_inv_b_2", "lc_kc_inv_c_9"]
+
+
+class TestDecisionTimeReplay:
+    def test_predecessor_visible_at_earlier_decision_time(self, tmp_path):
+        """Decision-time replay: a decision recorded BEFORE the
+        supersession must still see the predecessor's basis as
+        known-at-decision-time, and evidence post-dating the decision
+        (the successor's) must not be smuggled into the historical view.
+        Active-set filtering alone does not establish this."""
+        pytest.importorskip("learning_contract")
+        from learning_contract.contract import Contract as LCContract
+        d_a, _, v1, _ = seed_investigation(tmp_path, "inv_a")
+        # A records a decision grounded on v1's evidence, then exports
+        dp_out = run("decide-apply", "route on v1", cwd=d_a)
+        assert dp_out.returncode == 0, dp_out.stderr
+        dp_dec = json.loads(dp_out.stdout)["id"]
+        assert run("apply", "--claim", "3", "--decision", dp_dec,
+                   "--applicability", "applicable", "--rationale", "r",
+                   "--influenced", "i", "--revalidation", "rv",
+                   cwd=d_a).returncode == 0
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--no-auto-discover", cwd=d_a).returncode == 0
+        a_store = LCContract(d_a / "learning_contract")
+        dp_ids = [dp["id"] for dp in a_store.all("decision_point")]
+        assert dp_ids
+        dp_time = a_store.get("decision_point", dp_ids[0])["created_at"]
+        # B supersedes v1 LATER and combines
+        d_b, _, _, _ = seed_investigation(tmp_path, "inv_b")
+        assert run("record-external", "--command", "echo y", "--actor",
+                   "developer", "--exit", "0", cwd=d_b).returncode == 0
+        assert run("observe", "--property", "mrr", "--conditions", "c",
+                   "--instrument", "i", "--provenance", "tool_attested",
+                   "--intervention-ref", "external_execution:1", "0.95",
+                   cwd=d_b).returncode == 0
+        assert add_claim(d_b, "b rev", ["observation:2"],
+                         supersedes=v1).returncode == 0
+        assert run("export-lc", "--dest", "learning_contract",
+                   "--include-bundle", str(d_a / "learning_contract"),
+                   "--no-auto-discover", cwd=d_b).returncode == 0
+        combined = LCContract(d_b / "learning_contract")
+        proj = combined.decision_time_projection(dp_ids[0])
+        for ev in proj["evidence_at_decision_time"]:
+            assert "error" not in ev or "TEMPORAL" not in ev.get("error", ""), ev
+            # every evidence presented as known-at-decision-time really
+            # predates the decision
+            t = ev.get("created_at", ev.get("registered_at", ""))
+            assert not t or t <= dp_time, ev.get("id")
+        # the successor's basis (B's observation) postdates the decision
+        # and is NOT in the historical evidence set
+        hist_ids = {e.get("id") for e in proj["evidence_at_decision_time"]}
+        iid_b = Ledger(d_b / ".investigate").investigation_id()
+        assert f"lc_obs_{iid_b}_2" not in hist_ids

@@ -123,7 +123,7 @@ jobs:
       - name: Run the integration tests (a skip fails the job)
         run: |
           set -euo pipefail
-          python -m pytest tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
+          python -m pytest tests/test_cross_investigation_supersession.py tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
             tests/test_registry.py tests/test_compiler.py -q --no-header | tee /tmp/lc-tests.txt
           if grep -qE '[0-9]+ skipped' /tmp/lc-tests.txt; then
             echo "::error::integration tests were skipped — Learning Contract wheel not exercised"
