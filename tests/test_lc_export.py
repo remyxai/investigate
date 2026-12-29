@@ -429,4 +429,5 @@ def test_decide_apply_without_prereg_exports_clean(tmp_path, monkeypatch):
     from learning_contract.contract import Contract
     c = Contract(tmp_path / "lc_out")
     dps = c.all("decision_point")
-    assert dps and dps[0].get("evidence_known", []) == []
+    assert dps and dps[0].get("evidence_known") == [
+        {"status": "no_evidence_registered"}]
