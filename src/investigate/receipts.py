@@ -18,51 +18,147 @@ def digest(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
-def _load_observations(doc: dict, evidence_path: Path) -> list:
-    """Accept observations inline (list of dicts) or by reference.
+def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
+    """Read observations from an evidence document, preserving provenance.
 
-    Controlled-comparison harnesses (e.g. remyx-validate evidence.json)
-    keep observations in a sibling file and reference it by name, to keep
-    the evidence doc small. A string ``observations`` is resolved relative
-    to the evidence file: JSON array or JSONL, both accepted. Unresolvable
-    references yield [] — the receipt records the pointer in
-    ``observation.source`` either way, never a fabricated count.
+    Accepts three shapes:
+      * inline list of dicts (the original contract),
+      * a string reference resolved relative to the evidence file
+        (JSON array or JSONL),
+      * — only when the ``observations`` field is ABSENT — the canonical
+        sibling ``observations.jsonl`` that controlled-comparison bundles
+        (remyx-validate) write next to ``evidence.json``.
+
+    An explicitly-present-but-failed field never falls back to the sibling:
+    the receipt must describe what the evidence actually said, not recover
+    from it silently.
+
+    Evidence-integrity semantics (source descriptor returned alongside the
+    rows):
+      * ``status`` is ``acquired`` / ``empty`` / ``missing`` / ``invalid`` —
+        never an unconditional "executed". A missing or malformed
+        observations file must not read as successfully acquired evidence.
+      * the resolved file path and its content digest are returned so the
+        receipt can bind BOTH artifacts (a digest over evidence.json alone
+        does not cover the referenced measurements).
+      * unresolvable references keep their pointer and failure reason —
+        the receipt preserves what was pointed at and why it could not be
+        read.
+      * references are bundle-relative: a path that resolves outside the
+        evidence file's directory is refused, so a receipt cannot silently
+        reach into unrelated parts of the filesystem.
+
+    Returns ``(rows, source)``; ``rows`` may hold the subset of lines that
+    parsed when the overall status is ``invalid`` — the status is the truth
+    about acquisition, the count is the truth about what was readable.
     """
-    obs = doc.get("observations", [])
-    source = "inline"
-    if isinstance(obs, str):
-        source = obs
-        path = (evidence_path.parent / obs).resolve()
-        try:
-            text = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return []
+    root = evidence_path.parent.resolve()
+
+    def _descriptor(source: str, status: str, path: Optional[Path],
+                    error: Optional[str]) -> dict:
+        d = {"source": source, "status": status,
+             "count": 0, "path": None, "sha256_16": None, "error": error}
+        if path is not None:
+            d["path"] = str(path)
+            try:
+                d["sha256_16"] = digest(path)
+            except OSError:
+                pass
+        return d
+
+    def _parse_text(text: str) -> tuple[list, Optional[str]]:
+        """JSON array first, then JSONL. Any bad JSONL line marks the whole
+        file invalid (valid lines are still returned)."""
         try:
             loaded = json.loads(text)
-            obs = loaded if isinstance(loaded, list) else []
+            if isinstance(loaded, list):
+                return loaded, None
+            return [], "top-level JSON is not an array"
         except json.JSONDecodeError:
-            obs = [
-                json.loads(line) for line in text.splitlines() if line.strip()
-            ]
-    elif not isinstance(obs, list):
-        obs = []
-    if not obs:
-        # Controlled-comparison bundles (remyx-validate) keep observations
-        # in a sibling observations.jsonl rather than inlining them in the
-        # evidence doc. Fall back to that canonical sibling, recording the
-        # pointer so the receipt never presents someone else's numbers as
-        # inline ones.
-        sibling = (evidence_path.parent / "observations.jsonl").resolve()
+            rows, bad = [], None
+            for i, line in enumerate(text.splitlines(), start=1):
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    bad = bad or f"line {i}: {e.msg}"
+            return rows, bad
+
+    def _read_file(path: Path) -> tuple[list, Optional[str]]:
         try:
-            text = sibling.read_text(encoding="utf-8").strip()
-            obs = [
-                json.loads(line) for line in text.splitlines() if line.strip()
-            ]
-            source = "observations.jsonl"
-        except OSError:
-            pass
-    doc["_observation_source"] = source
-    return obs if isinstance(obs, list) else []
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            return [], f"unreadable: {e}"
+        return _parse_text(text)
+
+    obs = doc.get("observations", "__absent__")
+
+    if obs != "__absent__" and isinstance(obs, list):
+        status = "acquired" if obs else "empty"
+        return (obs if isinstance(obs, list) else []), _descriptor(
+            "inline", status, None, None)
+
+    if obs != "__absent__" and isinstance(obs, str):
+        # Explicit reference: bundle-relative enforcement + preserved pointer.
+        path = (evidence_path.parent / obs).resolve()
+        if root != path and root not in path.parents:
+            return [], _descriptor(
+                obs, "invalid", path,
+                "reference escapes the evidence bundle; refused")
+        rows, err = _read_file(path)
+        if err and "unreadable" in err:
+            return [], _descriptor(obs, "missing", path, err)
+        status = "acquired" if (rows and err is None) else (
+            "invalid" if err else ("empty" if not rows else "invalid"))
+        return rows, _descriptor(obs, status, path, err)
+
+    if obs != "__absent__":
+        # Neither list nor string: malformed evidence field.
+        return [], _descriptor(
+            "inline", "invalid", None,
+            f"observations field has unsupported type {type(obs).__name__}")
+
+    # Field absent: implicit sibling fallback (the only fallback case).
+    sibling = root / "observations.jsonl"
+    if not sibling.exists():
+        return [], _descriptor(
+            "observations.jsonl", "missing", sibling,
+            "no inline observations and no sibling observations.jsonl")
+    rows, err = _read_file(sibling)
+    status = ("acquired" if (rows and err is None)
+              else "invalid" if err else "empty")
+    return rows, _descriptor("observations.jsonl", status, sibling, err)
+
+
+def _slot_put(slot: dict, name: str, value) -> None:
+    """Store one reading under ``name``, never silently overwriting.
+
+    Repeated measurement identities (same arm/metric read twice, two
+    eval-style records for one seed) get a deterministic ``#2``/``#3``
+    suffix — every observation keeps its identity and value.
+    """
+    if name not in slot:
+        slot[name] = value
+        return
+    n = 2
+    while f"{name}#{n}" in slot:
+        n += 1
+    slot[f"{name}#{n}"] = value
+
+
+def _bundle_receipt_path(evidence_path: Path) -> Path:
+    """Sidecar location for the receipt.
+
+    Writing into a checksummed evidence bundle mutates evidence a verifier
+    may re-hash, so bundle-shaped evidence (checksums.json sibling — the
+    remyx-validate layout) gets its receipt as a SIBLING of the bundle
+    directory. Plain evidence files keep the beside-the-file default.
+    """
+    if (evidence_path.parent / "checksums.json").exists():
+        return evidence_path.parent.parent / (
+            evidence_path.parent.name + ".receipt.yaml")
+    return evidence_path.with_suffix(".receipt.yaml")
 
 
 def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
@@ -74,27 +170,27 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
                  governing_design: Optional[str] = None,
                  execution_ref: Optional[str] = None) -> Path:
     doc = json.loads(Path(evidence_path).read_text())
-    observations = _load_observations(doc, evidence_path)
-    values = {}
+    observations, source = _load_observations(doc, evidence_path)
+    values: dict = {}
     for obs in observations:
         if not isinstance(obs, dict):
             continue
         key = str(obs.get("seed", obs.get("name", len(values))))
         slot = values.setdefault(key, {})
         # Generic (metric, value) rows (the shape controlled-comparison
-        # harnesses emit) contribute one entry each; eval-style rows
-        # (dev_accuracy / train_seconds / ...) keep their per-field shape.
-        # Both may coexist on one key; a metric colliding with an
-        # eval-style field name is suffixed to avoid a silent overwrite.
+        # harnesses emit) contribute one entry each, arm-qualified;
+        # eval-style rows (dev_accuracy / train_seconds / ...) keep their
+        # per-field shape. Both go through _slot_put so repeated
+        # measurement identities are suffixed, never overwritten.
         if "metric" in obs and "value" in obs:
             name = str(obs["metric"])
-            if name in slot:
-                name = f"{name}.{obs.get('arm', len(slot))}"
-            slot[name] = obs["value"]
+            if obs.get("arm"):
+                name = f"{name}.{obs['arm']}"
+            _slot_put(slot, name, obs["value"])
         for k in ("dev_accuracy", "value", "train_seconds",
                   "trainable_params"):
-            if k in obs and k not in slot:
-                slot[k] = obs[k]
+            if k in obs:
+                _slot_put(slot, k, obs[k])
     instrument = f"{instrument_path.name}@{digest(instrument_path)}" if instrument_path \
         else doc.get("runner", "unknown")
     receipt = {
@@ -102,9 +198,15 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
         "scope": scope,
         "observation": {
             "count": len(observations),
-            "source": doc.get("_observation_source", "inline"),
+            "status": source["status"],
+            "source": source["source"],
+            "source_path": source["path"],
+            # Digest binding: the evidence doc digest alone does not cover
+            # referenced measurement files; both artifacts are bound so
+            # modifying observations.jsonl is detectable in the receipt.
+            "source_sha256_16": source["sha256_16"],
+            **({"source_error": source["error"]} if source["error"] else {}),
             "values": values,
-            "status": "executed",
         },
         "instrument": instrument,
         "evidence_file": str(evidence_path),
@@ -133,7 +235,7 @@ def emit_receipt(evidence_path: Path, claims: list[str], scope: dict,
         receipt["governing_design"] = governing_design
     if execution_ref:
         receipt["execution_ref"] = execution_ref
-    out = out_path or evidence_path.with_suffix(".receipt.yaml")
+    out = out_path or _bundle_receipt_path(evidence_path)
     # YAML via a stdlib-safe emitter (no hard dependency)
     lines = []
     def emit(obj, indent=0):
