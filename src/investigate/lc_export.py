@@ -63,6 +63,50 @@ def _design_at_time(led, design_ev_ids: dict, timestamp: str,
     return design_ev_ids[best[0]]
 
 
+def _supersession_only_gain(existing: dict, staged: dict) -> bool:
+    """lifecycle exception: the only difference is the staged record
+    GAINING a superseded_by edge over a destination record that carries
+    none — an observation correction or a cross-investigation supersession
+    materializing over a record the destination already holds. An existing
+    record that already carries a DIFFERENT edge is a competing lifecycle
+    assertion, never this case, and must conflict."""
+    if existing.get("superseded_by") or not staged.get("superseded_by"):
+        return False
+    a = {k: v for k, v in existing.items() if k != "superseded_by"}
+    b = {k: v for k, v in staged.items() if k != "superseded_by"}
+    return a == b
+
+
+def _rewrite_record_file(directory: Path, rtype: str, updated: dict) -> None:
+    """Replace exactly one record line in <rtype>s.jsonl.
+
+    The LC store is append-only through the Contract API by design; this
+    is the single narrowly-defined lifecycle mutation: an existing
+    observation or knowledge_claim record gaining its superseded_by edge
+    after a correction or cross-investigation supersession materializes
+    post-export. Everything else about the record is byte-identical
+    (validated by the caller via _supersession_only_gain) and the
+    prospective gate validates the result before publication.
+    """
+    path = directory / f"{rtype}s.jsonl"
+    lines = path.read_text().splitlines()
+    out = []
+    hit = 0
+    for line in lines:
+        if line.strip():
+            rec = json.loads(line)
+            if rec.get("id") == updated["id"]:
+                out.append(json.dumps(updated))
+                hit += 1
+                continue
+        out.append(line)
+    if hit != 1:
+        raise RuntimeError(
+            f"lifecycle rewrite expected exactly one {rtype} record "
+            f"{updated['id']}, found {hit}")
+    path.write_text("\n".join(out) + "\n")
+
+
 def export_to_lc(root: Path, dest: Path,
                  include_bundles: Optional[list[Path]] = None) -> dict:
     """Export an investigate ledger into a learning-contract store.
@@ -115,6 +159,22 @@ def export_to_lc(root: Path, dest: Path,
     # This resolves cross-investigation claim refs: investigation B's
     # application can reference investigation A's exact claim version, and
     # the combined store validates cleanly without suppressing dangling refs.
+    #
+    # Cross-investigation supersession : a ledger claim may
+    # supersede an external claim by stable LC id. The edge is applied to
+    # the IMPORTED copy of the predecessor during import — a narrowly
+    # defined lifecycle operation, validated below. The source bundle on
+    # disk is never modified; general conflict protection (#25) is not
+    # relaxed: an imported predecessor already superseded by a DIFFERENT
+    # claim is an import error, not an overwrite.
+    ext_supersedes = {}  # external claim id -> this investigation's claim id
+    for e in led.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e)
+        sup = meta.get("supersedes") if meta else None
+        if isinstance(sup, str) and sup.startswith("lc_kc_"):
+            ext_supersedes[sup] = f"lc_kc_{iid}_{e['id']}"
     imported_records = 0
     for bundle_path in (include_bundles or []):
         try:
@@ -124,6 +184,21 @@ def export_to_lc(root: Path, dest: Path,
                           "knowledge_application", "outcome",
                           "adjudication", "evidence_validity"):
                 for rec in ext_store.all(rtype):
+                    if rtype == "knowledge_claim" \
+                            and rec["id"] in ext_supersedes:
+                        by_lc = ext_supersedes[rec["id"]]
+                        prior_by = rec.get("superseded_by")
+                        if prior_by and prior_by != by_lc:
+                            summary.setdefault("import_errors", []).append(
+                                f"knowledge_claim/{rec['id']}: source bundle "
+                                f"already supersedes it with {prior_by}; "
+                                f"refusing to overwrite with {by_lc}")
+                            continue
+                        if prior_by != by_lc:
+                            rec = {**rec, "superseded_by": by_lc}
+                            summary.setdefault(
+                                "applied_supersessions", []).append(
+                                f"{rec['id']} -> {by_lc}")
                     existing = store.get(rtype, rec["id"])
                     if existing is not None:
                         # Compare contents: identical = skip; conflicting = error
@@ -490,15 +565,18 @@ def export_to_lc(root: Path, dest: Path,
                   invalidation_reason="; ".join(meta.get("revalidation_guidance", [])) or None)
 
     # --- Observations: explicitly captured measurements ----------------------
+    obs_entries = [e for e in led.entries() if e["kind"] == "observation"]
     obs_id_map = {}
-    for e in led.entries():
-        if e["kind"] != "observation":
-            continue
+    # Two passes: superseded_by must resolve to the replacement's LC id,
+    # which is only knowable after every observation id is assigned.
+    for e in obs_entries:
+        if _doc(e):
+            obs_id_map[e["id"]] = f"lc_obs_{iid}_{e['id']}"
+    for e in obs_entries:
         meta = _doc(e)
         if not meta:
             continue
-        lc_id = f"lc_obs_{iid}_{e['id']}"
-        obs_id_map[e["id"]] = lc_id
+        lc_id = obs_id_map[e["id"]]
         # Map intervention_ref to LC intervention id
         iv_ref = meta.get("intervention_ref")
         lc_iv = None
@@ -509,6 +587,16 @@ def export_to_lc(root: Path, dest: Path,
                 lc_iv = iv_id_map.get(f"exec_{ref_id}") or iv_id_map.get(ref_id)
             except (ValueError, IndexError):
                 pass
+        # Correction lifecycle : a superseded observation is
+        # preserved with its forward link — the LC accessor excludes it
+        # from the active evidence set (filter include_superseded=False)
+        # while historical support/replay still reaches it.
+        sup_ref = meta.get("superseded_by")
+        sup_lc = None
+        if sup_ref:
+            _kind, _, _num = str(sup_ref).rpartition(":")
+            if _num.isdigit() and int(_num) in obs_id_map:
+                sup_lc = obs_id_map[int(_num)]
         _add("observation",
                   id=lc_id,
                   investigation_id=iid,
@@ -520,7 +608,35 @@ def export_to_lc(root: Path, dest: Path,
                   provenance=meta.get("provenance", "directly_observed"),
                   created_at=e.get("created_at", ""),
                   **({"established_scope": meta["established_scope"]}
-                     if meta.get("established_scope") else {}))
+                     if meta.get("established_scope") else {}),
+                  **({"superseded_by": sup_lc} if sup_lc else {}))
+        # Void lifecycle : the voided observation stays exported
+        # (claims may cite it historically; dropping it would dangle their
+        # source refs) and the invalidation rides the existing
+        # evidence_validity semantics. The LC-side active filter does not
+        # exclude void-marked observations — investigate enforces the
+        # active set at claim capture; the LC gap is documented on
+        #pending a schema decision.
+        if meta.get("voided_by"):
+            # Temporal integrity: known_since is when the INVALIDATION
+            # became known — the observation_void event's timestamp, NOT
+            # the original observation's creation time. Using the latter
+            # would let historical replay see an invalidation before the
+            # void existed.
+            voided_at = e.get("created_at", "")
+            vb_kind, _, vb_num = str(meta["voided_by"]).rpartition(":")
+            if vb_kind == "observation_void" and vb_num.isdigit():
+                void_entry = led.entry_get(int(vb_num))
+                if void_entry is not None:
+                    voided_at = void_entry.get("created_at", voided_at)
+            _add("evidence_validity",
+                      id=f"lc_evv_{iid}_{e['id']}v",
+                      evidence_ref=lc_id,
+                      applicable_versions="as captured",
+                      applicable_environments="as captured",
+                      conditions=f"voided: {meta.get('void_reason', '')}",
+                      known_since=voided_at,
+                      invalidation_reason=meta.get("void_reason", "voided"))
 
     # --- Knowledge claims: explicitly captured findings ----------------------
     claim_id_map = {}
@@ -542,6 +658,17 @@ def export_to_lc(root: Path, dest: Path,
         lc_id = claim_id_map[e["id"]]
         sup = meta.get("superseded_by")
         sup_lc = claim_id_map.get(sup) if sup else None
+        # Cross-investigation edge adoption : when this
+        # investigation's claim is itself superseded in another
+        # investigation's combined export (an imported copy carrying
+        # superseded_by), a re-export here must not resurrect it as
+        # active. The staged imported record wins — validated add-only:
+        # a ledger-recorded superseded_by of its own that DIFFERS from
+        # the imported one falls through to _add's conflict gate.
+        if sup_lc is None:
+            staged = store.get("knowledge_claim", lc_id)
+            if staged is not None and staged.get("superseded_by"):
+                sup_lc = staged["superseded_by"]
         # Map source refs to LC ids
         source_lc = []
         for ref in meta.get("source_refs", []):
@@ -583,9 +710,27 @@ def export_to_lc(root: Path, dest: Path,
                   **({"authority_ref": meta["authority_ref"]} if meta.get("authority_ref") else {}),
                   **({"established_scope": meta["established_scope"]} if meta.get("established_scope") else {}),
                   **({"claim_scope": meta["claim_scope"]} if meta.get("claim_scope") else {}),
+                  # local supersedes resolves to this export's claim id;
+                  # external supersedes is the stable LC identity verbatim
+                  # (resolved by include-bundles; unresolved targets are
+                  # reported after emission)
                   **({"supersedes": claim_id_map[meta["supersedes"]]}
                      if meta.get("supersedes") and meta["supersedes"] in claim_id_map else {}),
+                  **({"supersedes": meta["supersedes"]}
+                     if isinstance(meta.get("supersedes"), str)
+                     and meta["supersedes"].startswith("lc_kc_") else {}),
                   **({"superseded_by": sup_lc} if sup_lc else {}))
+
+    # External supersedes that resolved nowhere: the predecessor is in
+    # neither this export nor any include-bundle. Publication is blocked
+    # by the contract's dangling-supersedes validation (exit 3); this
+    # diagnostic names the fix for the operator.
+    for ext_id, by_lc in ext_supersedes.items():
+        if store.get("knowledge_claim", ext_id) is None:
+            summary.setdefault("unresolved_supersessions", []).append(
+                f"{by_lc}: supersedes {ext_id}, which is not present in "
+                f"this export or any include-bundle; pass the predecessor "
+                f"investigation's store via --include-bundle")
 
     # --- Knowledge applications: which claim influenced which decision -------
     for e in led.entries():
@@ -682,6 +827,14 @@ def export_to_lc(root: Path, dest: Path,
         # records the export's own references may point at — publishing
         # over that hole would harden a gap into the knowledge store.
         conflict_free = False
+    # Lifecycle updates: a destination observation or
+    # knowledge_claim whose ONLY difference is gaining a superseded_by
+    # edge (a correction captured after export, or a cross-investigation
+    # supersession materializing) is a lifecycle update, not a content
+    # conflict. Collected here and applied to the PROSPECTIVE copy below —
+    # the real destination is never touched unless the prospective store
+    # validates clean.
+    lifecycle_updates: list[tuple[str, dict]] = []
     for rtype in _LC_RECORD_TYPES:
         for rec in store.all(rtype):
             existing = _dest_store.get(rtype, rec["id"])
@@ -689,20 +842,34 @@ def export_to_lc(root: Path, dest: Path,
                 continue  # appended below, after the full scan
             if existing == rec:
                 summary["unchanged"] = summary.get("unchanged", 0) + 1
+            elif (rtype in ("observation", "knowledge_claim")
+                    and _supersession_only_gain(existing, rec)):
+                lifecycle_updates.append((rtype, rec))
             else:
                 summary.setdefault("conflicts", []).append(
                     f"{rtype}/{rec['id']}: exported content differs from "
                     "the existing record with the same id; existing record "
                     "preserved")
                 conflict_free = False
+    # Stage-side conflicts (two different records under one id during
+    # staging) are recorded by the _add gate before this scan; they must
+    # drive the same nonzero-exit conflict status — an export that could
+    # not publish cleanly must never report success.
+    if summary.get("conflicts"):
+        conflict_free = False
+    if lifecycle_updates:
+        summary["lifecycle_updates"] = [r["id"] for _t, r in lifecycle_updates]
     # Normative gate BEFORE commit — against the PROSPECTIVE COMBINED
     # destination, not the staged store alone. A staged record may
     # legitimately reference an existing destination record (historical
     # references), and staged records may resolve dangling refs in
     # destination records; validating either side alone would lie in both
-    # directions. Implementation: copy the destination, append the
-    # pending records, validate the copy. (No transaction framework —
-    # just validate the store we would actually publish.)
+    # directions. Implementation: copy the destination, apply any
+    # lifecycle updates TO THE COPY, append the pending records, validate
+    # the copy. (No transaction framework — just validate the store we
+    # would actually publish; the destination stays untouched until the
+    # copy proves clean, so a conflicting or invalid run leaves it
+    # byte-identical.)
     prospective_dir = None
     try:
         import shutil as _sh
@@ -713,6 +880,15 @@ def export_to_lc(root: Path, dest: Path,
                 if src_file.exists():
                     (prospective_dir / src_file.name).write_text(
                         src_file.read_text())
+            if lifecycle_updates:
+                # lifecycle updates are validated against the prospective
+                # copy FIRST; publication applies them to the real
+                # destination only after the gate below passes
+                for rtype, rec in lifecycle_updates:
+                    existing = _dest_store.get(rtype, rec["id"])
+                    _rewrite_record_file(
+                        prospective_dir, rtype,
+                        {**existing, "superseded_by": rec["superseded_by"]})
             prospective = Contract(prospective_dir)
         else:
             prospective = store  # fresh destination == staged store
@@ -734,6 +910,18 @@ def export_to_lc(root: Path, dest: Path,
     if stage_problems:
         conflict_free = False
     if conflict_free:
+        # Publish: lifecycle updates land on the real destination ONLY
+        # now — after the prospective store validated clean. Any earlier
+        # exit path (conflict, import error, validation problem) leaves
+        # the destination byte-identical.
+        if lifecycle_updates:
+            for rtype, rec in lifecycle_updates:
+                existing = _dest_store.get(rtype, rec["id"])
+                _rewrite_record_file(
+                    dest, rtype,
+                    {**existing, "superseded_by": rec["superseded_by"]})
+            # the destination files changed under the store handle
+            _dest_store = Contract(dest, create=True)
         for rtype in _LC_RECORD_TYPES:
             for rec in store.all(rtype):
                 if _dest_store.get(rtype, rec["id"]) is None:

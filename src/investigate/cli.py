@@ -320,9 +320,38 @@ def cmd_receipt(args) -> int:
               f"committed design ({active_ref}); receipts bind to the "
               f"design they were produced under", file=sys.stderr)
         return 3
+    # --instrument: a file the tool hashes itself. Caller-supplied
+    # "file@sha16" strings would blur verified artifact identity with a
+    # caller assertion, so they are refused with the reason — register
+    # additional artifacts as evidence files instead.
+    instrument_path = None
+    if args.instrument is not None:
+        instrument_path = Path(args.instrument)
+        if not instrument_path.is_file():
+            hint = (" Caller-supplied digests are not accepted; register "
+                    "additional artifacts as evidence files."
+                    if "@" in args.instrument else "")
+            print(f"--instrument must be an existing file path (the digest "
+                  f"is computed by the tool); got {args.instrument!r}."
+                  f"{hint}", file=sys.stderr)
+            return 2
+    # --scope: a JSON object, validated at the boundary so malformed input
+    # gets a usage error instead of a raw JSONDecodeError traceback.
+    try:
+        scope = json.loads(args.scope)
+    except json.JSONDecodeError as e:
+        print(f"--scope must be a JSON object, e.g. "
+              f"'{{\"store\": \"x\", \"queries\": 8}}'; got "
+              f"{args.scope[:60]!r} ({e.msg})", file=sys.stderr)
+        return 2
+    if not isinstance(scope, dict):
+        print(f"--scope must be a JSON object; got "
+              f"{type(scope).__name__} {args.scope[:40]!r}",
+              file=sys.stderr)
+        return 2
     out = emit_receipt(Path(args.evidence), args.claim,
-                       json.loads(args.scope),
-                       instrument_path=Path(args.instrument) if args.instrument else None,
+                       scope,
+                       instrument_path=instrument_path,
                        rung=args.rung,
                        validity=list(args.validity) if args.validity else None,
                        revalidate=list(args.revalidate) if args.revalidate else None,
@@ -903,7 +932,10 @@ def cmd_export_lc(args) -> int:
     root = find_root()
     dest = Path(args.dest) if args.dest else root.parent / "learning_contract"
     bundles = [Path(b) for b in (args.include_bundle or [])]
-    # Auto-discover bundles from the registry when no manual bundles given
+    # Auto-discover bundles from the registry when no manual bundles given.
+    # Manual --include-bundle is explicit operator intent: nothing else is
+    # added silently (the unresolved-supersession report names what is
+    # missing instead).
     if not bundles and not args.no_auto_discover:
         from . import registry as R
         scan_dirs = getattr(args, "export_scan_dir", None)
@@ -918,6 +950,36 @@ def cmd_export_lc(args) -> int:
                 bundles = auto
                 print(f"auto-discovered {len(auto)} referenced bundle(s)",
                       file=sys.stderr)
+        # Superseding bundles : stores where another
+        # investigation superseded one of THIS investigation's claims.
+        # Including them on re-export means a superseded claim is never
+        # resurrected as active by exporting its own investigation again.
+        led = Ledger(root)
+        own_iid = led.investigation_id()
+        led.close()
+        if own_iid and own_iid != "unknown":
+            inc_stores, edges, competing = R.incoming_supersessions(
+                search_dirs, own_iid)
+            if competing:
+                # Never silently pick a successor — and never proceed on
+                # ambiguity: if the ONLY discovered relationships are
+                # competing, excluding the conflicting bundles would let
+                # the export succeed and resurrect the superseded claim
+                # as active. Refuse the export outright; the operator
+                # resolves which successor is real via --include-bundle.
+                for cid, succs in competing.items():
+                    print(f"COMPETING SUPERSESSION: {cid} is superseded "
+                          f"by {succs[0]} AND {succs[1]} across stores — "
+                          f"resolve explicitly with --include-bundle",
+                          file=sys.stderr)
+                print("refusing to export while competing supersession "
+                      "edges exist", file=sys.stderr)
+                return 3
+            if edges:
+                bundles = bundles + [p for p in inc_stores if p not in bundles]
+                print(f"auto-discovered {len(inc_stores)} superseding "
+                      f"bundle(s); {len(edges)} claim(s) superseded "
+                      f"cross-investigation", file=sys.stderr)
     try:
         summary = export_to_lc(root, dest, include_bundles=bundles or None)
     except Exception as e:
@@ -1045,7 +1107,19 @@ def cmd_observe(args) -> int:
             instrument=args.instrument,
             provenance=args.provenance or "directly_observed",
             established_scope=args.scope,
-            intervention_ref=args.intervention_ref)
+            intervention_ref=args.intervention_ref,
+            supersedes=args.supersedes)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
+def cmd_void(args) -> int:
+    """Void an observation: audited, preserved, excluded from active use."""
+    try:
+        out = K.void_observation(args.entry, args.reason)
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
@@ -1387,7 +1461,21 @@ def main() -> int:
                    help="what this measurement actually establishes")
     s.add_argument("--intervention-ref", dest="intervention_ref", default=None,
                    help="the execution that produced it (direct_execution:N)")
+    s.add_argument("--supersedes", type=int, default=None,
+                   help="ENTRY_ID of the mis-captured observation this "
+                        "corrects; the original is preserved with a "
+                        "superseded_by link and claims citing it are "
+                        "surfaced for reassessment")
     s.set_defaults(func=cmd_observe)
+
+    s = sub.add_parser("void",
+                       help="mark an observation unusable without a "
+                            "replacement (audited; original preserved)")
+    s.add_argument("entry", type=int,
+                   help="ENTRY_ID of the observation to void")
+    s.add_argument("--reason", required=True,
+                   help="why the observation is unusable")
+    s.set_defaults(func=cmd_void)
 
     s = sub.add_parser("claim",
                        help="record a scoped knowledge claim")
@@ -1409,8 +1497,10 @@ def main() -> int:
                             "normative", "intervention", "economic"])
     s.add_argument("--authority-class", dest="authority_class", default=None)
     s.add_argument("--authority-ref", dest="authority_ref", default=None)
-    s.add_argument("--supersedes", type=int, default=None,
-                   help="entry ID of the claim this supersedes")
+    s.add_argument("--supersedes", default=None,
+                   help="entry ID of the local claim this supersedes, or a "
+                        "stable LC claim id (lc_kc_...) from another "
+                        "investigation")
     s.set_defaults(func=cmd_claim)
 
     s = sub.add_parser("apply",
