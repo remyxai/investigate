@@ -142,3 +142,36 @@ jobs:
           assert len(c.all('knowledge_application')) >= 1
           print('Knowledge-reuse example: OK')
           "
+
+  acceptance-chain:
+    # The cross-product ExperimentOps acceptance chain (CLI dispatch →
+    # Outrider receipt contract → identity verification → Validate
+    # evidence → Investigate receipt → Learning Contract export) skips
+    # silently in the `test` job when the sibling products are absent —
+    # a green test job proves nothing about the seams. This job installs
+    # the real cross-product dependencies and fails if the chain skipped.
+    # `remyxai` installs from git until a wheel carrying the #58
+    # correlation contract (bind_dispatch_runs) is published; switch to
+    # the pinned PyPI version when that release exists.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install investigate + real cross-product dependencies
+        run: |
+          set -e
+          pip install "learning-contract==0.1.0a2"
+          pip install "remyx-validate==0.1.0a1"
+          pip install "remyxai @ git+https://github.com/remyxai/remyxai-cli.git@main"
+          pip install -e ".[test,lc]"
+      - name: Run the cross-product acceptance chain (a skip fails the job)
+        run: |
+          set -euo pipefail
+          python -m pytest tests/test_experimentops_acceptance_chain.py \
+            -q --no-header | tee /tmp/chain.txt
+          if grep -qE '[0-9]+ skipped' /tmp/chain.txt; then
+            echo "::error::acceptance chain was skipped — cross-product dependencies not exercised"
+            exit 1
+          fi
