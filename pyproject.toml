@@ -19,7 +19,9 @@ Issues = "https://github.com/remyxai/investigate/issues"
 [project.optional-dependencies]
 test = ["pytest>=7", "PyYAML>=6", "mcp>=1.2,<2"]
 mcp = ["mcp>=1.2,<2"]
-lc = ["learning-contract==0.1.0a1"]
+lc = [# Tested against 0.1.0a1 (release pin) and 0.1.0a2 (full lc_export suite)
+  # running green against both; <0.2 guards the pre-1.0 schema surface.
+  "learning-contract>=0.1.0a1,<0.2"]
 
 [project.scripts]
 investigate = "investigate.cli:main"
