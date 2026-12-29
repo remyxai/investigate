@@ -208,8 +208,9 @@ def test_bundle_evidence_gets_sidecar_receipt_outside_bundle(tmp_path):
 
 
 def test_refused_external_path_is_never_hashed_or_read(tmp_path, monkeypatch):
-    """A rejected reference must not even be opened: hashing it would read
-    outside the bundle the receipt bounds."""
+    """A rejected reference must not even be opened — for content OR for a
+    digest. digest() uses Path.read_bytes, so the spy covers BOTH channels;
+    the round-2 test spied only read_text and missed the hash read."""
     outside = tmp_path / "outside.jsonl"
     outside.write_text('{"metric": "m", "value": 42.0}\n')
     d = tmp_path / "b"
@@ -218,20 +219,30 @@ def test_refused_external_path_is_never_hashed_or_read(tmp_path, monkeypatch):
     evidence.write_text(json.dumps({
         "runner": "x", "observations": "../outside.jsonl",
     }))
-    opened = []
-    real_read = Path.read_text
+    opened_text, opened_bytes = [], []
+    real_text, real_bytes = Path.read_text, Path.read_bytes
 
-    def spy(self, *a, **kw):
-        opened.append(str(self))
-        return real_read(self, *a, **kw)
+    def spy_text(self, *a, **kw):
+        opened_text.append(str(self))
+        return real_text(self, *a, **kw)
 
-    monkeypatch.setattr(Path, "read_text", spy)
+    def spy_bytes(self, *a, **kw):
+        opened_bytes.append(str(self))
+        return real_bytes(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", spy_text)
+    monkeypatch.setattr(Path, "read_bytes", spy_bytes)
     out = emit_receipt(evidence, claims=["c"], scope={})
     text = out.read_text()
     assert 'status: "invalid"' in text
     assert "escapes the evidence bundle" in text
     assert "42.0" not in text
-    assert not any(p.endswith("outside.jsonl") for p in opened), opened
+    # the refused file's digest slot is empty (None), never a hash
+    assert "source_sha256_16: None" in text
+    import re as _re
+    assert not _re.search(r'source_sha256_16: "[0-9a-f]{16}"', text)
+    assert not any(p.endswith("outside.jsonl") for p in opened_text), opened_text
+    assert not any(p.endswith("outside.jsonl") for p in opened_bytes), opened_bytes
 
 
 def test_sibling_symlink_escape_is_refused(tmp_path, monkeypatch):
@@ -250,12 +261,21 @@ def test_sibling_symlink_escape_is_refused(tmp_path, monkeypatch):
         opened.append(str(self))
         return real_read(self, *a, **kw)
 
+    opened_bytes = []
+    real_bytes = Path.read_bytes
+
+    def spy_bytes(self, *a, **kw):
+        opened_bytes.append(str(self))
+        return real_bytes(self, *a, **kw)
+
     monkeypatch.setattr(Path, "read_text", spy)
+    monkeypatch.setattr(Path, "read_bytes", spy_bytes)
     out = emit_receipt(evidence, claims=["c"], scope={})
     text = out.read_text()
     assert 'status: "invalid"' in text
     assert "resolves outside the bundle" in text
     assert not any("evil.jsonl" in p for p in opened), opened
+    assert not any("evil.jsonl" in p for p in opened_bytes), opened_bytes
 
 
 def test_unusable_rows_marked_invalid_not_acquired(tmp_path):

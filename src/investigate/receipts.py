@@ -55,15 +55,16 @@ def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
     root = evidence_path.parent.resolve()
 
     def _descriptor(source: str, status: str, path: Optional[Path],
-                    error: Optional[str]) -> dict:
+                    error: Optional[str], refused: bool = False) -> dict:
         d = {"source": source, "status": status,
              "count": 0, "path": None, "sha256_16": None, "error": error}
         if path is not None:
             d["path"] = str(path)
-            try:
-                d["sha256_16"] = digest(path)
-            except OSError:
-                pass
+            if not refused:
+                try:
+                    d["sha256_16"] = digest(path)
+                except OSError:
+                    pass
         return d
 
     def _parse_text(text: str) -> tuple[list, Optional[str]]:
@@ -110,12 +111,13 @@ def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
         path = (evidence_path.parent / obs).resolve()
         if root != path and root not in path.parents:
             # Refused: the pointer is recorded but the external file is
-            # NEVER read or hashed — hashing it would reach outside the
-            # bundle the receipt is supposed to bound.
-            d = _descriptor(obs, "invalid", path,
-                            "reference escapes the evidence bundle; refused")
-            d["sha256_16"] = None
-            return [], d
+            # NEVER opened — not for content, not for a digest. hashing it
+            # would reach outside the bundle the receipt is supposed to
+            # bound, so the descriptor is built with refused=True.
+            return [], _descriptor(
+                obs, "invalid", path,
+                "reference escapes the evidence bundle; refused",
+                refused=True)
         rows, err = _read_file(path)
         if err and "unreadable" in err:
             return [], _descriptor(obs, "missing", path, err)
@@ -142,7 +144,7 @@ def _load_observations(doc: dict, evidence_path: Path) -> tuple[list, dict]:
         return [], _descriptor(
             "observations.jsonl", "invalid", sibling_resolved,
             "sibling observations.jsonl resolves outside the bundle "
-            "(symlink?); refused")
+            "(symlink?); refused", refused=True)
     sibling = sibling_resolved
     if not sibling.exists():
         return [], _descriptor(
