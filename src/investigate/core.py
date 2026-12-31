@@ -1611,29 +1611,35 @@ def context(ref: Optional[str] = None, fmt: str = "json", root=None,
         from . import registry as R
         from . import compiler as Comp
         reg = R.scan([Path(d) for d in registry_dirs])
-        if reg:
-            question = led.meta("question") or ""
-            # Build design context from the active prereg
-            pr = led.prereg_latest()
-            design_ctx = ""
-            if pr:
-                try:
-                    doc = json.loads(pr["doc"])
-                    parts = [doc.get("question", "")]
-                    for alt in doc.get("alternatives", []):
-                        parts.append(alt.get("name", "") + " " + alt.get("description", ""))
-                    for unk in doc.get("critical_unknowns", []):
-                        parts.append(unk)
-                    design_ctx = " ".join(parts)
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            compiled = Comp.compile_knowledge(
-                question, design_ctx, reg,
-                exclude_investigation=led.investigation_id())
-            if compiled:
-                ctx["prior_knowledge"] = compiled
-                # Recompute using the SAME canonical digest function
-                C.recompute_digest(ctx)
+        question = led.meta("question") or ""
+        design_ctx = ""
+        pr = led.prereg_latest()
+        if pr:
+            try:
+                doc = json.loads(pr["doc"])
+                parts = [doc.get("question", "")]
+                for alt in doc.get("alternatives", []):
+                    parts.append(alt.get("name", "") + " " + alt.get("description", ""))
+                for unk in doc.get("critical_unknowns", []):
+                    parts.append(unk)
+                design_ctx = " ".join(parts)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        compiled = Comp.compile_knowledge(
+            question, design_ctx, reg,
+            exclude_investigation=led.investigation_id()) if reg else []
+        if compiled:
+            ctx["prior_knowledge"] = compiled
+        # Never silent: a scan that indexed nothing must say so, or an
+        # empty reuse result is indistinguishable from a no-op.
+        ctx["knowledge_scan"] = {
+            "stores": len(reg),
+            "claims_indexed": sum(len(e.get("claims", []))
+                                  for e in reg),
+            "claims_returned": len(compiled),
+        }
+        # Recompute using the SAME canonical digest function
+        C.recompute_digest(ctx)
     led.close()
     return C.render_context(ctx, fmt)
 

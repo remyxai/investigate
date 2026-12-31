@@ -95,6 +95,19 @@ server-side), `investigate_evaluate` (record evidence at F0/F1/F2),
 `investigate_revise` (corrected-evidence brief + bound apply),
 `investigate_share` (portable bundle + viewer, local by default).
 
+A cold agent can recover a prior investigation's knowledge through the
+context tool alone: `investigate_context` lists the investigation's own
+knowledge claims (statement, applicability and exclusion conditions,
+evidence sources) in `knowledge_claims` and its reading order, `ref`
+resolves `knowledge_claim:<n>` and `observation:<n>` metadata, and
+`knowledge_dirs` compiles prior claims from LC exports — authorized for
+directories inside this investigation's workspace and for sibling
+investigations or LC stores (the cross-investigation reuse unit); anything
+else is ignored and reported in `knowledge_scan`, never silently. A scan
+that finds nothing says so: `knowledge_scan` carries stores indexed,
+claims indexed and claims returned, so an empty result is never
+indistinguishable from a skipped scan.
+
 Verify any install in one minute, no agent needed:
 
 ```bash

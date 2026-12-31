@@ -517,6 +517,43 @@ def _grounding(ledger: Ledger, prereg: Optional[dict],
     return states
 
 
+def _knowledge_claims(ledger: Ledger) -> list:
+    """The investigation's own recorded knowledge claims, active versions.
+
+    This is the fresh-session recovery surface: a cold agent reading only
+    the continuation context must be able to learn what this investigation
+    established — statement, applicability and exclusion conditions, and
+    the evidence refs each claim cites — without file access. Superseded
+    versions are listed by their replacement (supersedes link), never
+    dropped silently.
+    """
+    out = []
+    for e in ledger.entries():
+        if e["kind"] != "knowledge_claim":
+            continue
+        meta = _doc(e, "notes") or {}
+        if meta.get("superseded_by"):
+            continue
+        out.append({
+            "ref": f"knowledge_claim:{e['id']}",
+            "version": meta.get("version"),
+            "knowledge_type": clean_text(meta.get("knowledge_type"), 80),
+            "category": clean_text(meta.get("category"), 80) or None,
+            "statement": clean_text(meta.get("statement"), 2000),
+            "applicability_conditions":
+                clean_text(meta.get("applicability_conditions"), 1000) or None,
+            "exclusion_conditions":
+                clean_text(meta.get("exclusion_conditions"), 1000) or None,
+            "established_scope":
+                clean_text(meta.get("established_scope"), 1000) or None,
+            "authority_class": clean_text(meta.get("authority_class"), 80) or None,
+            "sources": [clean_text(str(s), 240)
+                        for s in meta.get("source_refs", [])],
+            "supersedes": clean_text(str(meta.get("supersedes")), 240) or None,
+        })
+    return out
+
+
 def _reusable_findings(ledger: Ledger, presentation: Optional[dict],
                        gaps: list) -> list:
     if not presentation and not _receipt_records(ledger):
@@ -842,9 +879,11 @@ def build_context(ledger: Ledger) -> dict:
     prereg_ref = _prereg_ref(prereg)
     close_ref = current_decision["ref"] if current_decision else None
     presentation_ref = "presentation" if presentation else None
+    knowledge_claims = _knowledge_claims(ledger)
     read_first = [ref for ref in (close_ref, presentation_ref, prereg_ref, challenge_ref)
                   if ref]
     read_first.extend(item["ref"] for item in evidence[:4])
+    read_first.extend(item["ref"] for item in knowledge_claims)
     read_on_demand = [f"gathered:{g['id']}" for g in ledger.gather_all()]
     read_on_demand.extend(f"gate:{g['id']}" for g in ledger.gate_all())
     read_on_demand.extend(item["ref"] for item in evidence[4:])
@@ -880,6 +919,7 @@ def build_context(ledger: Ledger) -> dict:
         "not_executed": not_executed,
         "next_experiment": next_experiment,
         "reusable_findings": reusable_findings,
+        "knowledge_claims": knowledge_claims,
         "read_first": read_first,
         "read_on_demand": read_on_demand,
         "counts": {
@@ -889,6 +929,7 @@ def build_context(ledger: Ledger) -> dict:
             "entries": len(ledger.entries()),
             "active_evidence": len(evidence),
             "open_gates": len(ledger.gate_open()),
+            "knowledge_claims": len(knowledge_claims),
         },
         "budget": {
             "recorded_acquisition_minutes": spent,
@@ -1201,6 +1242,53 @@ def resolve_ref(ledger: Ledger, ref: str) -> dict:
                           for key in ("outcome", "decision", "rationale", "limitations",
                                       "prereg_ref", "superseded_by")
                           if doc.get(key) is not None}
+        elif kind == "knowledge_claim" and value.isdigit():
+            # The citation graph behind a close must resolve: a claim cited
+            # by an outcome is reachable metadata, not a high-risk record.
+            row = ledger.entry_get(int(value))
+            doc = _doc(row, "notes") if row and row["kind"] == "knowledge_claim" else None
+            if doc:
+                record = {
+                    "version": doc.get("version"),
+                    "knowledge_type": clean_text(doc.get("knowledge_type"), 80),
+                    "statement": clean_text(doc.get("statement"), 4000),
+                    "applicability_conditions":
+                        clean_text(doc.get("applicability_conditions"), 2000) or None,
+                    "exclusion_conditions":
+                        clean_text(doc.get("exclusion_conditions"), 2000) or None,
+                    "established_scope":
+                        clean_text(doc.get("established_scope"), 2000) or None,
+                    "sources": [clean_text(str(s), 240)
+                                for s in doc.get("source_refs", [])],
+                    "superseded_by": clean_text(str(doc.get("superseded_by")), 240)
+                                     or None,
+                    "supersedes": clean_text(str(doc.get("supersedes")), 240) or None,
+                }
+        elif kind == "observation" and value.isdigit():
+            # Measurement metadata only (property, value, conditions,
+            # instrument, provenance, intervention ref) — no bodies, no
+            # commands; the same contract as the rest of context output.
+            row = ledger.entry_get(int(value))
+            doc = _doc(row, "notes") if row and row["kind"] == "observation" else None
+            if doc:
+                state = ("voided (" + clean_text(doc.get("void_reason"), 500) + ")"
+                         if doc.get("voided_by")
+                         else "superseded by " + clean_text(
+                             str(doc.get("superseded_by")), 240)
+                         if doc.get("superseded_by") else "active")
+                record = {
+                    "measured_property": clean_text(doc.get("measured_property"), 500),
+                    "value": doc.get("value"),
+                    "conditions": clean_text(doc.get("conditions"), 2000),
+                    "instrument": clean_text(doc.get("instrument"), 1000),
+                    "provenance": clean_text(doc.get("provenance"), 500),
+                    "established_scope":
+                        clean_text(doc.get("established_scope"), 2000) or None,
+                    "intervention_ref":
+                        clean_text(doc.get("intervention_ref"), 240) or None,
+                    "supersedes": clean_text(str(doc.get("supersedes")), 240) or None,
+                    "state": state,
+                }
         elif kind == "evidence":
             index, _ = _evidence_index(ledger)
             entry_id = int(value) if value.isdigit() else None

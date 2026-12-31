@@ -198,10 +198,15 @@ def investigate_close(investigation_id: str, outcome: str,
 
 @mcp.tool(description=("Continuation context for any agent: lifecycle state, "
                        "stable investigation id, active decision, evidence, "
-                       "gaps, reading order. Format: json or markdown. With "
-                       "ref: resolve one stored record instead. With "
-                       "knowledge_dirs: include compiled prior claims from "
-                       "the local knowledge registry (claim-level selection)."))
+                       "knowledge claims, gaps, reading order. Format: json "
+                       "or markdown. With ref: resolve one stored record "
+                       "instead. With knowledge_dirs: include compiled prior "
+                       "claims from the local knowledge registry. knowledge_dirs "
+                       "entries are authorized when inside this investigation's "
+                       "workspace, or when a sibling directory is itself an "
+                       "investigation or LC store (the cross-investigation "
+                       "reuse unit); anything else is ignored and reported in "
+                       "knowledge_scan, never silently."))
 def investigate_context(investigation_id: str, format: str = "json",
                         ref: Optional[str] = None,
                         knowledge_dirs: Optional[list[str]] = None) -> str:
@@ -213,16 +218,66 @@ def investigate_context(investigation_id: str, format: str = "json",
                     "message": "ref context currently supports json only"})
     def run():
         root = _auth(investigation_id)
-        # Restrict knowledge_dirs to the investigation's own parent
-        # (the MCP surface must not scan arbitrary caller-supplied paths)
-        authorized = None
+        authorized: list = []
+        ignored: list = []
         if knowledge_dirs:
-            parent = root.parent.resolve()
-            authorized = [d for d in knowledge_dirs
-                          if Path(d).resolve().is_relative_to(parent)]
-        return json.loads(K.context(ref=ref, fmt=format, root=root,
-                                     registry_dirs=authorized))
+            authorized, ignored = _authorize_knowledge_dirs(root, knowledge_dirs)
+        result = K.context(ref=ref, fmt=format, root=root,
+                           registry_dirs=authorized or None)
+        if format != "json":
+            return result  # rendered markdown is not JSON; return as text
+        body = json.loads(result)
+        if knowledge_dirs and ignored:
+            # Reported outside the digest-covered context fields: the scan
+            # report describes this call's authorization decisions, not
+            # investigation state.
+            scan = body.setdefault("knowledge_scan", {})
+            scan["ignored"] = ignored
+        return body
     return _guard(run)
+
+
+def _authorize_knowledge_dirs(root: Path, knowledge_dirs: list):
+    """Authorize caller-supplied knowledge directories.
+
+    The MCP surface must not scan arbitrary caller-supplied paths. A
+    directory is authorized when it is inside this investigation's
+    workspace, OR when a SIBLING directory is itself an investigation
+    (contains .investigate/) or directly holds an LC store
+    (learning_contract/ or jsonl record files) — exactly the documented
+    reuse unit: a new investigation consulting a prior sibling's export.
+    Anything else (including arbitrary host trees) is ignored and
+    reported, never silently dropped.
+    """
+    from investigate.ledger import ROOT_DIRNAME
+    from investigate.registry import LC_RECORD_TYPES
+
+    def _is_reusable_sibling(resolved: Path) -> bool:
+        if (resolved / ROOT_DIRNAME).is_dir():
+            return True
+        if (resolved / "learning_contract").is_dir():
+            return True
+        return any((resolved / f"{rt}s.jsonl").is_file()
+                   for rt in LC_RECORD_TYPES)
+
+    workspace = root.parent.resolve()
+    authorized, ignored = [], []
+    for d in knowledge_dirs:
+        try:
+            resolved = Path(d).resolve()
+        except OSError:
+            ignored.append({"dir": d, "reason": "unresolvable path"})
+            continue
+        if resolved == workspace or workspace in resolved.parents:
+            authorized.append(resolved)
+        elif resolved.parent == workspace.parent and _is_reusable_sibling(resolved):
+            authorized.append(resolved)
+        else:
+            ignored.append({
+                "dir": d,
+                "reason": "outside this workspace and not a sibling "
+                          "investigation or LC store"})
+    return authorized, ignored
 
 
 @mcp.tool(description=("Compact correction workflow, two phases. Phase 1: pass "
