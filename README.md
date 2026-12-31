@@ -194,6 +194,49 @@ own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
 ledger flags stale presentations and records supersession.
 
+## Resource budgets
+
+An investigation can pre-register ceilings for the resources it consumes —
+subagents, dollars, wall-hours, challenge rounds — and charge every use
+against them. Accounting is deterministic: each charge is one append-only
+ledger row, a resource's state is pure arithmetic over those rows, and
+nothing is inferred or learned about how the budget "should" be spent.
+
+```bash
+investigate budget set subagents 6 --note "prereg v4"   # hard ceiling
+investigate budget estimate wall_hours 8                # planning number
+investigate budget charge subagents 1 --note "challenge v2 reviewer"
+investigate budget status
+```
+
+A pre-registered ceiling is either **enforced** or **explicitly amended
+before it is exceeded** — there is no third path. The charge that would
+cross the ceiling refuses and prints the amendment command:
+
+```text
+refused: charging 1 to subagents would exceed the pre-registered ceiling
+(6 charged + 1 > 6). A ceiling is either enforced or amended BEFORE it is
+exceeded: investigate budget amend subagents 7 --reason ...
+```
+
+The distinctions that keep this honest:
+
+- **Hard ceiling vs estimate.** `set`/`amend` refuse charges past them;
+  `estimate` never refuses anything — it records what you expected beside
+  what actually happened, and `status` shows the drift.
+- **Amendment is an explicit act.** Changing a ceiling requires `--reason`
+  (the same discipline as amending a locked design), is appended rather
+  than overwriting, and cannot go below what is already charged — history
+  cannot be un-spent.
+- **Charges need attribution.** A charge without a note saying what
+  consumed it refuses; accounting without attribution is not accounting.
+- **No ceiling, no promise.** Charging a resource that never had a ceiling
+  is bookkeeping (returned with `enforced: false`) — the refusal only
+  guards a promise you actually made.
+- **The close records the envelope.** When a budgeted investigation closes,
+  the close row embeds every resource's ceiling, charges and amendments,
+  so the conclusion and its authorized cost are read together.
+
 ```bash
 investigate share                 # local artifacts only; nothing uploads
 investigate share --publish-gist  # additionally upload a gist (unlisted,
