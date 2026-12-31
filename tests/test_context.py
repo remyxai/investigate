@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from investigate.ledger import Ledger
+from investigate.ledger import Ledger, utc_now
 
 
 def run(*argv, cwd):
@@ -151,16 +151,24 @@ class TestLifecycleAndBinding:
         kinds = [gap["kind"] for gap in projected["validation_gaps"]]
         assert kinds.count("legacy_binding") >= 2
 
-    def test_close_supersession_uses_stable_reference(self, tmp_path):
+    def test_close_after_close_refuses_and_identical_retry_is_idempotent(self, tmp_path):
+        """REMYX-424: a closed conclusion is not silently replaceable. A
+        different outcome refuses at the CLI; an identical retry returns the
+        original close identity without adding ledger rows."""
         init_with_prereg(tmp_path, lock=True)
         first = json.loads(run("close", "--outcome", "reject",
                                cwd=tmp_path).stdout)
-        second = json.loads(run("close", "--outcome", "inconclusive",
-                                cwd=tmp_path).stdout)
+        refused = run("close", "--outcome", "inconclusive", cwd=tmp_path)
+        assert refused.returncode == 3
+        assert "already closed" in refused.stderr
+        assert context(tmp_path)["current_decision"]["outcome"] == "reject"
+        again = json.loads(run("close", "--outcome", "reject",
+                               cwd=tmp_path).stdout)
+        assert again["id"] == first["id"]
+        assert again["idempotent_retry"] is True
         ledger = Ledger(tmp_path / ".investigate")
-        old = json.loads(ledger.entry_get(first["id"])["notes"])
-        assert old["superseded_by"] == f"close:{second['id']}"
-        assert context(tmp_path)["current_decision"]["outcome"] == "inconclusive"
+        closes = [e for e in ledger.entries() if e["kind"] == "close"]
+        assert len(closes) == 1
 
 
 class TestFormatsAndFiles:
@@ -474,8 +482,24 @@ class TestIntegrityBindings:
         assert stored["_close_ref"] == "close:1"
         assert context(tmp_path)["investigation"]["presentation_binding"] == "explicit"
 
-        assert run("close", "--outcome", "inconclusive",
-                   cwd=tmp_path).returncode == 0
+        # revised closes now go through the explicit revise workflow, which
+        # rebinds the presentation atomically — staleness can no longer be
+        # CREATED by a re-close. The projection must still DETECT it in
+        # legacy ledgers (chained closes predating that rule), so construct
+        # that historical shape directly:
+        led = Ledger(tmp_path / ".investigate")
+        led.db.execute(
+            "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            ("", "", "close", 0.0, json.dumps(
+                {"outcome": "inconclusive", "decision": "park it",
+                 "prereg_ref": "preregistration:1"}), utc_now()))
+        new_id = led.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        prior = json.loads(led.entry_get(1)["notes"])
+        prior["superseded_by"] = f"close:{new_id}"
+        led.db.execute("UPDATE entries SET notes=? WHERE id=1",
+                       (json.dumps(prior),))
+        led.db.commit()
         projected = context(tmp_path)
         assert projected["investigation"]["presentation_binding"] == "stale_close"
         assert projected["presentation_summary"] is None
@@ -649,7 +673,7 @@ class TestCompactRevision:
 
     def test_revise_apply_rolls_back_atomically(self, tmp_path):
         """A failure after the close insert leaves NO partial revision."""
-        from investigate.ledger import Ledger
+        from investigate.ledger import Ledger, utc_now
         self._established(tmp_path)
         led = Ledger(tmp_path / ".investigate")
         closes_before = [e for e in led.entries() if e["kind"] == "close"]

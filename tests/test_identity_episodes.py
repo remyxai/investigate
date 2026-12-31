@@ -291,21 +291,56 @@ def test_close_decision_argument_must_match_precommitment(tmp_path):
     assert ok["pre_committed_decision"] == "enable cache"
 
 
-def test_reclose_supersedes_with_stable_refs(tmp_path):
+def test_close_idempotent_retry_returns_original(tmp_path):
+    """REMYX-424: an identical re-close is idempotent — same identity, no
+    new ledger entry, no new outcome episode, nothing mutated."""
     rec = locked(tmp_path)
     first = K.close("adopt", root=rec["root"])
-    second = K.close("inconclusive", root=rec["root"])
-    assert second["supersedes_close"] == f"close:{first['id']}"
+    second = K.close("adopt", root=rec["root"])
+    assert second["id"] == first["id"]
+    assert second["idempotent_retry"] is True
+    assert second["supersedes_close"] is None
     led = Ledger(Path(rec["root"]))
     try:
-        old = json.loads(led.entry_get(first["id"])["notes"])
-        assert old["superseded_by"] == f"close:{second['id']}"
+        closes = [e for e in led.entries() if e["kind"] == "close"]
+        assert len(closes) == 1
+        assert not json.loads(closes[0]["notes"] or "{}").get("superseded_by")
     finally:
         led.close()
-    outcomes = episodes_of(rec["root"], "outcome")
-    assert len(outcomes) == 2
-    assert outcomes[0]["doc"]["close_ref"] == f"close:{first['id']}"
-    assert outcomes[1]["doc"]["supersedes"] == f"close:{first['id']}"
+    assert len(episodes_of(rec["root"], "outcome")) == 1
+
+
+def test_reclose_with_different_conclusion_refuses_without_mutation(tmp_path):
+    """REMYX-424: a different conclusion after close refuses; the ledger and
+    the exported knowledge (episodes) are unchanged by the refusal."""
+    rec = locked(tmp_path)
+    first = K.close("adopt", root=rec["root"])
+    led = Ledger(Path(rec["root"]))
+    try:
+        before_entries = [(e["id"], e["kind"], e["notes"])
+                          for e in led.entries()]
+    finally:
+        led.close()
+    before_episodes = episodes_of(rec["root"], "outcome")
+    with pytest.raises(InvestigateError, match="already closed"):
+        K.close("inconclusive", root=rec["root"])
+    with pytest.raises(InvestigateError, match="revise"):
+        K.close("adopt", root=rec["root"], rationale="a different story")
+    led = Ledger(Path(rec["root"]))
+    try:
+        after_entries = [(e["id"], e["kind"], e["notes"])
+                         for e in led.entries()]
+        closes = [e for e in led.entries() if e["kind"] == "close"]
+    finally:
+        led.close()
+    assert after_entries == before_entries
+    assert episodes_of(rec["root"], "outcome") == before_episodes
+    assert len(before_episodes) == 1
+    assert len(closes) == 1
+    assert json.loads(closes[0]["notes"])["outcome"] == "adopt"
+    # the original identity is still the active close
+    again = K.close("adopt", root=rec["root"])
+    assert again["id"] == first["id"] and again["idempotent_retry"]
 
 
 def test_share_publish_requires_locked_even_when_public(tmp_path):
