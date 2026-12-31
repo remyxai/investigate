@@ -235,7 +235,7 @@ def test_search_uses_single_arg_get_form(gh_search):
     gh_search["res"] = {"items": []}
     assert bv.verify_upstream_absence("owner/repo", "Mahalanobis Dis") == []
     assert gh_search["args"] == (
-        "search/code?q=Mahalanobis%20Dis+repo:owner/repo",)
+        "search/code?q=Mahalanobis+Dis+repo:owner/repo",)
 
 
 def test_word_boundary_path_hit_is_a_problem(gh_search):
@@ -365,3 +365,32 @@ def test_verify_brief_routes_notes_and_ignores_corpus_metadata(
     assert len(notes) == 2
     assert any(n.startswith("NOTE (noise only)") for n in notes)
     assert any(n.startswith("mechanism:") for n in notes)
+
+
+def test_multiword_method_name_searches_plus_joined_terms(monkeypatch):
+    """A method name with spaces must produce a query GitHub can parse:
+    '+' as the word separator, never %20 (HTTP 422 QUERY_PARSING_FATAL,
+    found live by the W#3 brief with method 'Online Rademacher Tree')."""
+    from investigate import brief_verify as B
+    seen = {}
+
+    def fake_gh(*args):
+        seen["query"] = args[0]
+        return {"total_count": 0, "items": []}
+
+    monkeypatch.setattr(B, "_gh", fake_gh)
+    problems = B.verify_upstream_absence("online-ml/river",
+                                         "Online Rademacher Tree (ORT)")
+    assert problems == []
+    q = seen["query"]
+    assert "%20" not in q
+    assert q == "search/code?q=Online+Rademacher+Tree+ORT+repo:online-ml/river"
+
+
+def test_failed_search_is_reported_not_treated_as_absence(monkeypatch):
+    from investigate import brief_verify as B
+    monkeypatch.setattr(B, "_gh", lambda *a: None)
+    problems = B.verify_upstream_absence("online-ml/river",
+                                         "Online Rademacher Tree")
+    assert len(problems) == 1
+    assert "FAILED (did not run)" in problems[0]

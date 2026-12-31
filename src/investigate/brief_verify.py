@@ -246,8 +246,17 @@ def verify_upstream_absence(host: str, method: str) -> list[str]:
     """
     if not host or not method:
         return []
-    import urllib.parse
-    term = urllib.parse.quote(method, safe="")
+    import re as _re
+    # GitHub code search parses '+' as the term separator, rejects %20
+    # spaces AND parentheses (encoded or not) with HTTP 422
+    # QUERY_PARSING_FATAL — a method name like "Online Rademacher Tree
+    # (ORT)" must be reduced to word tokens, joined '+'-wise. Word-boundary
+    # matching against result paths happens client-side below, so dropping
+    # punctuation tokens loses nothing.
+    tokens = _re.findall(r"[A-Za-z0-9_.-]+", method)
+    if not tokens:
+        return []
+    term = "+".join(tokens)
     res = _gh(f"search/code?q={term}+repo:{host}")
     if res is None:
         return [f"absence: upstream code-search FAILED (did not run) for "
