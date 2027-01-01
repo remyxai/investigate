@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "investigate": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["-c", "cd /home/thorax/experimentops_product_loop && exec /home/thorax/.local/bin/investigate-mcp"]
+    }
+  }
+}

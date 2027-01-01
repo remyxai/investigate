@@ -260,6 +260,7 @@ cross the ceiling refuses and prints the amendment command:
 refused: charging 1 to subagents would exceed the pre-registered ceiling
 (6 charged + 1 > 6). A ceiling is either enforced or amended BEFORE it is
 exceeded: investigate budget amend subagents 7 --reason ...
+--authorized-by <human-or-orchestrator>
 ```
 
 The distinctions that keep this honest:
@@ -267,18 +268,31 @@ The distinctions that keep this honest:
 - **Hard ceiling vs estimate.** `set`/`amend` refuse charges past them;
   `estimate` never refuses anything — it records what you expected beside
   what actually happened, and `status` shows the drift.
-- **Amendment is an explicit act.** Changing a ceiling requires `--reason`
-  (the same discipline as amending a locked design), is appended rather
-  than overwriting, and cannot go below what is already charged — history
-  cannot be un-spent.
+- **Amendment is an explicit, *authorized* act.** Changing a ceiling
+  requires `--reason` **and** `--authorized-by` naming the human or
+  controlling orchestrator taking responsibility for the increase.
+  Without an authorizing party the amendment is recorded as a pending
+  **proposal** that changes nothing: the ceiling stays enforced, and the
+  next refusal names the proposal. *A reason is intent, not authority* —
+  an agent cannot grant itself a larger budget merely by writing one.
+  `authorized_by` is an attestation recorded in the ledger, not a
+  credential check; the trust boundary is operational (see limitations).
+  Amendments append rather than overwrite and cannot go below what is
+  already charged — history cannot be un-spent.
 - **Charges need attribution.** A charge without a note saying what
   consumed it refuses; accounting without attribution is not accounting.
 - **No ceiling, no promise.** Charging a resource that never had a ceiling
   is bookkeeping (returned with `enforced: false`) — the refusal only
   guards a promise you actually made.
 - **The close records the envelope.** When a budgeted investigation closes,
-  the close row embeds every resource's ceiling, charges and amendments,
-  so the conclusion and its authorized cost are read together.
+  the close row embeds every resource's ceiling, charges, authorized
+  amendments AND pending proposals, so the conclusion, its authorized
+  cost and any unauthorized asks are read together.
+- **Enforcement is sequential.** Accounting is deterministic arithmetic
+  over append-only rows and holds exactly when charges pass through one
+  controlling orchestrator; concurrent chargers can each observe room
+  under a ceiling and collectively exceed it. Atomic check-and-reserve is
+  the known follow-up — until then, keep charging single-threaded.
 
 ```bash
 investigate share                 # local artifacts only; nothing uploads
