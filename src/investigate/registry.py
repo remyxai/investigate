@@ -150,6 +150,13 @@ def index_store(store_path: Path,
                     "adjudication_status": rec.get("adjudication_status"),
                     "supersedes": rec.get("supersedes"),
                     "superseded_by": rec.get("superseded_by"),
+                    # REMYX-442 interop: the portable lifecycle marker. The
+                    # LC package owns the consumer policy (active()/
+                    # is_active); the registry must PROJECT the edge so
+                    # registry consumers see the same retired set a
+                    # standalone contract consumer does — without it, a
+                    # reconciled duplicate looked like a second live claim.
+                    "duplicate_of": rec.get("duplicate_of"),
                 }
                 inv["claims"].append(claim_entry)
 
@@ -251,9 +258,9 @@ def scan(search_dirs: list[Path],
     # Deduplicate across stores: if the same claim (id + version) appears
     # in multiple scanned stores, keep one and report conflicts.
     # Compare the COMPLETE claim record — any field difference is a
-    # conflict, with one lifecycle exception: records differing ONLY in
-    # superseded_by are the SAME claim before/after a cross-investigation
-    # supersession materialized in one store  — the copy
+    # conflict, with one lifecycle exception: records differing ONLY in a
+    # lifecycle edge (superseded_by OR duplicate_of) are the SAME claim
+    # before/after that edge materialized in one store — the copy
     # carrying the edge is kept, never reported as conflicting content.
     seen_claims: dict[tuple, dict] = {}  # (id, version) -> first claim
     conflicts = []
@@ -263,8 +270,8 @@ def scan(search_dirs: list[Path],
             key = (c["id"], c["version"])
             if key in seen_claims:
                 prior = seen_claims[key]
-                if _supersession_only_diff(prior, c):
-                    if c.get("superseded_by") and not prior.get("superseded_by"):
+                if _lifecycle_only_diff(prior, c):
+                    if _edge_count(c) > _edge_count(prior):
                         seen_claims[key] = c  # keep the edge-carrying copy
                     continue
                 if prior != c:
@@ -290,19 +297,30 @@ def scan(search_dirs: list[Path],
     return registry
 
 
-def _supersession_only_diff(a: dict, b: dict) -> bool:
-    """True when exactly ONE side carries a superseded_by edge and every
-    other field is identical — the same claim before/after a lifecycle
-    edge materialized in one store . Two DIFFERENT nonempty
-    edges are COMPETING lifecycle assertions (v1->v2 vs v1->v3), never
-    this case; they must surface as conflicts, not be deduplicated away.
+# Lifecycle back-edges that retire a claim from the active set. Mirrors
+# learning-contract's Contract.LIFECYCLE_EDGES so the registry view and the
+# standalone-consumer view agree (REMYX-442 interoperability).
+_LIFECYCLE_EDGES = ("superseded_by", "duplicate_of")
+
+
+def _edge_count(rec: dict) -> int:
+    return sum(1 for e in _LIFECYCLE_EDGES if rec.get(e))
+
+
+def _lifecycle_only_diff(a: dict, b: dict) -> bool:
+    """True when exactly ONE side carries a lifecycle edge (superseded_by
+    or duplicate_of) and every other field is identical — the same claim
+    before/after a lifecycle edge materialized in one store. Two DIFFERENT
+    nonempty edges are COMPETING lifecycle assertions (v1->v2 vs v1->v3),
+    never this case; they must surface as conflicts, not be deduplicated
+    away.
     """
-    a_edge = bool(a.get("superseded_by"))
-    b_edge = bool(b.get("superseded_by"))
-    if a_edge == b_edge:
+    a_edges = _edge_count(a)
+    b_edges = _edge_count(b)
+    if a_edges == b_edges:
         return False  # identical records, or competing edges -> conflict
-    ka = {k: v for k, v in a.items() if k != "superseded_by"}
-    kb = {k: v for k, v in b.items() if k != "superseded_by"}
+    ka = {k: v for k, v in a.items() if k not in _LIFECYCLE_EDGES}
+    kb = {k: v for k, v in b.items() if k not in _LIFECYCLE_EDGES}
     return ka == kb
 
 
