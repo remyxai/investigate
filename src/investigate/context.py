@@ -551,7 +551,7 @@ def _knowledge_claims(ledger: Ledger) -> list:
         if meta.get("superseded_by"):
             continue
         if meta.get("duplicate_of"):
-            # REMYX-442: a reconciled duplicate is audit evidence, not
+            # A reconciled duplicate is audit evidence, not
             # active knowledge — listing it here would double-count the
             # same finding for a fresh session.
             continue

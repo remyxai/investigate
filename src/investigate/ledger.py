@@ -61,7 +61,7 @@ ROOT_DIRNAME = ".investigate"
 
 
 # The canonicalization the design digest hashes — published so out-of-band
-# verification never needs to reverse-engineer it (the W#3 challenge arc's
+# verification never needs to reverse-engineer it (the challenge arc's
 # reviewers had to). Do not change: every recorded binding and every
 # historical verdict depends on this exact recipe.
 DESIGN_DIGEST_RECIPE = (

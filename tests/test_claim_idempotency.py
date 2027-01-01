@@ -1,6 +1,6 @@
-"""REMYX-442 — deterministic claim-capture identity.
+"""Deterministic claim-capture identity.
 
-Observed live during the W#4 canary (2027-01-01): an identical `investigate
+Observed live during a dispatched canary run: an identical `investigate
 claim` retry stored a SECOND active knowledge_claim (entries 4+5, both v1,
 no dedupe marker), inflating apparent support. Required behavior: identical
 capture retries return the original claim ID with duplicate_of metadata;
@@ -151,13 +151,13 @@ def test_concurrent_identical_captures_yield_one_active(tmp_path):
 
 
 def test_reconcile_marks_historical_duplicates_without_deleting(tmp_path):
-    """The observed W#4 defect: two byte-identical claims recorded before
+    """The observed defect: two byte-identical claims recorded before
     identity existed. Reconcile keeps the first, marks the later
     duplicate_of it — both records preserved, only one active."""
     src = _receipt_ref(tmp_path)
     import sqlite3
     # Record one claim through the CLI (gets identity), then forge a
-    # pre-REMYX-442 twin by stripping identity and clearing the table —
+    # legacy twin by stripping identity and clearing the table —
     # reproducing the legacy ledger state.
     r = _claim(tmp_path, "legacy dup", src)
     assert r.returncode == 0, r.stderr
@@ -228,7 +228,7 @@ def test_repeated_export_emits_one_active_claim(tmp_path):
 
 @pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
 def test_reconciled_twin_exports_marked_and_cannot_double_count(tmp_path):
-    """The observed W#4 shape: a duplicate exported BEFORE reconciliation.
+    """The observed shape: a duplicate exported BEFORE reconciliation.
     Re-export must mark the stale destination copy (lifecycle-only gain,
     supersession-symmetric) — audit evidence preserved, exactly one ACTIVE
     claim in the store."""

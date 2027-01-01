@@ -74,7 +74,7 @@ def _supersession_only_gain(existing: dict, staged: dict) -> bool:
     record that already carries a DIFFERENT edge is a competing lifecycle
     assertion, never this case, and must conflict.
 
-    REMYX-442: the same exception covers duplicate_of — a reconciled
+    The same exception covers duplicate_of — a reconciled
     duplicate capture gaining its marker over a destination copy exported
     before reconciliation. Identical semantics: audit history preserved,
     the marker is the only change, active-knowledge consumers filter."""
@@ -161,7 +161,7 @@ def export_to_lc(root: Path, dest: Path,
                 return rid
             # Lifecycle exception, stage-side: the imported copy predates a
             # supersession the ledger has since recorded (a corrected claim
-            # superseding its own superseding version — the W#3 v1->v2->v3
+            # superseding its own superseding version — the v1->v2->v3
             # correction chain). The only difference may be the ledger-
             # derived record GAINING a superseded_by edge; the ledger is
             # the authoritative lifecycle state, so it replaces the staged

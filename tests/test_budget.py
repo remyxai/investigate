@@ -215,7 +215,7 @@ def test_status_lists_every_resource(tmp_path):
 # --- the workload-#2 overrun, replayed at the CLI --------------------------
 
 def test_w2_overrun_replay_refuses_then_accepts_an_explicit_amendment(tmp_path):
-    """The exact W#2 shape: prereg ceiling 6 subagents, ten actually used.
+    """The exact defect shape: prereg ceiling 6 subagents, ten actually used.
     Before the fix nothing noticed until a manual count. Now the seventh
     charge refuses, and the only way past it is an amendment on the record."""
     rec = init(tmp_path)

@@ -220,7 +220,7 @@ class TestLCExport:
         investigation's own claims. The import stages the OLD ACTIVE copy
         of the v2 claim; the ledger then stages the same id now
         superseded-by-v3; the only difference is the gained superseded_by
-        edge — a lifecycle update, not a content conflict. W#3 regression:
+        edge — a lifecycle update, not a content conflict. Regression:
         the v1→v2→v3 correction chain deadlocked the export with 'two
         different records under one id during staging' and published
         nothing."""

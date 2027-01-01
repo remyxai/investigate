@@ -292,7 +292,7 @@ def test_close_decision_argument_must_match_precommitment(tmp_path):
 
 
 def test_close_idempotent_retry_returns_original(tmp_path):
-    """REMYX-424: an identical re-close is idempotent — same identity, no
+    """An identical re-close is idempotent — same identity, no
     new ledger entry, no new outcome episode, nothing mutated."""
     rec = locked(tmp_path)
     first = K.close("adopt", root=rec["root"])
@@ -311,7 +311,7 @@ def test_close_idempotent_retry_returns_original(tmp_path):
 
 
 def test_reclose_with_different_conclusion_refuses_without_mutation(tmp_path):
-    """REMYX-424: a different conclusion after close refuses; the ledger and
+    """A different conclusion after close refuses; the ledger and
     the exported knowledge (episodes) are unchanged by the refusal."""
     rec = locked(tmp_path)
     first = K.close("adopt", root=rec["root"])

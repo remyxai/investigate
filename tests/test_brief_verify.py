@@ -370,7 +370,7 @@ def test_verify_brief_routes_notes_and_ignores_corpus_metadata(
 def test_multiword_method_name_searches_plus_joined_terms(monkeypatch):
     """A method name with spaces must produce a query GitHub can parse:
     '+' as the word separator, never %20 (HTTP 422 QUERY_PARSING_FATAL,
-    found live by the W#3 brief with method 'Online Rademacher Tree')."""
+    found live, with method 'Online Rademacher Tree')."""
     from investigate import brief_verify as B
     seen = {}
 

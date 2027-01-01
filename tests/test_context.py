@@ -152,7 +152,7 @@ class TestLifecycleAndBinding:
         assert kinds.count("legacy_binding") >= 2
 
     def test_close_after_close_refuses_and_identical_retry_is_idempotent(self, tmp_path):
-        """REMYX-424: a closed conclusion is not silently replaceable. A
+        """A closed conclusion is not silently replaceable. A
         different outcome refuses at the CLI; an identical retry returns the
         original close identity without adding ledger rows."""
         init_with_prereg(tmp_path, lock=True)

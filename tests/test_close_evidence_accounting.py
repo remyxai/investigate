@@ -1,8 +1,8 @@
-"""Close evidence accounting across record kinds (the W#3 gap).
+"""Close evidence accounting across record kinds (the original gap).
 
 A measurement-shaped investigation records evidence as observations and
 receipts; a close that counted only ingested evidence files reported
-"none" over a ledger full of grounded measurements (W#3's close:24).
+"none" over a ledger full of grounded measurements (that run's close:24).
 These tests pin the corrected contract: active observations and receipts
 are counted; citations via evidence_refs distinguish what the conclusion
 RESTS ON from what merely exists; inactive citations refuse; citing
@@ -74,7 +74,7 @@ def _observe(root, value, prop="p95_delta_ms"):
 
 
 def test_measurement_shaped_close_counts_observations_and_receipts(tmp_path):
-    """The W#3 shape: no evidence FILES, several grounded observations and
+    """The defect shape: no evidence FILES, several grounded observations and
     receipts — the basis must not read 'none', and must not collapse the
     distinction between cited and merely-present records."""
     rec = _locked(tmp_path)

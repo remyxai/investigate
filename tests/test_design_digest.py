@@ -1,7 +1,7 @@
 """Challenge-binding digest visibility: the canonical design digest is a
 published, verifiable product capability.
 
-The W#3 challenge arc's independent reviewers could not reproduce the
+The challenge arc's independent reviewers could not reproduce the
 review-binding sha256 from any published artifact — one eventually derived
 the recipe out-of-band. These tests pin the product guarantees that make
 that unnecessary: the recipe is published, one shared function computes
@@ -61,7 +61,7 @@ VERDICT = lambda binding, verdict="upheld": {  # noqa: E731
 
 
 def test_published_recipe_reproduces_the_binding_out_of_band(tmp_path):
-    """The guarantee the W#3 reviewers lacked: following the PUBLISHED
+    """The guarantee those reviewers lacked: following the PUBLISHED
     recipe by hand (no product code beyond canonical_design_json itself)
     reproduces the binding the challenge prompt cites."""
     rec = K.init_investigation(tmp_path, DESIGN()["question"], actor="t")
