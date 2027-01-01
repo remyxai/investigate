@@ -7,6 +7,40 @@ on:
   workflow_dispatch:
 
 jobs:
+  hygiene:
+    # Internal tracker references (ticket IDs, campaign labels) must not
+    # land in this public repo. Ratcheted: only NEWLY ADDED lines are
+    # checked, so pre-existing lines below the ratchet keep passing.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No internal tracker references in added lines
+        # Reports the LOCATION of each violation only — the offending line
+        # itself is never echoed into public CI logs (that would re-publish
+        # the content the check exists to keep out).
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if ! git rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
+            echo "no comparable base ref; skipping"; exit 0
+          fi
+          VIOLATIONS=$(git diff --unified=0 "$BASE" "$GITHUB_SHA" | awk '
+            /^diff --git /  { file = "" }
+            /^\+\+\+ b\//    { file = substr($0, 7) }
+            /^@@ /          { match($0, /\+[0-9]+/); line = substr($0, RSTART + 1, RLENGTH - 1) + 0 }
+            file != "" && /^\+/ && !/^\+\+\+/ {
+              if ($0 ~ /REMYX-[0-9]+|W#[0-9]+/) print file ":" line
+              line++
+            }
+          ')
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::internal tracker references in added lines (locations only):"
+            printf '%s\n' "$VIOLATIONS"
+            exit 1
+          fi
+          echo "clean: no internal tracker references added"
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -108,23 +142,32 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3"]
+        # The 0.1.0a4 leg is the PAIRED RELEASE leg (duplicate-of interop):
+        # the wheel that ships the capability, so the interoperability
+        # acceptance tests run UNSKIPPED there — a skip fails the job.
+        # Older release legs tolerate exactly the documented floor gaps
+        # (capabilities their wheels predate).
+        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3", "0.1.0a4"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install the published Learning Contract wheel, then Investigate against it
+      - name: Install the Learning Contract release wheel, then Investigate against it
         run: |
           set -e
           pip install "learning-contract==${{ matrix.lc-version }}"
           pip show learning-contract | grep -qx "Version: ${{ matrix.lc-version }}"
+          if [ "${{ matrix.lc-version }}" = "0.1.0a4" ]; then
+            python -c "from learning_contract.contract import Contract; assert hasattr(Contract, 'active_claims'), 'paired release must carry the duplicate lifecycle (active_claims)'"
+          fi
           pip install -e ".[test,lc]"
       - name: Run the integration tests (a skip fails the job)
         run: |
           set -euo pipefail
           python -m pytest tests/test_capture_usability.py tests/test_observation_lifecycle.py tests/test_cross_investigation_supersession.py tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
-            tests/test_registry.py tests/test_compiler.py tests/test_mcp_continuity.py tests/test_mcp_authorization.py -q --no-header -rs | tee /tmp/lc-tests.txt
+            tests/test_registry.py tests/test_compiler.py tests/test_mcp_continuity.py tests/test_mcp_authorization.py \
+            tests/test_claim_idempotency.py tests/test_standalone_consumer.py -q --no-header -rs | tee /tmp/lc-tests.txt
           # Zero tolerance for skips, with one documented floor gap: the
           # 0.1.0a1 wheel predates learning_contract.access (StoreAccessor);
           # access-API tests may skip ONLY on that leg, with that reason.
@@ -132,11 +175,13 @@ jobs:
           # Tolerated skip reasons per leg (documented floor gaps):
           #   0.1.0a1 — predates learning_contract.access AND marker-in-ref-lists
           #   0.1.0a2 — predates marker-in-ref-lists (access module exists)
-          #   0.1.0a3 — zero tolerance
+          #   0.1.0a3 — predates the duplicate lifecycle (the paired release)
+          #   0.1.0a4 — ZERO tolerance (the paired release has it)
           TOLERATED=""
           case "${{ matrix.lc-version }}" in
-            0.1.0a1) TOLERATED="learning_contract.access|marker-in-ref-lists" ;;
-            0.1.0a2) TOLERATED="marker-in-ref-lists" ;;
+            0.1.0a1) TOLERATED="learning_contract.access|marker-in-ref-lists|duplicate lifecycle" ;;
+            0.1.0a2) TOLERATED="marker-in-ref-lists|duplicate lifecycle" ;;
+            0.1.0a3) TOLERATED="duplicate lifecycle" ;;
           esac
           if [ -n "$TOLERATED" ]; then
             nonaccess=$(grep '^SKIPPED' /tmp/lc-tests.txt | grep -vcE "$TOLERATED" || true)

@@ -150,6 +150,13 @@ def index_store(store_path: Path,
                     "adjudication_status": rec.get("adjudication_status"),
                     "supersedes": rec.get("supersedes"),
                     "superseded_by": rec.get("superseded_by"),
+                    # The portable lifecycle marker. The
+                    # LC package owns the consumer policy (active()/
+                    # is_active); the registry must PROJECT the edge so
+                    # registry consumers see the same retired set a
+                    # standalone contract consumer does — without it, a
+                    # reconciled duplicate looked like a second live claim.
+                    "duplicate_of": rec.get("duplicate_of"),
                 }
                 inv["claims"].append(claim_entry)
 
@@ -251,11 +258,13 @@ def scan(search_dirs: list[Path],
     # Deduplicate across stores: if the same claim (id + version) appears
     # in multiple scanned stores, keep one and report conflicts.
     # Compare the COMPLETE claim record — any field difference is a
-    # conflict, with one lifecycle exception: records differing ONLY in
-    # superseded_by are the SAME claim before/after a cross-investigation
-    # supersession materialized in one store  — the copy
-    # carrying the edge is kept, never reported as conflicting content.
-    seen_claims: dict[tuple, dict] = {}  # (id, version) -> first claim
+    # conflict, with one lifecycle exception: records differing ONLY by a
+    # COMPATIBLE lifecycle update (an edge materialized; no existing edge
+    # changed) are the SAME claim before/after that update — the copy
+    # carrying the superset of edges REPLACES the earlier copy everywhere
+    # it was already appended, never reported as conflicting content.
+    seen_claims: dict[tuple, dict] = {}   # (id, version) -> kept claim
+    seen_where: dict[tuple, list] = {}    # (id, version) -> [(entry, idx)]
     conflicts = []
     for entry in registry:
         deduped = []
@@ -263,9 +272,17 @@ def scan(search_dirs: list[Path],
             key = (c["id"], c["version"])
             if key in seen_claims:
                 prior = seen_claims[key]
-                if _supersession_only_diff(prior, c):
-                    if c.get("superseded_by") and not prior.get("superseded_by"):
-                        seen_claims[key] = c  # keep the edge-carrying copy
+                if _compatible_lifecycle_update(prior, c):
+                    if _edge_count(c) > _edge_count(prior):
+                        # Supersede the kept copy IN PLACE wherever it was
+                        # appended (review Defect A: replacing only the
+                        # dict entry left the stale record in the returned
+                        # registry when the stale store was scanned first).
+                        # The replacement claims the existing slot — the
+                        # claim stays listed ONCE, now carrying the edge.
+                        seen_claims[key] = c
+                        for owner, idx in seen_where[key]:
+                            owner["claims"][idx] = dict(c)
                     continue
                 if prior != c:
                     conflicts.append({
@@ -274,6 +291,7 @@ def scan(search_dirs: list[Path],
                 continue  # skip duplicate
             seen_claims[key] = c
             deduped.append(c)
+            seen_where[key] = [(entry, len(deduped) - 1)]
         entry["claims"] = deduped
     # Report conflicts on ALL entries BEFORE filtering, then exclude
     conflict_ids = {(cf["claim_id"], cf["version"]) for cf in conflicts}
@@ -290,19 +308,45 @@ def scan(search_dirs: list[Path],
     return registry
 
 
-def _supersession_only_diff(a: dict, b: dict) -> bool:
-    """True when exactly ONE side carries a superseded_by edge and every
-    other field is identical — the same claim before/after a lifecycle
-    edge materialized in one store . Two DIFFERENT nonempty
-    edges are COMPETING lifecycle assertions (v1->v2 vs v1->v3), never
-    this case; they must surface as conflicts, not be deduplicated away.
+# Lifecycle back-edges that retire a claim from the active set. Mirrors
+# learning-contract's Contract.LIFECYCLE_EDGES so the registry view and the
+# standalone-consumer view agree (the duplicate-capture contract).
+_LIFECYCLE_EDGES = ("superseded_by", "duplicate_of")
+
+
+def _edge_count(rec: dict) -> int:
+    return sum(1 for e in _LIFECYCLE_EDGES if rec.get(e))
+
+
+def _compatible_lifecycle_update(a: dict, b: dict) -> bool:
+    """True when one record's lifecycle edges are a proper SUPERSET of the
+    other's — same shared targets, only ADDITIONAL edges — and every other
+    field is identical: the same claim after an edge materialized in one
+    store. The superset copy replaces the sparser copy (richest wins,
+    regardless of scan order).
+
+    Monotonic rule (review Defect B): an EXISTING nonempty edge must never
+    change silently (`superseded_by: claim-2` → `claim-3` is a COMPETING
+    assertion → conflict, never deduplicated away).
+
+    Comparability rule (review round 2): INCOMPARABLE edge sets — each
+    record carrying an edge the other lacks, e.g. `superseded_by` here and
+    `duplicate_of` there — are NOT compatible. Their edge counts tie, so
+    accepting them would silently keep whichever copy was scanned first.
+    They are competing assertions and must surface as a conflict.
     """
-    a_edge = bool(a.get("superseded_by"))
-    b_edge = bool(b.get("superseded_by"))
-    if a_edge == b_edge:
-        return False  # identical records, or competing edges -> conflict
-    ka = {k: v for k, v in a.items() if k != "superseded_by"}
-    kb = {k: v for k, v in b.items() if k != "superseded_by"}
+    a_edges = {e: a.get(e) for e in _LIFECYCLE_EDGES if a.get(e)}
+    b_edges = {e: b.get(e) for e in _LIFECYCLE_EDGES if b.get(e)}
+    if a_edges == b_edges:
+        return False  # identical records (or same edges) -> plain dedup
+    if not (a_edges.items() <= b_edges.items()
+            or b_edges.items() <= a_edges.items()):
+        return False  # incomparable edge sets -> competing assertions
+    for edge, target in a_edges.items():
+        if edge in b_edges and b_edges[edge] != target:
+            return False  # existing edge changed -> competing assertion
+    ka = {k: v for k, v in a.items() if k not in _LIFECYCLE_EDGES}
+    kb = {k: v for k, v in b.items() if k not in _LIFECYCLE_EDGES}
     return ka == kb
 
 
