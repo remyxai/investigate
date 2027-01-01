@@ -207,6 +207,28 @@ own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
 ledger flags stale presentations and records supersession.
 
+## Verifying a design digest
+
+Every challenge binding cites the sha256 of the exact design version it
+reviewed. The recipe is published, not implicit:
+
+> sha256 over the UTF-8 encoding of the **ledger-stored** pre-registration
+> document, serialized as compact JSON —
+> `json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`.
+> Server-injected bookkeeping keys (`_provenance`, `_amendment_note`) are
+> **included**: they are part of the stored document the binding was computed
+> over. The on-disk authoring file is **not** the hashed object.
+
+```bash
+investigate context                     # investigation.design_digest carries it
+investigate verify-binding 4 3766e852…  # out-of-band check, exit 0/3
+```
+
+One shared canonicalization function computes every digest (submit, render,
+context, verification), stale bindings are refused at verdict submission,
+and historical digests keep verifying forever against the rows they named —
+amending a design never rots the artifacts bound to its earlier versions.
+
 ## Resource budgets
 
 An investigation can pre-register ceilings for the resources it consumes —

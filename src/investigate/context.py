@@ -8,7 +8,7 @@ from pathlib import PurePath, PurePosixPath
 from typing import Any, Optional
 
 from . import prereg as P
-from .ledger import Ledger
+from .ledger import Ledger, canonical_design_json
 
 CONTEXT_FORMAT = "investigate-context/v1"
 REF_FORMAT = "investigate-ref/v1"
@@ -58,6 +58,22 @@ def _doc(row: Optional[dict], field: str = "doc") -> Optional[dict]:
 
 def _prereg_ref(prereg: Optional[dict]) -> Optional[str]:
     return f"preregistration:{prereg['id']}" if prereg else None
+
+
+def _design_digest(prereg: Optional[dict]) -> Optional[dict]:
+    """The canonical design digest of the active pre-registration, published
+    on the context so out-of-band verification never has to guess the
+    recipe (see ledger.DESIGN_DIGEST_RECIPE)."""
+    if not prereg:
+        return None
+    import json as _json
+    doc = _json.loads(prereg["doc"])
+    return {
+        "prereg_ref": f"preregistration:{prereg['id']}",
+        "sha256": hashlib.sha256(
+            canonical_design_json(doc).encode()).hexdigest(),
+        "algorithm": "sha256(compact-json): see DESIGN_DIGEST_RECIPE",
+    }
 
 
 def select_challenge(ledger: Ledger, prereg: Optional[dict]) -> tuple:
@@ -901,6 +917,7 @@ def build_context(ledger: Ledger) -> dict:
             "schema_version": ledger.schema_version(),
             "question": clean_text(ledger.meta("question"), 2000),
             "active_preregistration": prereg_ref,
+            "design_digest": _design_digest(prereg),
             "active_challenge": challenge_ref,
             "challenge_binding": records["challenge_binding"],
             "presentation_binding": records["presentation_binding"],

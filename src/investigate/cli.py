@@ -577,6 +577,18 @@ def cmd_budget(args) -> int:
     return 0
 
 
+def cmd_verify_binding(args) -> int:
+    """Out-of-band verification of a challenge binding: is this sha256 the
+    canonical digest of preregistration:<id> as stored in the ledger?"""
+    try:
+        out = K.verify_binding(args.prereg_id, args.sha256)
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0 if out["matches"] else 3
+
+
 def cmd_gate(args) -> int:
     """Authoritative execution gate — conditions that must be resolved before
     dispatch (e.g. errata binding on a locked design).
@@ -1426,6 +1438,15 @@ def main() -> int:
                    help="required reason when amending a pre-registered "
                         "ceiling")
     s.set_defaults(func=cmd_budget)
+    s = sub.add_parser("verify-binding",
+                       help="verify a challenge binding's sha256 against "
+                            "the ledger-stored design (the canonicalization "
+                            "is published in the output)")
+    s.add_argument("prereg_id", type=int,
+                   help="pre-registration id (the <n> in preregistration:<n>)")
+    s.add_argument("sha256",
+                   help="the digest a verdict or artifact cites")
+    s.set_defaults(func=cmd_verify_binding)
     s = sub.add_parser("gate")
     s.add_argument("--add", default=None, help="new condition text")
     s.add_argument("--source", default=None, help="record this enforces (e.g. challenge:4)")
