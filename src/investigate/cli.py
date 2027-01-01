@@ -1124,6 +1124,22 @@ def cmd_close(args) -> int:
     return 0
 
 
+def cmd_brief_verify(args) -> int:
+    """Verify a brief's pinned facts against primary sources."""
+    from .brief_verify import verify_brief
+    brief = _load_json(args.brief)
+    problems, notes = verify_brief(brief)
+    for n in notes:
+        print(f"note: {n}", file=sys.stderr)
+    if problems:
+        for p in problems:
+            print(f"BRIEF MISMATCH: {p}", file=sys.stderr)
+        print(json.dumps({"verified": False, "problems": problems}))
+        return 1
+    print(json.dumps({"verified": True, "problems": []}))
+    return 0
+
+
 def cmd_observe(args) -> int:
     """Record an explicit measurement with its scope and provenance."""
     try:
@@ -1489,6 +1505,14 @@ def main() -> int:
     s.add_argument("--no-inline", action="store_true",
                    help="skip the self-contained HTML generation")
     s.set_defaults(func=cmd_share)
+
+    s = sub.add_parser("brief-verify",
+                       help="verify a brief's pinned facts against primary "
+                            "sources before freezing (arxiv id/title, repo "
+                            "pins, license, core-file import closure, "
+                            "path-aware upstream absence)")
+    s.add_argument("brief", help="brief JSON file with pinned facts")
+    s.set_defaults(func=cmd_brief_verify)
 
     s = sub.add_parser("observe",
                        help="record an explicit measurement with scope")
