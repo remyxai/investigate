@@ -129,6 +129,7 @@ def test_amendment_is_explicit_and_audited(tmp_path):
                          reason="clause-c adjudication needs isolated "
                                 "reviewers; prereg ceiling was scoped to "
                                 "the parity arc only",
+                         authorized_by="operator",
                          root=rec["root"])
     assert out["ceiling"] == 10
     assert len(out["amendments"]) == 1
@@ -185,7 +186,8 @@ def test_close_records_authorized_versus_consumed(tmp_path):
     rec = locked(tmp_path)
     K.budget_set("subagents", 6, root=rec["root"])
     K.budget_charge("subagents", 6, note="reviewers", root=rec["root"])
-    K.budget_amend("subagents", 10, reason="clause-c panel", root=rec["root"])
+    K.budget_amend("subagents", 10, reason="clause-c panel",
+                   authorized_by="operator", root=rec["root"])
     K.budget_charge("subagents", 4, note="adjudication", root=rec["root"])
     out = K.close("adopt", "evidence recorded", root=rec["root"])
     led = Ledger(Path(rec["root"]))
@@ -231,9 +233,18 @@ def test_w2_overrun_replay_refuses_then_accepts_an_explicit_amendment(tmp_path):
     # nothing was charged by the refusal
     r = cli(rec["root"], "status")
     assert json.loads(r.stdout)["resources"]["subagents"]["charged"] == 6
-    # amend, and the remaining four charges go through
+    # an un-authorized amendment records a proposal but enforces nothing:
+    # the charge still refuses
     r = cli(rec["root"], "amend", "subagents", "10",
             "--reason", "adjudication needs isolated reviewers")
+    assert r.returncode == 0, r.stderr
+    r = cli(rec["root"], "charge", "subagents", "1", "--note", "still seventh")
+    assert r.returncode == 3
+    assert "NOT authorized" in r.stderr
+    # the authorized amendment is what lets the remaining charges through
+    r = cli(rec["root"], "amend", "subagents", "10",
+            "--reason", "adjudication needs isolated reviewers",
+            "--authorized-by", "operator")
     assert r.returncode == 0, r.stderr
     for i in range(4):
         r = cli(rec["root"], "charge", "subagents", "1",
@@ -245,3 +256,58 @@ def test_w2_overrun_replay_refuses_then_accepts_an_explicit_amendment(tmp_path):
     assert row["exhausted"] is True
     assert len(row["amendments"]) == 1
     assert "isolated reviewers" in row["amendments"][0]["reason"]
+
+
+def test_amendment_without_authority_is_a_proposal_not_a_ceiling(tmp_path):
+    """A reason is intent, not authority: an amendment recorded without an
+    authorizing party must not move the enforced ceiling, and the refusal
+    it fails to avert must say a proposal is pending."""
+    rec = init(tmp_path)
+    K.budget_set("subagents", 6, root=rec["root"])
+    K.budget_charge("subagents", 6, note="reviewers", root=rec["root"])
+
+    out = K.budget_amend("subagents", 10, reason="agent wants more",
+                         root=rec["root"])
+    assert out.get("proposed") is True
+    assert out["ceiling"] == 6  # enforcement unchanged
+    assert out["proposals"] and out["proposals"][0]["ceiling"] == 10
+
+    # the charge past the OLD ceiling still refuses, and says why
+    with pytest.raises(InvestigateError) as exc:
+        K.budget_charge("subagents", 1, note="eighth", root=rec["root"])
+    msg = str(exc.value)
+    assert "would exceed the pre-registered ceiling" in msg
+    assert "NOT authorized" in msg
+    assert "--authorized-by" in msg
+    assert state(rec["root"])["charged"] == 6  # nothing mutated
+
+    # authorization makes the same amendment effective, with attribution
+    out2 = K.budget_amend("subagents", 10, reason="operator approved",
+                          authorized_by="operator", root=rec["root"])
+    assert out2["ceiling"] == 10
+    assert out2["amendments"][-1]["authorized_by"] == "operator"
+    K.budget_charge("subagents", 4, note="panel", root=rec["root"])
+    assert state(rec["root"])["charged"] == 10
+
+
+def test_close_envelope_distinguishes_proposals_from_authorized_amendments(tmp_path):
+    rec = locked(tmp_path)
+    K.budget_set("subagents", 6, root=rec["root"])
+    K.budget_charge("subagents", 6, note="reviewers", root=rec["root"])
+    K.budget_amend("subagents", 9, reason="unauthorized ask",
+                   root=rec["root"])  # proposal only
+    K.budget_amend("subagents", 8, reason="operator raised",
+                   authorized_by="operator", root=rec["root"])
+    K.budget_charge("subagents", 2, note="extra", root=rec["root"])
+    K.close("adopt", "done", root=rec["root"])
+    led = Ledger(Path(rec["root"]))
+    try:
+        close_row = next(e for e in led.entries() if e["kind"] == "close")
+        saved = json.loads(close_row["notes"])
+    finally:
+        led.close()
+    budget = saved["budget"]["subagents"]
+    assert budget["ceiling"] == 8           # the authorized value, not 9
+    assert budget["charged"] == 8
+    assert [a["ceiling"] for a in budget["amendments"]] == [8]
+    assert [p["ceiling"] for p in budget["proposals"]] == [9]
