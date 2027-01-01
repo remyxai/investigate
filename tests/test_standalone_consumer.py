@@ -66,10 +66,13 @@ def _forge_legacy_twin(tmp_path: Path) -> None:
     db.close()
 
 
-def _active_ids(consumer: Contract):
+def _active_ids(consumer):
     """One active view: the package's own policy when available, else the
     record-level fallback (same semantics) so the marker itself is always
-    asserted, independent of the installed LC version."""
+    asserted, independent of the installed LC version.
+
+    (No type annotation: Contract is undefined when learning-contract is
+    not installed, and annotations evaluate at collection time.)"""
     if hasattr(consumer, "active_claims"):
         return {c["id"] for c in consumer.active_claims()}
     return {c["id"] for c in consumer.all("knowledge_claim")
