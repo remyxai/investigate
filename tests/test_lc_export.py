@@ -212,6 +212,81 @@ class TestLCExport:
         statements = [c.get("statement") for c in store.all("knowledge_claim")]
         assert "revised finding" in statements
 
+    def test_chained_supersession_reexport_with_stale_import(self, tmp_path):
+        """A second-generation supersession (v1→v2→v3) must re-export
+        cleanly even when a copy of the PREVIOUS export is imported as an
+        include-bundle — registry auto-discovery does exactly this, because
+        the prior export's store carries a successor edge for this
+        investigation's own claims. The import stages the OLD ACTIVE copy
+        of the v2 claim; the ledger then stages the same id now
+        superseded-by-v3; the only difference is the gained superseded_by
+        edge — a lifecycle update, not a content conflict. W#3 regression:
+        the v1→v2→v3 correction chain deadlocked the export with 'two
+        different records under one id during staging' and published
+        nothing."""
+        import shutil
+        import sqlite3
+        ready_and_close(tmp_path)
+        db = sqlite3.connect(tmp_path / ".investigate" / "ledger.db")
+        rec_id = next(i for i, k in db.execute(
+            "select id, kind from entries") if k == "receipt")
+
+        def claim(text, supersedes=None):
+            cmd = ["claim", "--type", "scoped_finding",
+                   "--sources", f"receipt:{rec_id}",
+                   "--applicability", "unchanged rig",
+                   "--exclusions", "changed rig", text]
+            if supersedes is not None:
+                cmd += ["--supersedes", str(supersedes)]
+            r = run(*cmd, cwd=tmp_path)
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)["entry"]
+
+        dest = tmp_path / "lc_out"
+        c1 = claim("finding v1")
+        r1 = run("export-lc", "--dest", str(dest), "--no-auto-discover",
+                 cwd=tmp_path)
+        assert r1.returncode == 0, r1.stderr
+        c2 = claim("finding v2", supersedes=c1)
+        r2 = run("export-lc", "--dest", str(dest), "--no-auto-discover",
+                 cwd=tmp_path)
+        assert r2.returncode == 0, r2.stderr
+        # snapshot of the gen-2 destination: what the registry would
+        # auto-discover and hand back as an include-bundle on the next run
+        bundle = tmp_path / "gen2_snapshot"
+        shutil.copytree(dest, bundle)
+        c3 = claim("finding v3", supersedes=c2)
+        r3 = run("export-lc", "--dest", str(dest), "--no-auto-discover",
+                 "--include-bundle", str(bundle), cwd=tmp_path)
+        assert r3.returncode == 0, r3.stderr
+        s3 = json.loads(r3.stdout)
+        assert s3.get("status") == "ok", s3.get("conflicts")
+        assert s3.get("committed") is True
+        applied = s3.get("applied_supersessions") or []
+        store = Contract(dest)
+        by_statement = {c["statement"]: c for c in store.all("knowledge_claim")
+                        if c["statement"].startswith("finding")}
+        v2, v3 = by_statement["finding v2"], by_statement["finding v3"]
+        assert v2.get("superseded_by") == v3["id"], \
+            "the stale imported copy must not resurrect v2 as active"
+        assert not v3.get("superseded_by")
+        assert any(a.startswith(v2["id"]) and a.endswith(v3["id"])
+                   for a in applied), applied
+        # and the repaired chain is stable: an immediate re-export of the
+        # same shape changes nothing on the destination. The stage-side
+        # repair may re-fire (the frozen snapshot is stale forever), but
+        # staging is throwaway — the destination must be byte-stable and
+        # no dest-side lifecycle update may remain.
+        before = {c["id"]: c for c in store.all("knowledge_claim")}
+        r4 = run("export-lc", "--dest", str(dest), "--no-auto-discover",
+                 "--include-bundle", str(bundle), cwd=tmp_path)
+        assert r4.returncode == 0, r4.stderr
+        s4 = json.loads(r4.stdout)
+        assert s4.get("status") == "ok" and not s4.get("conflicts")
+        assert not s4.get("lifecycle_updates")
+        after = {c["id"]: c for c in Contract(dest).all("knowledge_claim")}
+        assert after == before
+
     def test_dependent_on_conflict_aborts_without_writing(self, tmp_path):
         """A conflicting record must stop the WHOLE export: a new record
         that would reference the preserved old content is never committed

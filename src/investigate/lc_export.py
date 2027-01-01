@@ -135,6 +135,7 @@ def export_to_lc(root: Path, dest: Path,
     summary = {"investigation_id": iid, "unavailable": [], "derived": []}
 
     def _add(rtype: str, **fields) -> Optional[str]:
+        nonlocal store
         rid = fields.get("id")
         existing = store.get(rtype, rid) if rid else None
         if existing is not None:
@@ -145,6 +146,25 @@ def export_to_lc(root: Path, dest: Path,
             # content is one record, not a duplicate; divergence is a
             # conflict recorded for the reconcile gate.
             if existing == {"record_type": rtype, **fields}:
+                return rid
+            # Lifecycle exception, stage-side: the imported copy predates a
+            # supersession the ledger has since recorded (a corrected claim
+            # superseding its own superseding version — the W#3 v1->v2->v3
+            # correction chain). The only difference may be the ledger-
+            # derived record GAINING a superseded_by edge; the ledger is
+            # the authoritative lifecycle state, so it replaces the staged
+            # import in the throwaway staging store. Anything else still
+            # conflicts. Symmetric with the destination-side carve-out in
+            # the reconcile block below.
+            if (rtype in ("observation", "knowledge_claim")
+                    and _supersession_only_gain(
+                        {k: v for k, v in existing.items()
+                         if k != "record_type"}, fields)):
+                _rewrite_record_file(_stage_dir, rtype,
+                                     {"record_type": rtype, **fields})
+                store = Contract(_stage_dir, create=True)
+                summary.setdefault("applied_supersessions", []).append(
+                    f"{rid} -> {fields['superseded_by']}")
                 return rid
             summary.setdefault("conflicts", []).append(
                 f"{rtype}/{rid}: two different records under one id during "
