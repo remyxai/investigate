@@ -219,3 +219,61 @@ class Test439ReceiptArgumentContracts:
                 cwd=tmp_path)
         assert r.returncode == 2
         assert "got list" in r.stderr
+
+
+class TestBriefVerify:
+    """Source-verification-before-freeze (the 5-brief-errors-in-3-batches
+    confound). Deterministic checks against mocked sources."""
+
+    def _run(self, tmp_path, facts):
+        import json as j
+        p = tmp_path / "brief.json"
+        p.write_text(j.dumps(facts))
+        return run("brief-verify", str(p), cwd=tmp_path)
+
+    def test_closure_flags_undeclared_core_import(self, tmp_path):
+        """The exact batch-4 failure: brief declares 3 core files, the
+        main file imports 2 more that exist in the reference."""
+        from investigate.brief_verify import verify_core_files
+        # simulate: main imports layers.Embed, repo has layers/Embed.py,
+        # declared core lacks it
+        import unittest.mock as mock
+        with mock.patch("investigate.brief_verify._raw") as raw, \
+             mock.patch("investigate.brief_verify._gh") as gh:
+            raw.return_value = "from layers.Embed import DataEmbedding\n"
+            gh.return_value = {"tree": [
+                {"path": "models/M.py"}, {"path": "layers/Embed.py"},
+                {"path": "layers/Declared.py"}]}
+            problems = verify_core_files("o/r", "abc", ["models/M.py",
+                                                        "layers/Declared.py"])
+        assert any("Embed" in p and "NOT in the declared" in p
+                   for p in problems), problems
+
+    def test_missing_core_file_flagged(self, tmp_path):
+        from investigate.brief_verify import verify_core_files
+        import unittest.mock as mock
+        with mock.patch("investigate.brief_verify._gh") as gh:
+            gh.return_value = {"tree": [{"path": "models/M.py"}]}
+            problems = verify_core_files("o/r", "abc", ["models/M.py",
+                                                        "gone/B.py"])
+        assert any("not found" in p for p in problems), problems
+
+    def test_clean_core_passes(self, tmp_path):
+        from investigate.brief_verify import verify_core_files
+        import unittest.mock as mock
+        with mock.patch("investigate.brief_verify._raw") as raw, \
+             mock.patch("investigate.brief_verify._gh") as gh:
+            raw.return_value = "import torch\nfrom layers.L import f\n"
+            gh.return_value = {"tree": [{"path": "models/M.py"},
+                                        {"path": "layers/L.py"}]}
+            problems = verify_core_files("o/r", "abc",
+                                         ["models/M.py", "layers/L.py"])
+        assert problems == [], problems
+
+    def test_license_mismatch_flagged(self, tmp_path):
+        from investigate.brief_verify import verify_license
+        import unittest.mock as mock
+        with mock.patch("investigate.brief_verify._gh") as gh:
+            gh.return_value = {"license": {"spdx_id": "MIT"}}
+            problems = verify_license("o/r", "abc", "Apache-2.0")
+        assert problems and "claims Apache-2.0, repo says MIT" in problems[0]
