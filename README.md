@@ -226,7 +226,12 @@ that merely exist. Citing a voided or superseded record refuses; the
 cited set participates in close identity (a different citation is a
 different close, not an idempotent retry); and a confirmed/refuted
 outcome that cites nothing carries an explicit warning that the label
-asserts a finding nothing recorded.
+asserts a finding nothing recorded. Citation names records — it does not
+establish that they satisfy the registered evidentiary requirements, so
+each citation travels with the cited record's design binding (for an
+observation, resolved through the execution that produced it), validity
+conditions and applicability, with explicit nulls where a record
+legitimately lacks a field: a visible gap, not a silent blank.
 
 ## Verifying a design digest
 

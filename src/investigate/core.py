@@ -871,7 +871,7 @@ def revise_apply(outcome: str, presentation, revision_sha: str,
                       "evidence_refs": admissible,
                       "evidence_accounting": {
                           k: ev_view[k] for k in
-                          ("cited", "cited_kinds", "active_counts")}}
+                          ("cited", "cited_kinds", "cited_detail", "active_counts")}}
         if rationale:
             close_data["rationale"] = rationale
         if limitations:
@@ -904,6 +904,60 @@ def revise_apply(outcome: str, presentation, revision_sha: str,
                 "evidence_bound": sorted(binding)}
     finally:
         led.close()
+
+
+def _cited_record_detail(led: Ledger, ref: str) -> dict:
+    """Per-cited-record binding/validity/applicability metadata.
+
+    Citation establishes WHICH records a conclusion relies on — not that
+    those records satisfy the registered evidentiary requirements. This
+    view makes the requirements inspectable at the close itself: design
+    binding, validity conditions, and applicability travel WITH the
+    citation. A field the record does not carry is rendered as an
+    explicit null (a visible gap), never silently omitted — an F0
+    analytical observation legitimately has no design binding, and the
+    reviewer must be able to see that rather than infer it from absence.
+    Observation design binding resolves through the execution that
+    produced the measurement (intervention_ref -> governing_design),
+    the same chain the grounding rules use."""
+    kind, _, num = ref.rpartition(":")
+    entry = led.entry_get(int(num)) if num.isdigit() else None
+    try:
+        meta = json.loads(entry["notes"]) if entry and entry["notes"] else {}
+    except json.JSONDecodeError:
+        meta = {}
+    detail = {"ref": ref, "kind": kind}
+    if kind == "observation":
+        detail["applicability_conditions"] = meta.get("conditions")
+        detail["established_scope"] = meta.get("established_scope")
+        detail["instrument"] = meta.get("instrument")
+        detail["provenance"] = meta.get("provenance")
+        iv = meta.get("intervention_ref")
+        detail["intervention_ref"] = iv
+        binding = None
+        if isinstance(iv, str) and ":" in iv:
+            _, _, inum = iv.rpartition(":")
+            if inum.isdigit():
+                parent = led.entry_get(int(inum))
+                if parent is not None:
+                    try:
+                        pmeta = json.loads(parent["notes"] or "{}")
+                    except json.JSONDecodeError:
+                        pmeta = {}
+                    binding = pmeta.get("governing_design")
+        detail["design_binding"] = binding
+    elif kind == "receipt":
+        detail["design_binding"] = meta.get("governing_design")
+        detail["validity_conditions"] = meta.get("validity_conditions")
+        detail["revalidation_guidance"] = meta.get("revalidation_guidance")
+        detail["ladder_rung"] = meta.get("ladder_rung")
+        detail["execution_ref"] = meta.get("execution_ref")
+        detail["claims"] = meta.get("claims")
+    else:  # evidence
+        detail["file"] = meta.get("file")
+        detail["sha"] = meta.get("sha")
+        detail["phase"] = meta.get("phase")
+    return detail
 
 
 def _close_evidence_view(led: Ledger, cited: Optional[list]) -> dict:
@@ -969,6 +1023,7 @@ def _close_evidence_view(led: Ledger, cited: Optional[list]) -> dict:
         cited_valid.append(ref)
     return {
         "cited": cited_valid,
+        "cited_detail": [_cited_record_detail(led, r) for r in cited_valid],
         "cited_kinds": {
             "observations": sum(1 for r in cited_valid
                                 if r.startswith("observation:")),
@@ -1122,7 +1177,7 @@ def close(outcome: str, rationale: Optional[str] = None,
                       "evidence_refs": admissible,
                       "evidence_accounting": {
                           k: ev_view[k] for k in
-                          ("cited", "cited_kinds", "active_counts")}}
+                          ("cited", "cited_kinds", "cited_detail", "active_counts")}}
         if ev_view["cited"]:
             close_data["cited_evidence"] = sorted(ev_view["cited"])
         if evidence_warning:
