@@ -869,10 +869,12 @@ def close(outcome: str, rationale: Optional[str] = None,
     """Close under a pre-committed stopping-rule outcome.
 
     Authority rules: the design must be locked and its baseline
-    challenge upheld (an unlocked design cannot close); a second close
-    refuses (corrections go through revise); the legacy ``decision``
-    argument, when supplied, must equal the pre-committed decision of the
-    matched row. The close records its evidence basis — confirmed/refuted
+    challenge upheld (an unlocked design cannot close); once closed, an
+    identical retry is idempotent (original identity returned, nothing
+    mutated) and a different conclusion REFUSES (corrections go through
+    the explicit revise workflow — a conclusion is not silently
+    replaceable); the legacy ``decision`` argument, when supplied, must
+    equal the pre-committed decision of the matched row. The close records its evidence basis — confirmed/refuted
     labels with zero admissible evidence refuse, because a label alone does
     not establish truth. An immutable outcome episode joins the
     close to the init-time prediction by investigation id.
@@ -909,10 +911,41 @@ def close(outcome: str, rationale: Optional[str] = None,
         if other_block:
             raise InvestigateError("refused: " + other_block, 3)
         active_close = records["close"]
-        # A second registered-label close is the human correction path: it
-        # SUPERSEDES the prior close (stable ref retained, history kept),
-        # never overwrites it. Evidence-bound corrections with a re-authored
-        # presentation go through revise apply instead.
+        if active_close:
+            prior = records["close_doc"] or {}
+            # A conclusion is not silently replaceable (REMYX-424). An
+            # IDENTICAL retry is idempotent — it returns the original close
+            # identity and mutates nothing. A DIFFERENT conclusion is a
+            # correction and must go through the explicit revise workflow
+            # (original preserved, new version, presentation re-authored);
+            # re-closing cannot shortcut it. New evidence arriving after a
+            # close likewise belongs to a revision, not a re-close.
+            identical = (
+                (prior.get("outcome") or "").lower() == outcome.lower()
+                and (prior.get("rationale") or "") == (rationale or "")
+                and (prior.get("limitations") or "") == (limitations or "")
+                and decision in (None, prior.get("decision")))
+            if identical:
+                return {"record_type": "closed", "id": active_close["id"],
+                        "investigation_id": iid,
+                        "outcome": prior.get("outcome"),
+                        "normalized_disposition": E.normalize_outcome(
+                            prior.get("outcome", ""))[0],
+                        "supersedes_close": prior.get("supersedes_close"),
+                        "pre_committed_decision": prior.get("decision"),
+                        "evidence_basis": prior.get("evidence_basis"),
+                        "evidence_warning": prior.get("evidence_warning"),
+                        "rationale": (prior.get("rationale") or "")[:80],
+                        "limitations": (prior.get("limitations") or "")[:80],
+                        "idempotent_retry": True}
+            raise InvestigateError(
+                f"refused: this investigation is already closed "
+                f"(close:{active_close['id']}, outcome "
+                f"'{prior.get('outcome')}'). An identical retry is "
+                "idempotent, but a different conclusion is a correction — "
+                "use the revise workflow so the original close, its "
+                "evidence and its timestamps are preserved and the "
+                "replacement is an explicit, auditable version", 3)
         admissible = _active_admissible_evidence(led)
         disposition, _rule = E.normalize_outcome(outcome)
         evidence_basis = (f"{len(admissible)} active admissible evidence "
@@ -932,8 +965,6 @@ def close(outcome: str, rationale: Optional[str] = None,
                       "investigation_id": iid,
                       "evidence_basis": evidence_basis,
                       "evidence_refs": admissible}
-        if active_close:
-            close_data["supersedes_close"] = f"close:{active_close['id']}"
         if evidence_warning:
             close_data["evidence_warning"] = evidence_warning
         if rationale:
@@ -950,8 +981,7 @@ def close(outcome: str, rationale: Optional[str] = None,
         close_data["capture_audit"] = audit
         close_id = led.close_add(close_data)
         outcome_doc = E.make_outcome_episode(
-            iid, close_id, close_data, pr, admissible,
-            supersedes=(f"close:{active_close['id']}" if active_close else None))
+            iid, close_id, close_data, pr, admissible, supersedes=None)
         led.episode_add("outcome", iid, outcome_doc)
         _finish_event(led.root, "close", started, f"close:{close_id}",
                       "ok", actor)
@@ -959,8 +989,7 @@ def close(outcome: str, rationale: Optional[str] = None,
                 "investigation_id": iid,
                 "outcome": outcome,
                 "normalized_disposition": disposition,
-                "supersedes_close": (f"close:{active_close['id']}"
-                                     if active_close else None),
+                "supersedes_close": None,
                 "pre_committed_decision": match.get("decision"),
                 "evidence_basis": evidence_basis,
                 "evidence_warning": evidence_warning,
