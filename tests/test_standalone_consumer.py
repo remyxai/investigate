@@ -330,3 +330,64 @@ def test_compatible_update_rejects_changed_edge_target():
     assert compat(prior, dict(base, superseded_by="claim-2",
                               duplicate_of="claim-4"))
     assert compat(base, dict(base, duplicate_of="claim-9"))
+
+
+def _rewrite_edge(store: Path, claim_id: str, new_edges: dict) -> None:
+    """Rewrite one claim record's lifecycle edges in an exported store."""
+    import json as _json
+    f = store / "knowledge_claims.jsonl"
+    lines = []
+    for line in f.read_text().splitlines():
+        rec = _json.loads(line)
+        if rec.get("id") == claim_id:
+            for e in ("superseded_by", "duplicate_of"):
+                rec.pop(e, None)
+            rec.update(new_edges)
+        lines.append(_json.dumps(rec))
+    f.write_text("\n".join(lines) + "\n")
+
+
+def test_compatible_update_rejects_incomparable_edge_sets(tmp_path):
+    """Review round 2: two physically separate stores holding the same
+    claim with INCOMPARABLE lifecycle edges (one superseded_by, the other
+    duplicate_of) are competing assertions — never silently resolved by
+    scan order. Both scan orders must surface the conflict and exclude the
+    claim from automatic selection."""
+    from investigate.registry import scan
+    src = _receipt_ref(tmp_path)
+    _claim(tmp_path, "incomparable edges finding", src)
+    _forge_legacy_twin(tmp_path)
+    assert run("reconcile-claims", cwd=tmp_path).returncode == 0
+    dest = tmp_path / "lc"
+    assert run("export-lc", "--dest", str(dest), "--no-auto-discover",
+               cwd=tmp_path).returncode == 0
+
+    import json as _json
+    marked = next(_json.loads(l) for l in
+                  (dest / "knowledge_claims.jsonl").read_text().splitlines()
+                  if _json.loads(l).get("duplicate_of"))
+    mid = marked["id"]
+
+    # Store A: the same claim, but retired by supersession instead.
+    st_a = tmp_path / "store_superseded"
+    shutil.copytree(dest, st_a)
+    _rewrite_edge(st_a, mid, {"superseded_by": "lc_kc_elsewhere_1"})
+    # Store B: the reconciled export (retired by duplicate_of).
+    st_b = tmp_path / "store_duplicate"
+    shutil.copytree(dest, st_b)
+
+    results = []
+    for order in ([st_a, st_b], [st_b, st_a]):
+        reg = scan(list(order))
+        claims = [c for inv in reg for c in inv.get("claims", [])
+                  if c.get("id") == mid]
+        conflicts = [cf for inv in reg for cf in inv.get("conflicts", [])
+                     if cf.get("claim_id") == mid]
+        results.append((claims, conflicts))
+
+    for claims, conflicts in results:
+        assert claims == [], \
+            f"incomparable-edge claim must be excluded from selection, got {claims}"
+        assert conflicts, \
+            "the competing assertion must surface as a conflict"
+    assert results[0] == results[1], "scan order must not change the outcome"

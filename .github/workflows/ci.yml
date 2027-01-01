@@ -17,16 +17,26 @@ jobs:
         with:
           fetch-depth: 0
       - name: No internal tracker references in added lines
+        # Reports the LOCATION of each violation only — the offending line
+        # itself is never echoed into public CI logs (that would re-publish
+        # the content the check exists to keep out).
         run: |
           BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
           if ! git rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
             echo "no comparable base ref; skipping"; exit 0
           fi
-          ADDED=$(git diff "$BASE" "$GITHUB_SHA" | grep -E '^\+' | grep -vE '^\+\+\+' || true)
-          LEAKS=$(printf '%s\n' "$ADDED" | grep -nE 'REMYX-[0-9]+|W#[0-9]+' || true)
-          if [ -n "$LEAKS" ]; then
-            echo "::error::internal tracker references in added lines:"
-            printf '%s\n' "$LEAKS"
+          VIOLATIONS=$(git diff --unified=0 "$BASE" "$GITHUB_SHA" | awk '
+            /^diff --git /  { file = "" }
+            /^\+\+\+ b\//    { file = substr($0, 7) }
+            /^@@ /          { match($0, /\+[0-9]+/); line = substr($0, RSTART + 1, RLENGTH - 1) + 0 }
+            file != "" && /^\+/ && !/^\+\+\+/ {
+              if ($0 ~ /REMYX-[0-9]+|W#[0-9]+/) print file ":" line
+              line++
+            }
+          ')
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::internal tracker references in added lines (locations only):"
+            printf '%s\n' "$VIOLATIONS"
             exit 1
           fi
           echo "clean: no internal tracker references added"
@@ -138,7 +148,10 @@ jobs:
         # actual new version — a skip there fails the job. Release legs
         # tolerate exactly one skip reason (the paired capability is not
         # in those wheels yet).
-        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3", "git:fix/duplicate-of-interop"]
+        # The git: leg is pinned to the EXACT COMMIT of the paired branch (not the
+        # branch name, whose deletion would break this leg). Swap to the released
+        # learning-contract version once the paired PR ships a wheel.
+        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3", "git:c774eabecc54b5094836696d8292acc03f71d8af"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
