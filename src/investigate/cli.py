@@ -567,7 +567,8 @@ def cmd_budget(args) -> int:
                                     note=args.note or "")
         elif args.action == "amend":
             out = K.budget_amend(args.resource, args.value,
-                                 reason=args.reason or "", note=args.note or "")
+                                 reason=args.reason or "", note=args.note or "",
+                                 authorized_by=args.authorized_by)
         else:  # charge
             out = K.budget_charge(args.resource, args.value, note=args.note or "")
     except InvestigateError as e:
@@ -1425,6 +1426,12 @@ def main() -> int:
     s.add_argument("--reason",
                    help="required reason when amending a pre-registered "
                         "ceiling")
+    s.add_argument("--authorized-by", default=None, dest="authorized_by",
+                   help="who authorizes the ceiling increase (human or "
+                        "controlling orchestrator). WITHOUT this flag the "
+                        "amendment is recorded as a PROPOSAL that does not "
+                        "change the enforced ceiling — a reason is intent, "
+                        "not authority")
     s.set_defaults(func=cmd_budget)
     s = sub.add_parser("gate")
     s.add_argument("--add", default=None, help="new condition text")

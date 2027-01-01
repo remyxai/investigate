@@ -1138,16 +1138,26 @@ def budget_state(led: Ledger) -> dict:
         row = state.setdefault(resource, {
             "resource": resource, "ceiling": None, "ceiling_entry": None,
             "estimate": None, "charged": 0.0, "charges": 0,
-            "amendments": []})
+            "amendments": [], "proposals": []})
         value = float(e["value"] or 0)
         if e["kind"] == "budget_ceiling":
             row["ceiling"] = value
             row["ceiling_entry"] = e["id"]
         elif e["kind"] == "budget_amendment":
+            if meta.get("proposed") and not meta.get("authorized_by"):
+                # A recorded PROPOSAL: the ceiling does not move. Supplying
+                # an amendment reason records intent; it is not authority.
+                row["proposals"].append({
+                    "entry": e["id"], "ceiling": value,
+                    "reason": meta.get("reason", ""),
+                    "at": e["created_at"]})
+                continue
             row["ceiling"] = value
-            row["amendments"].append({"entry": e["id"], "ceiling": value,
-                                      "reason": meta.get("reason", ""),
-                                      "at": e["created_at"]})
+            row["amendments"].append({
+                "entry": e["id"], "ceiling": value,
+                "reason": meta.get("reason", ""),
+                "authorized_by": meta.get("authorized_by", ""),
+                "at": e["created_at"]})
         elif e["kind"] == "budget_estimate":
             row["estimate"] = value
         else:  # budget_charge — history is immutable, never reset
@@ -1224,10 +1234,25 @@ def budget_estimate(resource: str, value: float, note: str = "",
 
 
 def budget_amend(resource: str, ceiling: float, reason: str,
-                 note: str = "", root=None, actor: Optional[str] = None) -> dict:
-    """Explicitly amend a pre-registered ceiling. The reason is required —
-    the same discipline as amending a locked design — and the amendment is
-    appended, never overwriting the ceiling it replaces."""
+                 note: str = "", root=None, actor: Optional[str] = None,
+                 authorized_by: Optional[str] = None) -> dict:
+    """Amend a pre-registered ceiling — as a PROPOSAL or, with explicit
+    authorization, as an effective amendment.
+
+    Supplying a reason records intent; it is not authority. Without
+    ``authorized_by`` the amendment is recorded as a pending proposal:
+    the enforced ceiling does not move, charges keep refusing against the
+    pre-registered ceiling, and the proposal is visible in status and in
+    the close's budget envelope. An agent cannot grant itself a larger
+    budget merely by writing a reason. ``authorized_by`` names the human
+    or controlling orchestrator taking responsibility for the increase;
+    it is an attestation recorded in the ledger, not a credential check —
+    the trust boundary is operational (single controlling orchestrator),
+    stated as a limitation.
+
+    The reason is required either way — the same discipline as amending
+    a locked design — and the amendment is appended, never overwriting
+    the ceiling it replaces."""
     _budget_resource_ok(resource)
     if not reason or not reason.strip():
         raise InvestigateError(
@@ -1252,13 +1277,22 @@ def budget_amend(resource: str, ceiling: float, reason: str,
                 f"refused: {resource} has {_fmt_amount(row['charged'])} "
                 f"charged; amending the ceiling to {_fmt_amount(ceiling)} is "
                 "below recorded history and history cannot be un-spent", 3)
+        meta = {"resource": resource, "reason": reason, "note": note or ""}
+        if not (authorized_by and authorized_by.strip()):
+            meta["proposed"] = True
+        else:
+            meta["authorized_by"] = authorized_by.strip()
         entry_id = led.entry_add("budget_amendment", float(ceiling),
-                                 notes=json.dumps(
-                                     {"resource": resource, "reason": reason,
-                                      "note": note or ""}))
+                                 notes=json.dumps(meta))
         state = budget_state(led)[resource]
-        return {"record_type": "budget_amendment", "id": entry_id,
-                "resource": resource, "reason": reason, **state}
+        out = {"record_type": "budget_amendment", "id": entry_id,
+               "resource": resource, "reason": reason, **state}
+        if meta.get("proposed"):
+            out["proposed"] = True
+            out["note_effective_ceiling"] = state["ceiling"]
+        else:
+            out["authorized_by"] = meta["authorized_by"]
+        return out
     finally:
         led.close()
 
@@ -1282,6 +1316,14 @@ def budget_charge(resource: str, amount: float, note: str,
         if row and row["ceiling"] is not None:
             projected = round(row["charged"] + amount, 10)
             if projected > row["ceiling"] + 1e-9:
+                proposal_note = ""
+                if row.get("proposals"):
+                    highest = max(p["ceiling"] for p in row["proposals"])
+                    proposal_note = (
+                        f" (a proposed amendment to {_fmt_amount(highest)} is "
+                        "recorded but NOT authorized — a reason is intent, "
+                        "not authority; enforcing the pre-registered "
+                        "ceiling)")
                 raise InvestigateError(
                     f"refused: charging {_fmt_amount(amount)} to {resource} "
                     f"would exceed the pre-registered ceiling "
@@ -1290,7 +1332,8 @@ def budget_charge(resource: str, amount: float, note: str,
                     "A ceiling is either enforced or amended BEFORE it is "
                     f"exceeded: investigate budget amend {resource} "
                     f"{_fmt_amount(max(projected, row['ceiling']))} "
-                    "--reason ...", 3)
+                    f"--reason ... --authorized-by <human-or-orchestrator>"
+                    f"{proposal_note}", 3)
         entry_id = led.entry_add("budget_charge", float(amount),
                                  notes=json.dumps(
                                      {"resource": resource, "note": note}))
