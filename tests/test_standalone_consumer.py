@@ -394,7 +394,10 @@ def test_compatible_update_rejects_incomparable_edge_sets(tmp_path):
     assert results[0] == results[1], "scan order must not change the outcome"
 
 
-@pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
+@pytest.mark.skipif(
+    not HAS_ACTIVE,
+    reason="paired learning-contract release with the duplicate lifecycle "
+           "(active_claims) not installed")
 def test_producer_consumer_identity_parity(tmp_path):
     """Producer-consumer identity agreement (review round 3): investigate's
     claim_capture_identity decides what becomes a duplicate; LC's portable
