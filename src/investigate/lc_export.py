@@ -63,18 +63,30 @@ def _design_at_time(led, design_ev_ids: dict, timestamp: str,
     return design_ev_ids[best[0]]
 
 
+_LIFECYCLE_EDGES = ("superseded_by", "duplicate_of")
+
+
 def _supersession_only_gain(existing: dict, staged: dict) -> bool:
     """lifecycle exception: the only difference is the staged record
     GAINING a superseded_by edge over a destination record that carries
     none — an observation correction or a cross-investigation supersession
     materializing over a record the destination already holds. An existing
     record that already carries a DIFFERENT edge is a competing lifecycle
-    assertion, never this case, and must conflict."""
-    if existing.get("superseded_by") or not staged.get("superseded_by"):
-        return False
-    a = {k: v for k, v in existing.items() if k != "superseded_by"}
-    b = {k: v for k, v in staged.items() if k != "superseded_by"}
-    return a == b
+    assertion, never this case, and must conflict.
+
+    REMYX-442: the same exception covers duplicate_of — a reconciled
+    duplicate capture gaining its marker over a destination copy exported
+    before reconciliation. Identical semantics: audit history preserved,
+    the marker is the only change, active-knowledge consumers filter."""
+    for edge in _LIFECYCLE_EDGES:
+        if staged.get(edge) and not existing.get(edge):
+            others = [e for e in _LIFECYCLE_EDGES if e != edge]
+            if any(existing.get(o) or staged.get(o) for o in others):
+                return False
+            a = {k: v for k, v in existing.items() if k != edge}
+            b = {k: v for k, v in staged.items() if k != edge}
+            return a == b
+    return False
 
 
 def _rewrite_record_file(directory: Path, rtype: str, updated: dict) -> None:
@@ -736,6 +748,8 @@ def export_to_lc(root: Path, dest: Path,
                   **({"authority_ref": meta["authority_ref"]} if meta.get("authority_ref") else {}),
                   **({"established_scope": meta["established_scope"]} if meta.get("established_scope") else {}),
                   **({"claim_scope": meta["claim_scope"]} if meta.get("claim_scope") else {}),
+                  **({"duplicate_of": claim_id_map.get(meta["duplicate_of"])}
+                     if meta.get("duplicate_of") else {}),
                   # local supersedes resolves to this export's claim id;
                   # external supersedes is the stable LC identity verbatim
                   # (resolved by include-bundles; unresolved targets are
@@ -826,7 +840,10 @@ def export_to_lc(root: Path, dest: Path,
         summary["unavailable"].append("outcome (investigation not closed)")
     # Report what's genuinely unavailable vs captured
     obs_count = sum(1 for e in led.entries() if e["kind"] == "observation")
-    claim_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_claim")
+    claim_count = sum(
+        1 for e in led.entries()
+        if e["kind"] == "knowledge_claim"
+        and not (_doc(e) or {}).get("duplicate_of"))
     app_count = sum(1 for e in led.entries() if e["kind"] == "knowledge_application")
     if obs_count == 0:
         summary["unavailable"].append("observation (none captured — use 'investigate observe')")
@@ -912,9 +929,10 @@ def export_to_lc(root: Path, dest: Path,
                 # destination only after the gate below passes
                 for rtype, rec in lifecycle_updates:
                     existing = _dest_store.get(rtype, rec["id"])
+                    edge = next(e for e in _LIFECYCLE_EDGES if rec.get(e))
                     _rewrite_record_file(
                         prospective_dir, rtype,
-                        {**existing, "superseded_by": rec["superseded_by"]})
+                        {**existing, edge: rec[edge]})
             prospective = Contract(prospective_dir)
         else:
             prospective = store  # fresh destination == staged store
@@ -943,9 +961,10 @@ def export_to_lc(root: Path, dest: Path,
         if lifecycle_updates:
             for rtype, rec in lifecycle_updates:
                 existing = _dest_store.get(rtype, rec["id"])
+                edge = next(e for e in _LIFECYCLE_EDGES if rec.get(e))
                 _rewrite_record_file(
                     dest, rtype,
-                    {**existing, "superseded_by": rec["superseded_by"]})
+                    {**existing, edge: rec[edge]})
             # the destination files changed under the store handle
             _dest_store = Contract(dest, create=True)
         for rtype in _LC_RECORD_TYPES:

@@ -29,6 +29,14 @@ REPO = Path(__file__).resolve().parent.parent
 
 # capability -> [(relative path, regex that must match), ...]
 CAPABILITIES = {
+    "claim-capture idempotency (deterministic identity, duplicates cannot inflate active knowledge)": [
+        ("src/investigate/core.py", r"def claim_capture_identity"),
+        ("src/investigate/core.py", r"duplicate_returned"),
+        ("src/investigate/core.py", r"def reconcile_claim_duplicates"),
+        ("src/investigate/cli.py", r'"reconcile-claims"'),
+        ("tests/test_claim_idempotency.py",
+         r"test_identical_retry_returns_original_with_duplicate_of"),
+    ],
     "re-close integrity (idempotent retry / refuse correction)": [
         ("src/investigate/core.py", r"idempotent_retry"),
         ("src/investigate/core.py", r"already closed"),

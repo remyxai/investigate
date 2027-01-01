@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS events(
   ended_at TEXT NOT NULL, wall_seconds REAL, status TEXT NOT NULL,
   actor TEXT);
 CREATE INDEX IF NOT EXISTS events_phase_idx ON events(phase);
+CREATE TABLE IF NOT EXISTS claim_identity(
+  capture_identity TEXT PRIMARY KEY,
+  entry_id INTEGER NOT NULL);
 """
 
 ROOT_DIRNAME = ".investigate"

@@ -1206,6 +1206,19 @@ def cmd_claim(args) -> int:
     return 0
 
 
+def cmd_reconcile_claims(args) -> int:
+    """Reconcile duplicate claim captures: first capture keeps the
+    identity, later identical captures are marked duplicate_of it —
+    preserved as audit evidence, excluded from active knowledge."""
+    try:
+        out = K.reconcile_claim_duplicates()
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
 def cmd_apply(args) -> int:
     """Record which prior finding influenced a decision.
 
@@ -1599,6 +1612,10 @@ def main() -> int:
                         "stable LC claim id (lc_kc_...) from another "
                         "investigation")
     s.set_defaults(func=cmd_claim)
+
+    s = sub.add_parser("reconcile-claims",
+                       help="reconcile duplicate claim captures (REMYX-442)")
+    s.set_defaults(func=cmd_reconcile_claims)
 
     s = sub.add_parser("apply",
                        help="record which prior finding influenced a decision")
