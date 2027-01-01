@@ -413,7 +413,8 @@ def test_full_lifecycle_episodes_join_by_id(tmp_path):
     assert out_doc["registered_label"] == "adopt"
     assert out_doc["normalized_disposition"] == "confirmed"
     assert out_doc["normalizer"]["version"] == E.OUTCOME_NORMALIZER_VERSION
-    assert out_doc["evidence_basis"].startswith("1 active admissible")
+    assert "1 admissible evidence file(s)" in out_doc["evidence_basis"]
+    assert out_doc["evidence_basis"].startswith("0 cited records")
     assert out_doc["evidence_refs"][0]["sha"]
     assert out_doc["human_decision_authority"] is True
     # spend recorded only if entries exist (never a fake zero)

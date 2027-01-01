@@ -1,0 +1,169 @@
+"""Close evidence accounting across record kinds (the W#3 gap).
+
+A measurement-shaped investigation records evidence as observations and
+receipts; a close that counted only ingested evidence files reported
+"none" over a ledger full of grounded measurements (W#3's close:24).
+These tests pin the corrected contract: active observations and receipts
+are counted; citations via evidence_refs distinguish what the conclusion
+RESTS ON from what merely exists; inactive citations refuse; citing
+removes the nothing-recorded warning for evidence-requiring dispositions.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from investigate import core as K
+from investigate.core import InvestigateError
+
+
+def DESIGN(question="Does caching cut p95 latency?"):
+    return {
+        "question": question,
+        "alternatives": [
+            {"name": "candidate", "description": "response cache"},
+            {"name": "baseline", "description": "no cache"},
+        ],
+        "adversarial_baseline": {
+            "name": "no cache",
+            "description": "current serving path",
+            "why_strongest": "simplest known-good configuration",
+            "rejected_candidates": [
+                {"name": "client cache", "why_rejected": "two layers at once"},
+            ],
+        },
+        "critical_unknowns": ["p95 delta under production read mix"],
+        "experiment_ladder": [
+            {"fidelity": 0, "description": "read p95 from dashboards",
+             "est_cost": "0"},
+            {"fidelity": 1, "description": "load-test candidate vs baseline",
+             "est_cost": "20"},
+        ],
+        "budget": {"max_acquisition_minutes": 30, "max_wall_hours": 2},
+        "stopping_rule": {"outcomes": [
+            {"label": "adopt", "decision": "enable cache",
+             "condition": "p95 -20%"},
+            {"label": "reject", "decision": "keep no cache",
+             "condition": "no delta"},
+            {"label": "inconclusive", "decision": "re-scope",
+             "condition": "mixed"},
+        ]},
+    }
+
+
+def _locked(tmp_path):
+    rec = K.init_investigation(tmp_path, DESIGN()["question"], actor="t")
+    K.decide_submit(DESIGN(rec["question"]), actor="t", root=rec["root"])
+    rendered = K.challenge_render_prompt(root=rec["root"])
+    K.challenge_submit({"_review_binding": rendered["review_binding"],
+                        "verdict": "upheld", "reasoning": "ok"},
+                       actor="t", root=rec["root"])
+    K.decide_lock(root=rec["root"], actor="t")
+    return rec
+
+
+def _observe(root, value, prop="p95_delta_ms"):
+    ex = K.record_external_execution(["python3", "bench.py"], actor="t",
+                                     exit_code=0, root=root, rung=1)
+    return K.record_observation(
+        prop, value, "two-arm load test, n=1000", "locust+prometheus",
+        provenance="tool_attested", root=root,
+        intervention_ref=f"external_execution:{ex['entry']}")
+
+
+def test_measurement_shaped_close_counts_observations_and_receipts(tmp_path):
+    """The W#3 shape: no evidence FILES, several grounded observations and
+    receipts — the basis must not read 'none', and must not collapse the
+    distinction between cited and merely-present records."""
+    rec = _locked(tmp_path)
+    obs = _observe(rec["root"], 42.0)
+    out = K.close("adopt", "measured", root=rec["root"])
+    assert out["evidence_basis"] != "none"
+    assert "1 active observation(s)" in out["evidence_basis"]
+    assert out["evidence_basis"].startswith("0 cited records")
+    # existence alone did not silence the nothing-recorded warning for a
+    # confirmed disposition — only citation does
+    assert out["evidence_warning"]
+
+    # citing the observation is the explicit act of resting on it
+    (tmp_path / "second").mkdir(parents=True, exist_ok=True)
+    rec2 = _locked(tmp_path / "second")
+    obs2 = _observe(rec2["root"], 42.0)
+    out2 = K.close("adopt", "measured", root=rec2["root"],
+                   evidence_refs=[f"observation:{obs2['entry']}"])
+    assert out2["evidence_basis"].startswith("1 cited observation(s)")
+    assert out2["evidence_warning"] is None
+    saved = json.loads(_close_row(rec2["root"])["notes"])
+    assert saved["cited_evidence"] == [f"observation:{obs2['entry']}"]
+    assert saved["evidence_accounting"]["active_counts"]["observations"] == 1
+
+
+def test_receipts_count_and_can_be_cited(tmp_path):
+    rec = _locked(tmp_path)
+    _observe(rec["root"], 7.5)
+    # a receipt over a small evidence file, recorded as a ledger row the
+    # way the CLI does it
+    ev = Path(rec["root"]).parent / "measurement.json"
+    ev.write_text(json.dumps({"p95_delta_ms": 7.5, "n": 1000}))
+    from investigate.receipts import emit_receipt
+    from investigate.ledger import Ledger
+    out_path = emit_receipt(ev, ["measurement grounded"],
+                            scope={"n": 1000}, rung=1,
+                            execution_ref="external_execution:1")
+    led = Ledger(Path(rec["root"]))
+    try:
+        eid = led.entry_add("receipt", 0.0, notes=json.dumps(
+            {"path": str(out_path), "claims": ["measurement grounded"],
+             "scope": {"n": 1000}, "rung": 1}))
+    finally:
+        led.close()
+    out = K.close("inconclusive", "mixed", root=rec["root"],
+                  evidence_refs=[f"receipt:{eid}"])
+    assert "1 cited receipt(s)" in out["evidence_basis"]
+    assert out["evidence_warning"] is None
+
+
+def test_citing_inactive_or_nonexistent_records_refuses(tmp_path):
+    rec = _locked(tmp_path)
+    obs = _observe(rec["root"], 1.0)
+    K.void_observation(obs["entry"], "instrument miscalibrated",
+                       root=rec["root"])
+    with pytest.raises(InvestigateError) as exc:
+        K.close("adopt", "rests on a voided record", root=rec["root"],
+                evidence_refs=[f"observation:{obs['entry']}"])
+    assert "voided" in str(exc.value)
+    with pytest.raises(InvestigateError):
+        K.close("adopt", "rests on nothing", root=rec["root"],
+                evidence_refs=["observation:99"])
+    with pytest.raises(InvestigateError):
+        K.close("adopt", "bad kind", root=rec["root"],
+                evidence_refs=["dragon:1"])
+
+
+def test_cited_set_participates_in_close_identity(tmp_path):
+    """The same outcome with different citations is a different close, not
+    an idempotent retry."""
+    rec = _locked(tmp_path)
+    o1 = _observe(rec["root"], 1.0)
+    K.close("adopt", "measured", root=rec["root"],
+            evidence_refs=[f"observation:{o1['entry']}"])
+    o2 = _observe(rec["root"], 2.0)
+    with pytest.raises(InvestigateError) as exc:
+        K.close("adopt", "measured", root=rec["root"],
+                evidence_refs=[f"observation:{o2['entry']}"])
+    assert "already closed" in str(exc.value)
+    # the identical retry (same cited set) is idempotent
+    again = K.close("adopt", "measured", root=rec["root"],
+                    evidence_refs=[f"observation:{o1['entry']}"])
+    assert again.get("idempotent_retry") is True
+
+
+def _close_row(root):
+    from investigate.ledger import Ledger
+    led = Ledger(Path(root))
+    try:
+        return next(e for e in led.entries() if e["kind"] == "close")
+    finally:
+        led.close()

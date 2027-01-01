@@ -1124,7 +1124,8 @@ def cmd_close(args) -> int:
     try:
         out = K.close(args.outcome,
                       getattr(args, "rationale", None),
-                      getattr(args, "limitations", None))
+                      getattr(args, "limitations", None),
+                      evidence_refs=getattr(args, "evidence_refs", None))
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
@@ -1653,6 +1654,13 @@ def main() -> int:
                    help="why this outcome (recorded with the close)")
     s.add_argument("--limitations", default=None,
                    help="caveats and unresolved questions")
+    s.add_argument("--evidence-refs", nargs="+", default=None,
+                   dest="evidence_refs", metavar="REF",
+                   help="records this conclusion rests on, cited explicitly "
+                        "(observation:N receipt:N evidence:N). Existence is "
+                        "not sufficiency: the close's evidence basis "
+                        "reports cited vs merely-active records; citing an "
+                        "inactive record refuses")
     s.set_defaults(func=cmd_close)
 
     args = ap.parse_args()

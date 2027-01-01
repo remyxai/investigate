@@ -215,6 +215,19 @@ own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
 ledger flags stale presentations and records supersession.
 
+### What a close rests on
+
+A close records its evidence accounting across **all** record kinds —
+ingested evidence files, active observations, receipts — because a
+measurement-shaped investigation may have no evidence files at all.
+Existence is not sufficiency: the basis separates records the conclusion
+**cites** (`--evidence-refs observation:16 receipt:25 ...`) from records
+that merely exist. Citing a voided or superseded record refuses; the
+cited set participates in close identity (a different citation is a
+different close, not an idempotent retry); and a confirmed/refuted
+outcome that cites nothing carries an explicit warning that the label
+asserts a finding nothing recorded.
+
 ## Verifying a design digest
 
 Every challenge binding cites the sha256 of the exact design version it
