@@ -184,7 +184,15 @@ def test_ref_resolves_claim_and_observation_citation_graph(tmp_path):
     assert ext["omitted"] is True
 
 
-# --- the consultation path (sibling LC store) --------------------------------
+# --- the consultation path (registered LC store) -----------------------------
+
+def _register(root: Path, *stores: Path) -> None:
+    """Explicitly register knowledge stores for an investigation —
+    authorization is registration, not directory markers."""
+    allow = Path(root) / "authorized_stores.txt"
+    allow.write_text(
+        "\n".join(str(s) for s in stores) + "\n", encoding="utf-8")
+
 
 def test_knowledge_dirs_serves_the_documented_sibling_reuse_path(tmp_path):
     campaign = tmp_path / "campaign"
@@ -194,6 +202,7 @@ def test_knowledge_dirs_serves_the_documented_sibling_reuse_path(tmp_path):
     rec = K.init_investigation(scratch,
                                "Does the new oracle admission need the "
                                "stagewise-game finding?", actor="test")
+    _register(rec["root"], fx["root"])
 
     out = _run_server(scratch, lambda srv: srv.call(
         "investigate_context",
@@ -216,6 +225,7 @@ def test_knowledge_dirs_ignores_and_reports_foreign_paths(tmp_path):
     rec = K.init_investigation(scratch, "unrelated question?", actor="test")
     foreign = tmp_path / "elsewhere" / "not-a-sibling"
     foreign.mkdir(parents=True)
+    _register(rec["root"], fx["root"])
 
     out = _run_server(scratch, lambda srv: srv.call(
         "investigate_context",
@@ -224,8 +234,8 @@ def test_knowledge_dirs_ignores_and_reports_foreign_paths(tmp_path):
     scan = out["knowledge_scan"]
     ignored = scan.get("ignored", [])
     assert len(ignored) == 1
-    assert "not a sibling" in ignored[0]["reason"]
-    # the legitimate sibling still worked
+    assert "authorized_stores.txt" in ignored[0]["reason"]
+    # the registered store still worked
     assert scan["claims_indexed"] >= 1
 
 
@@ -235,10 +245,11 @@ def test_knowledge_dirs_never_noops_silently(tmp_path):
     campaign = tmp_path / "campaign"
     empty = campaign / "inv_empty"
     empty.mkdir(parents=True, exist_ok=True)
-    rec = K.init_investigation(empty, "question", actor="test")
+    K.init_investigation(empty, "question", actor="test")
     scratch = campaign / "inv_scratch"
     scratch.mkdir(parents=True, exist_ok=True)
-    K.init_investigation(scratch, "other question", actor="test")
+    rec = K.init_investigation(scratch, "other question", actor="test")
+    _register(rec["root"], empty)
 
     out = _run_server(scratch, lambda srv: srv.call(
         "investigate_context",

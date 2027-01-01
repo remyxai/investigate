@@ -31,10 +31,14 @@ def _is_lc_store(directory: Path) -> bool:
     return any((directory / f"{rt}s.jsonl").exists() for rt in LC_RECORD_TYPES)
 
 
-def _load_records(directory: Path, rtype: str) -> list[dict]:
+def _load_records(directory: Path, rtype: str,
+                  stats: Optional[dict] = None) -> list[dict]:
     """Load all records of a type from an LC store.
 
-    Rejects symlinked record files that escape the store directory."""
+    Rejects symlinked record files that escape the store directory.
+    Unparseable lines are dropped and COUNTED in ``stats['dropped']``
+    when a stats dict is supplied — malformed content must never enter
+    retrieval, and its removal must not be silent either."""
     path = directory / f"{rtype}s.jsonl"
     if not path.exists():
         return []
@@ -43,6 +47,9 @@ def _load_records(directory: Path, rtype: str) -> list[dict]:
         try:
             resolved = path.resolve()
             if not resolved.is_relative_to(directory.resolve()):
+                if stats is not None:
+                    stats["symlinked_record_files"] = (
+                        stats.get("symlinked_record_files", 0) + 1)
                 return []  # symlink escape
         except (ValueError, OSError):
             return []
@@ -53,6 +60,8 @@ def _load_records(directory: Path, rtype: str) -> list[dict]:
             try:
                 records.append(json.loads(line))
             except json.JSONDecodeError:
+                if stats is not None:
+                    stats["dropped"] = stats.get("dropped", 0) + 1
                 continue
     return records
 
@@ -92,7 +101,8 @@ def _derive_investigation_id(rec: dict) -> str:
     return "unknown"
 
 
-def index_store(store_path: Path) -> list[dict]:
+def index_store(store_path: Path,
+                stats: Optional[dict] = None) -> list[dict]:
     """Build index entries for a single LC store.
 
     A combined store (containing records from multiple investigations)
@@ -104,9 +114,9 @@ def index_store(store_path: Path) -> list[dict]:
     # Group all records by their investigation_id
     by_investigation: dict[str, dict] = {}
     # Also collect evidence_validity records separately for association
-    ev_validity_records = _load_records(store_path, "evidence_validity")
+    ev_validity_records = _load_records(store_path, "evidence_validity", stats)
     for rtype in LC_RECORD_TYPES:
-        for rec in _load_records(store_path, rtype):
+        for rec in _load_records(store_path, rtype, stats):
             iid = _derive_investigation_id(rec)
             if iid not in by_investigation:
                 by_investigation[iid] = {"claims": [], "has_outcome": False,
@@ -128,6 +138,7 @@ def index_store(store_path: Path) -> list[dict]:
                     "id": rec.get("id", ""),
                     "version": rec.get("version", "1"),
                     "statement": rec.get("statement", "")[:200],
+                    "knowledge_type": rec.get("knowledge_type"),
                     "category": rec.get("category"),
                     "authority_class": rec.get("authority_class"),
                     "authority_ref": rec.get("authority_ref"),
@@ -160,7 +171,9 @@ def index_store(store_path: Path) -> list[dict]:
             validity = []
             for src_ref in claim.get("source_evidence_refs", []):
                 for v in ev_validity_by_ref.get(src_ref, []):
-                    validity.append(v)
+                    # evidence_ref rides along so downstream consumers can
+                    # tell WHICH source a validity/invalidation covers
+                    validity.append({**v, "evidence_ref": src_ref})
             if validity:
                 claim["evidence_validity"] = validity
 
@@ -198,12 +211,16 @@ def index_store(store_path: Path) -> list[dict]:
 
 
 def scan(search_dirs: list[Path],
-         authorized_roots: Optional[list[Path]] = None) -> list[dict]:
+         authorized_roots: Optional[list[Path]] = None,
+         stats: Optional[dict] = None) -> list[dict]:
     """Scan explicitly authorized directories for LC stores.
 
     Only directories within authorized_roots are scanned. If not given,
     search_dirs themselves are the authorized roots. Symlinks that escape
-    the authorized roots are rejected.
+    the authorized roots are rejected. When ``stats`` is supplied it is
+    filled with drop counters (unparseable lines, escaping symlinked
+    record files) — malformed content never enters retrieval, and its
+    removal is reported rather than silent.
     """
     if authorized_roots is None:
         authorized_roots = [d.resolve() for d in search_dirs]
@@ -218,7 +235,7 @@ def scan(search_dirs: list[Path],
             return
         if _is_lc_store(path):
             seen_paths.add(resolved)
-            registry.extend(index_store(path))
+            registry.extend(index_store(path, stats))
 
     for search_dir in search_dirs:
         if not search_dir.is_dir():

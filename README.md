@@ -100,13 +100,21 @@ context tool alone: `investigate_context` lists the investigation's own
 knowledge claims (statement, applicability and exclusion conditions,
 evidence sources) in `knowledge_claims` and its reading order, `ref`
 resolves `knowledge_claim:<n>` and `observation:<n>` metadata, and
-`knowledge_dirs` compiles prior claims from LC exports — authorized for
-directories inside this investigation's workspace and for sibling
-investigations or LC stores (the cross-investigation reuse unit); anything
-else is ignored and reported in `knowledge_scan`, never silently. A scan
-that finds nothing says so: `knowledge_scan` carries stores indexed,
-claims indexed and claims returned, so an empty result is never
-indistinguishable from a skipped scan.
+`knowledge_dirs` compiles prior claims from LC exports. Authorization is
+**explicit**: a `knowledge_dirs` entry is served only when it is inside
+this investigation's workspace or listed in the workspace's
+`.investigate/authorized_stores.txt` (one path per line; an entry
+authorizes itself and its subtree). A recognizable directory structure —
+an `.investigate/` or Learning Contract marker — identifies a candidate
+store but is **not** an authorization boundary: unregistered siblings
+and symlinked markers are ignored and reported in `knowledge_scan`,
+never silently. A scan that finds nothing says so: `knowledge_scan`
+carries stores indexed, claims indexed and claims returned, dropped
+malformed records are counted, and an all-refused scan states its zeros —
+an empty result is never indistinguishable from a skipped scan.
+Superseded claims and claims whose every source carries an effective
+void are excluded from active reuse (a future-dated invalidation is not
+yet in force).
 
 Verify any install in one minute, no agent needed:
 

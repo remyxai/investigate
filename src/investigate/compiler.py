@@ -14,7 +14,83 @@ Omission of irrelevant knowledge is a valid, intended outcome.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Optional
+
+
+def _parse_ts(value) -> Optional[datetime]:
+    """Parse an LC known_since/created_at timestamp defensively.
+
+    Handles both trailing-Z and +00:00 offsets; returns None when
+    unparseable (an unparseable timestamp is never treated as being in
+    the future)."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_void_marker(v: dict) -> bool:
+    """True when a validity record marks an ACTUAL invalidation.
+
+    The LC schema's ``invalidation_reason`` field names what WOULD
+    invalidate the evidence (a trigger description — e.g. "on different
+    hardware"), so it must NOT be read as "this evidence is invalid".
+    The export's void convention marks actual invalidations with a
+    ``voided:`` prefix on the validity conditions (or the reason, for
+    hand-authored stores)."""
+    for key in ("conditions", "invalidation_reason"):
+        val = v.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith("voided"):
+            return True
+    return False
+
+
+def _effective_invalidation(claim: dict, now: Optional[datetime] = None) -> bool:
+    """True when every source of this claim carries an EFFECTIVE void
+    invalidation — the claim is not active for reuse.
+
+    Only void markers count (see :func:`_is_void_marker`); trigger
+    descriptions propagate as qualifications, exactly as before. A
+    void dated in the future is not yet in force, so the claim it
+    targets stays active until the date arrives."""
+    sources = claim.get("source_evidence_refs") or []
+    if not sources:
+        return False
+    ev = claim.get("evidence_validity") or []
+    if not ev:
+        return False
+    now = now or datetime.now(timezone.utc)
+    invalidated = set()
+    for v in ev:
+        if not _is_void_marker(v):
+            continue
+        ref = v.get("evidence_ref")
+        if ref not in sources:
+            continue
+        known_since = _parse_ts(v.get("known_since"))
+        if known_since is not None and known_since > now:
+            continue  # not yet effective
+        invalidated.add(ref)
+    return all(s in invalidated for s in sources)
+
+
+def _claim_active_for_reuse(claim: dict,
+                            now: Optional[datetime] = None) -> bool:
+    """Lifecycle eligibility for ACTIVE reuse.
+
+    Superseded claims are dropped (their replacement is the active one).
+    Claims whose every source carries an effective invalidation (e.g. all
+    supporting observations were voided) are excluded from active reuse —
+    the records remain inspectable in the store; they just no longer ride
+    the retrieval path as standing findings."""
+    if claim.get("superseded_by"):
+        return False
+    if _effective_invalidation(claim, now):
+        return False
+    return True
 
 
 def _tokenize(text: str) -> list[str]:
@@ -84,8 +160,9 @@ def compile_knowledge(question: str,
             continue
         store_path = entry.get("path", "")
         for claim in entry.get("claims", []):
-            # Filter: drop superseded claims
-            if claim.get("superseded_by"):
+            # Lifecycle eligibility: superseded or fully-invalidated
+            # claims are not active for reuse
+            if not _claim_active_for_reuse(claim):
                 continue
             score = _score_claim(query_tokens, claim)
             if score < min_score:
