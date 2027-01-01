@@ -18,6 +18,15 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+# These tests build real LC exports as fixtures, so they need the optional
+# dependency. Without it they skip (the plain `test` CI job); the
+# lc-integration job installs [lc] and runs this file explicitly so the
+# regression evidence always executes somewhere.
+pytest.importorskip(
+    "learning_contract",
+    reason="knowledge-continuity fixtures write LC exports; "
+    "runs in the lc-integration job")
+
 REPO = Path(__file__).resolve().parent.parent
 
 from investigate import core as K
