@@ -198,10 +198,16 @@ def investigate_close(investigation_id: str, outcome: str,
 
 @mcp.tool(description=("Continuation context for any agent: lifecycle state, "
                        "stable investigation id, active decision, evidence, "
-                       "gaps, reading order. Format: json or markdown. With "
-                       "ref: resolve one stored record instead. With "
-                       "knowledge_dirs: include compiled prior claims from "
-                       "the local knowledge registry (claim-level selection)."))
+                       "knowledge claims, gaps, reading order. Format: json "
+                       "or markdown. With ref: resolve one stored record "
+                       "instead. With knowledge_dirs: include compiled prior "
+                       "claims from the local knowledge registry. knowledge_dirs "
+                       "entries are authorized only when inside this "
+                       "investigation's workspace or registered in the "
+                       "workspace's .investigate/authorized_stores.txt — "
+                       "directory markers are not authorization; anything "
+                       "else is ignored and reported in knowledge_scan, "
+                       "never silently."))
 def investigate_context(investigation_id: str, format: str = "json",
                         ref: Optional[str] = None,
                         knowledge_dirs: Optional[list[str]] = None) -> str:
@@ -213,16 +219,100 @@ def investigate_context(investigation_id: str, format: str = "json",
                     "message": "ref context currently supports json only"})
     def run():
         root = _auth(investigation_id)
-        # Restrict knowledge_dirs to the investigation's own parent
-        # (the MCP surface must not scan arbitrary caller-supplied paths)
-        authorized = None
+        authorized: list = []
+        ignored: list = []
         if knowledge_dirs:
-            parent = root.parent.resolve()
-            authorized = [d for d in knowledge_dirs
-                          if Path(d).resolve().is_relative_to(parent)]
-        return json.loads(K.context(ref=ref, fmt=format, root=root,
-                                     registry_dirs=authorized))
+            authorized, ignored = _authorize_knowledge_dirs(root, knowledge_dirs)
+        result = K.context(ref=ref, fmt=format, root=root,
+                           registry_dirs=authorized or None)
+        if format != "json":
+            return result  # rendered markdown is not JSON; return as text
+        body = json.loads(result)
+        if knowledge_dirs and ignored:
+            # Reported outside the digest-covered context fields: the scan
+            # report describes this call's authorization decisions, not
+            # investigation state. An all-refused scan still states its
+            # zeros — a refused scan must be distinguishable from a scan
+            # that ran and indexed nothing.
+            scan = body.setdefault("knowledge_scan", {})
+            if not authorized:
+                scan.update({"stores": 0, "claims_indexed": 0,
+                             "claims_returned": 0})
+            scan["ignored"] = ignored
+        return body
     return _guard(run)
+
+
+AUTHORIZED_STORES_FILENAME = "authorized_stores.txt"
+
+
+def _read_authorized_stores(root: Path) -> list[Path]:
+    """The workspace's explicit knowledge-store registration.
+
+    ``<workspace>/.investigate/authorized_stores.txt`` — one path per
+    line, ``#`` comments and blank lines ignored. Paths may be absolute
+    or relative to the workspace. Each entry authorizes the entry itself
+    and its subtree: the operator chooses how broad to grant. Entries are
+    resolved, so a symlinked entry authorizes exactly what it points at —
+    nothing wider. A missing file authorizes nothing beyond the workspace.
+    """
+    allowlist = Path(root) / AUTHORIZED_STORES_FILENAME
+    if not allowlist.is_file():
+        return []
+    workspace = root.parent.resolve()
+    roots = []
+    try:
+        text = allowlist.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        p = Path(entry)
+        if not p.is_absolute():
+            p = workspace / p
+        try:
+            roots.append(p.resolve())
+        except OSError:
+            continue
+    return roots
+
+
+def _authorize_knowledge_dirs(root: Path, knowledge_dirs: list):
+    """Authorize caller-supplied knowledge directories.
+
+    The MCP surface must not scan arbitrary caller-supplied paths, and a
+    recognizable directory structure is NOT an authorization boundary:
+    an ``.investigate/`` or Learning Contract marker only identifies a
+    candidate store; it grants nothing. A directory is authorized when it
+    is inside this investigation's workspace, OR when it is registered in
+    the workspace's ``.investigate/authorized_stores.txt`` (the entry or
+    its subtree). Anything else — including unregistered sibling
+    investigations and symlinked markers — is ignored and reported,
+    never silently dropped.
+    """
+    workspace = root.parent.resolve()
+    registered = _read_authorized_stores(root)
+    authorized, ignored = [], []
+    for d in knowledge_dirs:
+        try:
+            resolved = Path(d).resolve()
+        except OSError:
+            ignored.append({"dir": d, "reason": "unresolvable path"})
+            continue
+        if resolved == workspace or workspace in resolved.parents:
+            authorized.append(resolved)
+            continue
+        if any(resolved == r or r in resolved.parents for r in registered):
+            authorized.append(resolved)
+            continue
+        ignored.append({
+            "dir": d,
+            "reason": "outside this workspace and not registered in "
+                      ".investigate/authorized_stores.txt (directory "
+                      "markers are not authorization)"})
+    return authorized, ignored
 
 
 @mcp.tool(description=("Compact correction workflow, two phases. Phase 1: pass "

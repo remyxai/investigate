@@ -95,6 +95,27 @@ server-side), `investigate_evaluate` (record evidence at F0/F1/F2),
 `investigate_revise` (corrected-evidence brief + bound apply),
 `investigate_share` (portable bundle + viewer, local by default).
 
+A cold agent can recover a prior investigation's knowledge through the
+context tool alone: `investigate_context` lists the investigation's own
+knowledge claims (statement, applicability and exclusion conditions,
+evidence sources) in `knowledge_claims` and its reading order, `ref`
+resolves `knowledge_claim:<n>` and `observation:<n>` metadata, and
+`knowledge_dirs` compiles prior claims from LC exports. Authorization is
+**explicit**: a `knowledge_dirs` entry is served only when it is inside
+this investigation's workspace or listed in the workspace's
+`.investigate/authorized_stores.txt` (one path per line; an entry
+authorizes itself and its subtree). A recognizable directory structure —
+an `.investigate/` or Learning Contract marker — identifies a candidate
+store but is **not** an authorization boundary: unregistered siblings
+and symlinked markers are ignored and reported in `knowledge_scan`,
+never silently. A scan that finds nothing says so: `knowledge_scan`
+carries stores indexed, claims indexed and claims returned, dropped
+malformed records are counted, and an all-refused scan states its zeros —
+an empty result is never indistinguishable from a skipped scan.
+Superseded claims and claims whose every source carries an effective
+void are excluded from active reuse (a future-dated invalidation is not
+yet in force).
+
 Verify any install in one minute, no agent needed:
 
 ```bash
@@ -193,6 +214,49 @@ investigate revise --evidence results.json  # correction brief: what is affected
 own. Context output is metadata-only: evidence bodies, transcripts, commands,
 absolute paths, and credentials are omitted. When evidence changes, the
 ledger flags stale presentations and records supersession.
+
+## Resource budgets
+
+An investigation can pre-register ceilings for the resources it consumes —
+subagents, dollars, wall-hours, challenge rounds — and charge every use
+against them. Accounting is deterministic: each charge is one append-only
+ledger row, a resource's state is pure arithmetic over those rows, and
+nothing is inferred or learned about how the budget "should" be spent.
+
+```bash
+investigate budget set subagents 6 --note "prereg v4"   # hard ceiling
+investigate budget estimate wall_hours 8                # planning number
+investigate budget charge subagents 1 --note "challenge v2 reviewer"
+investigate budget status
+```
+
+A pre-registered ceiling is either **enforced** or **explicitly amended
+before it is exceeded** — there is no third path. The charge that would
+cross the ceiling refuses and prints the amendment command:
+
+```text
+refused: charging 1 to subagents would exceed the pre-registered ceiling
+(6 charged + 1 > 6). A ceiling is either enforced or amended BEFORE it is
+exceeded: investigate budget amend subagents 7 --reason ...
+```
+
+The distinctions that keep this honest:
+
+- **Hard ceiling vs estimate.** `set`/`amend` refuse charges past them;
+  `estimate` never refuses anything — it records what you expected beside
+  what actually happened, and `status` shows the drift.
+- **Amendment is an explicit act.** Changing a ceiling requires `--reason`
+  (the same discipline as amending a locked design), is appended rather
+  than overwriting, and cannot go below what is already charged — history
+  cannot be un-spent.
+- **Charges need attribution.** A charge without a note saying what
+  consumed it refuses; accounting without attribution is not accounting.
+- **No ceiling, no promise.** Charging a resource that never had a ceiling
+  is bookkeeping (returned with `enforced: false`) — the refusal only
+  guards a promise you actually made.
+- **The close records the envelope.** When a budgeted investigation closes,
+  the close row embeds every resource's ceiling, charges and amendments,
+  so the conclusion and its authorized cost are read together.
 
 ```bash
 investigate share                 # local artifacts only; nothing uploads

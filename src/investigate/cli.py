@@ -550,6 +550,33 @@ def cmd_verify(args) -> int:
     return 0 if record["ok"] else 1
 
 
+def cmd_budget(args) -> int:
+    """Resource budgets: pre-register ceilings, charge against them, amend.
+
+    Deterministic accounting over append-only rows. A hard ceiling refuses
+    the charge that would exceed it; an estimate never refuses. Amendments
+    require a reason and are recorded, never overwriting."""
+    try:
+        if args.action == "status":
+            out = K.budget_status(resource=args.resource)
+        elif args.action == "set":
+            out = K.budget_set(args.resource, args.value,
+                               note=args.note or "")
+        elif args.action == "estimate":
+            out = K.budget_estimate(args.resource, args.value,
+                                    note=args.note or "")
+        elif args.action == "amend":
+            out = K.budget_amend(args.resource, args.value,
+                                 reason=args.reason or "", note=args.note or "")
+        else:  # charge
+            out = K.budget_charge(args.resource, args.value, note=args.note or "")
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    _print_json(out)
+    return 0
+
+
 def cmd_gate(args) -> int:
     """Authoritative execution gate — conditions that must be resolved before
     dispatch (e.g. errata binding on a locked design).
@@ -1398,6 +1425,23 @@ def main() -> int:
     s.add_argument("--timeout", type=int, default=3600)
     s.set_defaults(func=cmd_run)
     s = sub.add_parser("verify"); s.set_defaults(func=cmd_verify)
+    s = sub.add_parser(
+        "budget",
+        help="resource ceilings: pre-register, charge, amend, review")
+    s.add_argument("action", choices=["set", "estimate", "amend",
+                                      "charge", "status"])
+    s.add_argument("resource", nargs="?",
+                   help="stable resource name (e.g. subagents, usd, "
+                        "wall_hours, challenge_rounds)")
+    s.add_argument("value", type=float, nargs="?",
+                   help="ceiling / estimate / amount / new ceiling")
+    s.add_argument("--note",
+                   help="what consumed it (charge) or why this number (set/"
+                        "estimate/amend); required for charges")
+    s.add_argument("--reason",
+                   help="required reason when amending a pre-registered "
+                        "ceiling")
+    s.set_defaults(func=cmd_budget)
     s = sub.add_parser("gate")
     s.add_argument("--add", default=None, help="new condition text")
     s.add_argument("--source", default=None, help="record this enforces (e.g. challenge:4)")

@@ -124,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest tests/test_capture_usability.py tests/test_observation_lifecycle.py tests/test_cross_investigation_supersession.py tests/test_lc_export.py tests/test_knowledge_lifecycle.py \
-            tests/test_registry.py tests/test_compiler.py -q --no-header -rs | tee /tmp/lc-tests.txt
+            tests/test_registry.py tests/test_compiler.py tests/test_mcp_continuity.py tests/test_mcp_authorization.py -q --no-header -rs | tee /tmp/lc-tests.txt
           # Zero tolerance for skips, with one documented floor gap: the
           # 0.1.0a1 wheel predates learning_contract.access (StoreAccessor);
           # access-API tests may skip ONLY on that leg, with that reason.

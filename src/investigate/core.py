@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import time
 import uuid
@@ -979,6 +980,12 @@ def close(outcome: str, rationale: Optional[str] = None,
         # through here, so both surfaces see identical reconciliation).
         audit = capture_audit(led, pr)
         close_data["capture_audit"] = audit
+        # Authorized vs consumed, if the investigation budgeted anything:
+        # the close is where a manager reads the cost envelope alongside
+        # the conclusion it bought.
+        budget = budget_state(led)
+        if budget:
+            close_data["budget"] = budget
         close_id = led.close_add(close_data)
         outcome_doc = E.make_outcome_episode(
             iid, close_id, close_data, pr, admissible, supersedes=None)
@@ -1091,6 +1098,222 @@ def gate_list(root=None) -> dict:
     led = Ledger(resolve_root(root))
     return {"record_type": "gate", "open": len(led.gate_open()),
             "conditions": led.gate_all()}
+
+
+# --- resource budgets -------------------------------------------------------
+# A pre-registered ceiling is either enforced or explicitly amended BEFORE
+# it is exceeded — there is no third path. Accounting is deterministic: a
+# resource's state is pure arithmetic over append-only rows (sum the
+# charges, read the latest ceiling), nothing is inferred, estimated or
+# learned, and no rule decides how the budget "should" be spent. Hard
+# ceilings (`set`/`amend`) refuse charges past them; estimates
+# (`estimate`) are planning numbers that never refuse anything — the
+# distinction is the operator's, recorded as such.
+
+BUDGET_KINDS = ("budget_ceiling", "budget_estimate",
+                "budget_amendment", "budget_charge")
+
+_BUDGET_RESOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+
+
+def _fmt_amount(v: float) -> str:
+    return str(int(v)) if float(v).is_integer() else str(round(v, 10))
+
+
+def budget_state(led: Ledger) -> dict:
+    """Derived view of every resource's budget: pure arithmetic over the
+    append-only budget rows (charges sum; the ceiling is the last
+    ceiling/amendment value). Deterministic by construction."""
+    state: dict = {}
+    for e in led.entries():
+        if e["kind"] not in BUDGET_KINDS:
+            continue
+        try:
+            meta = json.loads(e["notes"]) if e["notes"] else {}
+        except json.JSONDecodeError:
+            meta = {}
+        resource = meta.get("resource")
+        if not resource:
+            continue
+        row = state.setdefault(resource, {
+            "resource": resource, "ceiling": None, "ceiling_entry": None,
+            "estimate": None, "charged": 0.0, "charges": 0,
+            "amendments": []})
+        value = float(e["value"] or 0)
+        if e["kind"] == "budget_ceiling":
+            row["ceiling"] = value
+            row["ceiling_entry"] = e["id"]
+        elif e["kind"] == "budget_amendment":
+            row["ceiling"] = value
+            row["amendments"].append({"entry": e["id"], "ceiling": value,
+                                      "reason": meta.get("reason", ""),
+                                      "at": e["created_at"]})
+        elif e["kind"] == "budget_estimate":
+            row["estimate"] = value
+        else:  # budget_charge — history is immutable, never reset
+            row["charged"] = round(row["charged"] + value, 10)
+            row["charges"] += 1
+    for row in state.values():
+        if row["ceiling"] is not None:
+            row["remaining"] = round(row["ceiling"] - row["charged"], 10)
+            row["exhausted"] = row["charged"] >= row["ceiling"]
+            row["over"] = row["charged"] > row["ceiling"]
+        else:
+            row["enforced"] = False  # bookkeeping only: no ceiling promised
+    return state
+
+
+def _budget_open(root) -> Ledger:
+    return Ledger(resolve_root(root))
+
+
+def _budget_resource_ok(resource: str) -> None:
+    if not resource or not _BUDGET_RESOURCE_RE.match(resource):
+        raise InvestigateError(
+            f"resource name {resource!r} is not a stable budget name "
+            "(lowercase letters, digits, . _ -); the name is the join key "
+            "between ceilings and charges", 2)
+
+
+def budget_set(resource: str, ceiling: float, note: str = "",
+               root=None, actor: Optional[str] = None) -> dict:
+    """Pre-register a hard ceiling for a resource."""
+    _budget_resource_ok(resource)
+    if ceiling < 0:
+        raise InvestigateError("a ceiling cannot be negative", 2)
+    led = _budget_open(root)
+    try:
+        row = budget_state(led).get(resource)
+        if row and row["ceiling"] is not None:
+            raise InvestigateError(
+                f"refused: {resource} already has a ceiling of "
+                f"{_fmt_amount(row['ceiling'])} (entry {row['ceiling_entry']}). "
+                "Changing a pre-registered ceiling is an amendment and needs "
+                f"a reason: investigate budget amend {resource} "
+                f"{_fmt_amount(ceiling)} --reason ...", 3)
+        if row and row["charged"] > ceiling:
+            raise InvestigateError(
+                f"refused: {resource} already has {_fmt_amount(row['charged'])} "
+                f"charged; a ceiling of {_fmt_amount(ceiling)} is below "
+                "recorded history and history cannot be un-spent", 3)
+        entry_id = led.entry_add("budget_ceiling", float(ceiling), notes=json.dumps(
+            {"resource": resource, "note": note or ""}))
+        state = budget_state(led)[resource]
+        return {"record_type": "budget_ceiling", "id": entry_id,
+                "resource": resource, **state}
+    finally:
+        led.close()
+
+
+def budget_estimate(resource: str, value: float, note: str = "",
+                    root=None, actor: Optional[str] = None) -> dict:
+    """Record a planning estimate. Estimates never refuse a charge: they are
+    what the operator expected, kept beside what actually happened."""
+    _budget_resource_ok(resource)
+    if value < 0:
+        raise InvestigateError("an estimate cannot be negative", 2)
+    led = _budget_open(root)
+    try:
+        entry_id = led.entry_add("budget_estimate", float(value), notes=json.dumps(
+            {"resource": resource, "note": note or ""}))
+        state = budget_state(led)[resource]
+        return {"record_type": "budget_estimate", "id": entry_id,
+                "resource": resource, **state}
+    finally:
+        led.close()
+
+
+def budget_amend(resource: str, ceiling: float, reason: str,
+                 note: str = "", root=None, actor: Optional[str] = None) -> dict:
+    """Explicitly amend a pre-registered ceiling. The reason is required —
+    the same discipline as amending a locked design — and the amendment is
+    appended, never overwriting the ceiling it replaces."""
+    _budget_resource_ok(resource)
+    if not reason or not reason.strip():
+        raise InvestigateError(
+            "an amendment needs a --reason: an unauthorized ceiling change "
+            "is exactly what the amendment record exists to prevent", 2)
+    if ceiling < 0:
+        raise InvestigateError("a ceiling cannot be negative", 2)
+    led = _budget_open(root)
+    try:
+        row = budget_state(led).get(resource)
+        if not row or row["ceiling"] is None:
+            raise InvestigateError(
+                f"refused: {resource} has no ceiling to amend; pre-register "
+                f"one first: investigate budget set {resource} "
+                f"{_fmt_amount(ceiling)}", 3)
+        if ceiling == row["ceiling"]:
+            raise InvestigateError(
+                f"refused: the {resource} ceiling is already "
+                f"{_fmt_amount(ceiling)}; nothing to amend", 3)
+        if ceiling < row["charged"]:
+            raise InvestigateError(
+                f"refused: {resource} has {_fmt_amount(row['charged'])} "
+                f"charged; amending the ceiling to {_fmt_amount(ceiling)} is "
+                "below recorded history and history cannot be un-spent", 3)
+        entry_id = led.entry_add("budget_amendment", float(ceiling),
+                                 notes=json.dumps(
+                                     {"resource": resource, "reason": reason,
+                                      "note": note or ""}))
+        state = budget_state(led)[resource]
+        return {"record_type": "budget_amendment", "id": entry_id,
+                "resource": resource, "reason": reason, **state}
+    finally:
+        led.close()
+
+
+def budget_charge(resource: str, amount: float, note: str,
+                  root=None, actor: Optional[str] = None) -> dict:
+    """Charge consumed resource against the ledger. A charge past a hard
+    ceiling REFUSES: exceeding a pre-registered ceiling requires an explicit
+    amendment recorded first. Without a ceiling the charge is bookkeeping
+    (returned with enforced: false) — no promise was made."""
+    _budget_resource_ok(resource)
+    if amount <= 0:
+        raise InvestigateError("a charge must be positive", 2)
+    if not note or not note.strip():
+        raise InvestigateError(
+            "a charge needs a --note saying what consumed it; accounting "
+            "without attribution is not accounting", 2)
+    led = _budget_open(root)
+    try:
+        row = budget_state(led).get(resource)
+        if row and row["ceiling"] is not None:
+            projected = round(row["charged"] + amount, 10)
+            if projected > row["ceiling"] + 1e-9:
+                raise InvestigateError(
+                    f"refused: charging {_fmt_amount(amount)} to {resource} "
+                    f"would exceed the pre-registered ceiling "
+                    f"({_fmt_amount(row['charged'])} charged + "
+                    f"{_fmt_amount(amount)} > {_fmt_amount(row['ceiling'])}). "
+                    "A ceiling is either enforced or amended BEFORE it is "
+                    f"exceeded: investigate budget amend {resource} "
+                    f"{_fmt_amount(max(projected, row['ceiling']))} "
+                    "--reason ...", 3)
+        entry_id = led.entry_add("budget_charge", float(amount),
+                                 notes=json.dumps(
+                                     {"resource": resource, "note": note}))
+        state = budget_state(led)[resource]
+        return {"record_type": "budget_charge", "id": entry_id,
+                "resource": resource, "amount": float(amount), **state}
+    finally:
+        led.close()
+
+
+def budget_status(root=None, resource: Optional[str] = None) -> dict:
+    led = _budget_open(root)
+    try:
+        state = budget_state(led)
+        if resource:
+            _budget_resource_ok(resource)
+            if resource not in state:
+                raise InvestigateError(
+                    f"no budget rows for {resource!r}", 2)
+            state = {resource: state[resource]}
+        return {"record_type": "budget", "resources": state}
+    finally:
+        led.close()
 
 
 def _guess_content_type(fname: str) -> str:
@@ -1387,30 +1610,44 @@ def context(ref: Optional[str] = None, fmt: str = "json", root=None,
     if registry_dirs:
         from . import registry as R
         from . import compiler as Comp
-        reg = R.scan([Path(d) for d in registry_dirs])
-        if reg:
-            question = led.meta("question") or ""
-            # Build design context from the active prereg
-            pr = led.prereg_latest()
-            design_ctx = ""
-            if pr:
-                try:
-                    doc = json.loads(pr["doc"])
-                    parts = [doc.get("question", "")]
-                    for alt in doc.get("alternatives", []):
-                        parts.append(alt.get("name", "") + " " + alt.get("description", ""))
-                    for unk in doc.get("critical_unknowns", []):
-                        parts.append(unk)
-                    design_ctx = " ".join(parts)
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            compiled = Comp.compile_knowledge(
-                question, design_ctx, reg,
-                exclude_investigation=led.investigation_id())
-            if compiled:
-                ctx["prior_knowledge"] = compiled
-                # Recompute using the SAME canonical digest function
-                C.recompute_digest(ctx)
+        scan_stats: dict = {}
+        reg = R.scan([Path(d) for d in registry_dirs], stats=scan_stats)
+        question = led.meta("question") or ""
+        design_ctx = ""
+        pr = led.prereg_latest()
+        if pr:
+            try:
+                doc = json.loads(pr["doc"])
+                parts = [doc.get("question", "")]
+                for alt in doc.get("alternatives", []):
+                    parts.append(alt.get("name", "") + " " + alt.get("description", ""))
+                for unk in doc.get("critical_unknowns", []):
+                    parts.append(unk)
+                design_ctx = " ".join(parts)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        compiled = Comp.compile_knowledge(
+            question, design_ctx, reg,
+            exclude_investigation=led.investigation_id()) if reg else []
+        if compiled:
+            ctx["prior_knowledge"] = compiled
+        # Never silent: a scan that indexed nothing must say so, or an
+        # empty reuse result is indistinguishable from a no-op. Dropped
+        # malformed content is reported too — its removal from retrieval
+        # is deliberate and visible, never silent.
+        ctx["knowledge_scan"] = {
+            "stores": len(reg),
+            "claims_indexed": sum(len(e.get("claims", []))
+                                  for e in reg),
+            "claims_returned": len(compiled),
+            **({"records_dropped": scan_stats["dropped"]}
+               if scan_stats.get("dropped") else {}),
+            **({"symlinked_record_files_rejected":
+               scan_stats["symlinked_record_files"]}
+               if scan_stats.get("symlinked_record_files") else {}),
+        }
+        # Recompute using the SAME canonical digest function
+        C.recompute_digest(ctx)
     led.close()
     return C.render_context(ctx, fmt)
 
