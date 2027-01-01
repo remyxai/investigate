@@ -150,7 +150,7 @@ def index_store(store_path: Path,
                     "adjudication_status": rec.get("adjudication_status"),
                     "supersedes": rec.get("supersedes"),
                     "superseded_by": rec.get("superseded_by"),
-                    # REMYX-442 interop: the portable lifecycle marker. The
+                    # The portable lifecycle marker. The
                     # LC package owns the consumer policy (active()/
                     # is_active); the registry must PROJECT the edge so
                     # registry consumers see the same retired set a
@@ -258,11 +258,13 @@ def scan(search_dirs: list[Path],
     # Deduplicate across stores: if the same claim (id + version) appears
     # in multiple scanned stores, keep one and report conflicts.
     # Compare the COMPLETE claim record — any field difference is a
-    # conflict, with one lifecycle exception: records differing ONLY in a
-    # lifecycle edge (superseded_by OR duplicate_of) are the SAME claim
-    # before/after that edge materialized in one store — the copy
-    # carrying the edge is kept, never reported as conflicting content.
-    seen_claims: dict[tuple, dict] = {}  # (id, version) -> first claim
+    # conflict, with one lifecycle exception: records differing ONLY by a
+    # COMPATIBLE lifecycle update (an edge materialized; no existing edge
+    # changed) are the SAME claim before/after that update — the copy
+    # carrying the superset of edges REPLACES the earlier copy everywhere
+    # it was already appended, never reported as conflicting content.
+    seen_claims: dict[tuple, dict] = {}   # (id, version) -> kept claim
+    seen_where: dict[tuple, list] = {}    # (id, version) -> [(entry, idx)]
     conflicts = []
     for entry in registry:
         deduped = []
@@ -270,9 +272,17 @@ def scan(search_dirs: list[Path],
             key = (c["id"], c["version"])
             if key in seen_claims:
                 prior = seen_claims[key]
-                if _lifecycle_only_diff(prior, c):
+                if _compatible_lifecycle_update(prior, c):
                     if _edge_count(c) > _edge_count(prior):
-                        seen_claims[key] = c  # keep the edge-carrying copy
+                        # Supersede the kept copy IN PLACE wherever it was
+                        # appended (review Defect A: replacing only the
+                        # dict entry left the stale record in the returned
+                        # registry when the stale store was scanned first).
+                        # The replacement claims the existing slot — the
+                        # claim stays listed ONCE, now carrying the edge.
+                        seen_claims[key] = c
+                        for owner, idx in seen_where[key]:
+                            owner["claims"][idx] = dict(c)
                     continue
                 if prior != c:
                     conflicts.append({
@@ -281,6 +291,7 @@ def scan(search_dirs: list[Path],
                 continue  # skip duplicate
             seen_claims[key] = c
             deduped.append(c)
+            seen_where[key] = [(entry, len(deduped) - 1)]
         entry["claims"] = deduped
     # Report conflicts on ALL entries BEFORE filtering, then exclude
     conflict_ids = {(cf["claim_id"], cf["version"]) for cf in conflicts}
@@ -299,7 +310,7 @@ def scan(search_dirs: list[Path],
 
 # Lifecycle back-edges that retire a claim from the active set. Mirrors
 # learning-contract's Contract.LIFECYCLE_EDGES so the registry view and the
-# standalone-consumer view agree (REMYX-442 interoperability).
+# standalone-consumer view agree (the duplicate-capture contract).
 _LIFECYCLE_EDGES = ("superseded_by", "duplicate_of")
 
 
@@ -307,18 +318,26 @@ def _edge_count(rec: dict) -> int:
     return sum(1 for e in _LIFECYCLE_EDGES if rec.get(e))
 
 
-def _lifecycle_only_diff(a: dict, b: dict) -> bool:
-    """True when exactly ONE side carries a lifecycle edge (superseded_by
-    or duplicate_of) and every other field is identical — the same claim
-    before/after a lifecycle edge materialized in one store. Two DIFFERENT
-    nonempty edges are COMPETING lifecycle assertions (v1->v2 vs v1->v3),
-    never this case; they must surface as conflicts, not be deduplicated
-    away.
+def _compatible_lifecycle_update(a: dict, b: dict) -> bool:
+    """True when `b` carries the SAME lifecycle edges as `a` plus possibly
+    NEW ones, every shared edge has the SAME target, and every other field
+    is identical — i.e. `b` is `a` after a compatible edge materialized in
+    one store.
+
+    Monotonic rule (review Defect B): an EXISTING nonempty edge must never
+    change silently (`superseded_by: claim-2` → `claim-3` is a COMPETING
+    assertion → conflict, never deduplicated away); only ADDITIONAL
+    compatible edges may materialize. A record that gains duplicate_of
+    while changing an existing supersession target is a conflict even
+    though its edge count grew.
     """
-    a_edges = _edge_count(a)
-    b_edges = _edge_count(b)
+    a_edges = {e: a.get(e) for e in _LIFECYCLE_EDGES if a.get(e)}
+    b_edges = {e: b.get(e) for e in _LIFECYCLE_EDGES if b.get(e)}
     if a_edges == b_edges:
-        return False  # identical records, or competing edges -> conflict
+        return False  # identical records (or same edges) -> plain dedup
+    for edge, target in a_edges.items():
+        if edge in b_edges and b_edges[edge] != target:
+            return False  # existing edge changed -> competing assertion
     ka = {k: v for k, v in a.items() if k not in _LIFECYCLE_EDGES}
     kb = {k: v for k, v in b.items() if k not in _LIFECYCLE_EDGES}
     return ka == kb

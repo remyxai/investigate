@@ -1,6 +1,6 @@
-"""REMYX-442 interoperability — the standalone-consumer acceptance test.
+"""Duplicate-capture interoperability — the standalone-consumer acceptance test.
 
-F8 (approver, 2027-01-01): "Reconcile historical duplicates, export, and
+Acceptance requirement: "Reconcile historical duplicates, export, and
 consult from a standalone fresh consumer with NO access to the source
 ledger. Exactly one active finding; historical duplicate remains
 inspectable; repeated export and cross-store stale-copy reconciliation
@@ -46,7 +46,7 @@ def _isolate_contract(dest: Path) -> Path:
 
 
 def _forge_legacy_twin(tmp_path: Path) -> None:
-    """Reproduce the pre-REMYX-442 ledger state (the W#4 defect shape)."""
+    """Reproduce the pre-reconciliation ledger state (the legacy defect shape)."""
     import sqlite3
     db = sqlite3.connect(tmp_path / ".investigate" / "ledger.db")
     with db:
@@ -168,8 +168,8 @@ def test_cross_store_stale_copy_keeps_one_active(tmp_path):
 
 
 @pytest.mark.skipif(not HAS_ACTIVE,
-                    reason="paired learning-contract REMYX-442 interop "
-                           "release (active_claims) not installed")
+                    reason="paired learning-contract release with the "
+                           "duplicate lifecycle (active_claims) not installed")
 def test_lc_package_policy_is_the_single_source(tmp_path):
     """When the paired LC release is present, its owned policy and the
     registry projection must agree — the explicit producer-consumer
@@ -193,3 +193,140 @@ def test_lc_package_policy_is_the_single_source(tmp_path):
                   if not (c.get("superseded_by") or c.get("duplicate_of"))}
     assert reg_active == package_active, \
         "registry projection and LC lifecycle policy must agree"
+
+
+# ── Scan-order and lifecycle-edge regressions ────────────────────────────
+# Defect A: replacing seen_claims[key] left the stale record already
+# appended to the returned registry — scanning a stale store FIRST and a
+# reconciled store SECOND kept the stale claim active.
+# Defect B: edge-count comparison accepted a record that gained
+# duplicate_of while CHANGING an existing supersession target.
+
+
+def _make_two_stores(tmp_path):
+    """Two PHYSICAL stores holding the same claim pair: one stale (the
+    twin unreconciled — the defect's footprint), one reconciled (the
+    duplicate_of edge materialized)."""
+    src = _receipt_ref(tmp_path)
+    _claim(tmp_path, "scan-order finding", src)
+    _forge_legacy_twin(tmp_path)
+    dest = tmp_path / "lc"
+    assert run("export-lc", "--dest", str(dest), "--no-auto-discover",
+               cwd=tmp_path).returncode == 0  # stale: both unmarked
+    stale = tmp_path / "store_stale"
+    shutil.copytree(dest, stale)
+    assert run("reconcile-claims", cwd=tmp_path).returncode == 0
+    assert run("export-lc", "--dest", str(dest), "--no-auto-discover",
+               cwd=tmp_path).returncode == 0  # reconciled: one marked
+    reconciled = tmp_path / "store_reconciled"
+    shutil.copytree(dest, reconciled)
+    return stale, reconciled, tmp_path
+
+
+def _scan_view(store_dirs):
+    from investigate.registry import scan
+    reg = scan(list(store_dirs))
+    claims = [c for inv in reg for c in inv.get("claims", [])]
+    active = {c["id"] for c in claims
+              if not (c.get("superseded_by") or c.get("duplicate_of"))}
+    return active, claims, reg
+
+
+@pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
+def test_scan_order_never_leaves_stale_active_claim(tmp_path):
+    """Defect A regression: stale store and reconciled store scanned in
+    BOTH orders must yield the identical active set — exactly one active
+    finding, the duplicate marked exactly once."""
+    stale, reconciled, _ = _make_two_stores(tmp_path)
+
+    forward_active, forward_claims, _ = _scan_view([stale, reconciled])
+    reverse_active, reverse_claims, _ = _scan_view([reconciled, stale])
+
+    assert forward_active == reverse_active, \
+        f"scan order changed the active set: {forward_active} vs {reverse_active}"
+    assert len(forward_active) == 1, forward_active
+    for claims in (forward_claims, reverse_claims):
+        assert len(claims) == 2, "both records present (audit trail)"
+        marked = [c for c in claims if c.get("duplicate_of")]
+        assert len(marked) == 1, \
+            f"exactly one marked duplicate per scan, got {len(marked)}"
+        assert marked[0]["id"] not in {
+            cid for cid in (forward_active | reverse_active)}
+
+
+@pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
+def test_scan_order_via_actual_consultation_surfaces(tmp_path):
+    """The same property through the surfaces consumers actually use:
+    the `investigate registry` CLI across both scan dirs, the
+    fresh-session `context` projection in the reconciled store, and MCP
+    `investigate_context` retrieval."""
+    stale, reconciled, inv_dir = _make_two_stores(tmp_path)
+
+    r = run("registry", "--scan-dir", str(stale),
+            "--scan-dir", str(reconciled), cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    reg = json.loads(r.stdout)["registry"]
+    claims = [c for inv in reg for c in inv.get("claims", [])
+              if isinstance(c, dict)]
+    active = [c for c in claims
+              if not (c.get("superseded_by") or c.get("duplicate_of"))]
+    assert len(active) == 1, \
+        f"CLI registry consultation must see ONE active claim, got {active}"
+    assert len([c for c in claims if c.get("duplicate_of")]) == 1
+
+    ctx = run("context", cwd=inv_dir)
+    assert ctx.returncode == 0, ctx.stderr
+    cj = json.loads(ctx.stdout)
+    kc = cj.get("knowledge_claims") or cj.get("continuation", {}).get(
+        "knowledge_claims")
+    assert kc is not None and len(kc) == 1, \
+        f"fresh-session context must list ONE active claim, got {kc}"
+
+    # MCP retrieval: the same context through the protocol surface.
+    from test_mcp_server import _run_server  # noqa: E402
+
+    import re as _re
+    line0 = (reconciled / "knowledge_claims.jsonl").read_text().splitlines()[0]
+    # claim ids look like lc_kc_<investigation_id>_<n> — the id IS the map
+    cid = json.loads(line0)["id"]
+    iid = _re.match(r"lc_kc_(.+)_[0-9]+$", cid).group(1)
+
+    def via_mcp():
+        async def go(srv):
+            # same arg shape as the existing MCP tests
+            return await srv.call(
+                "investigate_context", {"investigation_id": iid,
+                                        "format": "json"})
+        return _run_server(inv_dir, go)
+
+    mcp_out = via_mcp()
+    mcp_claims = None
+    if isinstance(mcp_out, dict):
+        cont = mcp_out.get("context") or mcp_out
+        mcp_claims = (cont.get("knowledge_claims")
+                      or cont.get("continuation", {}).get("knowledge_claims"))
+    if mcp_claims is None:
+        mcp_text = mcp_out if isinstance(mcp_out, str) else json.dumps(mcp_out)
+        assert "scan-order finding" in mcp_text, mcp_text[:400]
+        assert mcp_text.count("scan-order finding") == 1, \
+            f"MCP retrieval must not double-list the finding: {mcp_text[:400]}"
+    else:
+        assert len(mcp_claims) == 1, \
+            f"MCP retrieval must list ONE active claim, got {mcp_claims}"
+
+
+def test_compatible_update_rejects_changed_edge_target():
+    """Defect B regression: gaining duplicate_of while CHANGING an
+    existing supersession target is a competing assertion, not a
+    compatible materialization — no matter the edge count."""
+    from investigate.registry import _compatible_lifecycle_update as compat
+    base = {"id": "kc-1", "version": 1, "statement": "s"}
+    prior = dict(base, superseded_by="claim-2")
+    later = dict(base, superseded_by="claim-3", duplicate_of="claim-4")
+    assert not compat(prior, later), \
+        "changed supersession target + new edge must NOT be compatible"
+    assert not compat(later, prior)
+    # monotonic materialization still works
+    assert compat(prior, dict(base, superseded_by="claim-2",
+                              duplicate_of="claim-4"))
+    assert compat(base, dict(base, duplicate_of="claim-9"))
