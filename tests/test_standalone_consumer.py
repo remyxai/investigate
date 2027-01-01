@@ -347,6 +347,7 @@ def _rewrite_edge(store: Path, claim_id: str, new_edges: dict) -> None:
     f.write_text("\n".join(lines) + "\n")
 
 
+@pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
 def test_compatible_update_rejects_incomparable_edge_sets(tmp_path):
     """Review round 2: two physically separate stores holding the same
     claim with INCOMPARABLE lifecycle edges (one superseded_by, the other
