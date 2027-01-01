@@ -149,7 +149,8 @@ jobs:
           set -e
           case "${{ matrix.lc-version }}" in
             git:*)
-              ref="${{ matrix.lc-version#git: }}"
+              ref="${{ matrix.lc-version }}"
+              ref="${ref#git:}"
               pip install "learning-contract @ git+https://github.com/remyxai/learning-contract@$ref"
               python -c "from learning_contract.contract import Contract; assert hasattr(Contract, 'active_claims'), 'paired leg requires the duplicate-lifecycle capability (active_claims)'"
               ;;
