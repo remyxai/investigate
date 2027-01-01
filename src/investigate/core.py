@@ -863,12 +863,15 @@ def revise_apply(outcome: str, presentation, revision_sha: str,
         prior_close = C.current_records(led)["close"]
         admissible = _active_admissible_evidence(led)
         disposition, _rule = E.normalize_outcome(outcome)
+        ev_view = _close_evidence_view(led, None)
         close_data = {"outcome": outcome, "decision": match.get("decision"),
                       "prereg_ref": f"preregistration:{pr['id']}",
                       "investigation_id": iid,
-                      "evidence_basis": (f"{len(admissible)} active admissible "
-                                         "evidence record(s)"),
-                      "evidence_refs": admissible}
+                      "evidence_basis": _basis_string(ev_view),
+                      "evidence_refs": admissible,
+                      "evidence_accounting": {
+                          k: ev_view[k] for k in
+                          ("cited", "cited_kinds", "cited_detail", "active_counts")}}
         if rationale:
             close_data["rationale"] = rationale
         if limitations:
@@ -903,9 +906,170 @@ def revise_apply(outcome: str, presentation, revision_sha: str,
         led.close()
 
 
+def _cited_record_detail(led: Ledger, ref: str) -> dict:
+    """Per-cited-record binding/validity/applicability metadata.
+
+    Citation establishes WHICH records a conclusion relies on — not that
+    those records satisfy the registered evidentiary requirements. This
+    view makes the requirements inspectable at the close itself: design
+    binding, validity conditions, and applicability travel WITH the
+    citation. A field the record does not carry is rendered as an
+    explicit null (a visible gap), never silently omitted — an F0
+    analytical observation legitimately has no design binding, and the
+    reviewer must be able to see that rather than infer it from absence.
+    Observation design binding resolves through the execution that
+    produced the measurement (intervention_ref -> governing_design),
+    the same chain the grounding rules use."""
+    kind, _, num = ref.rpartition(":")
+    entry = led.entry_get(int(num)) if num.isdigit() else None
+    try:
+        meta = json.loads(entry["notes"]) if entry and entry["notes"] else {}
+    except json.JSONDecodeError:
+        meta = {}
+    detail = {"ref": ref, "kind": kind}
+    if kind == "observation":
+        detail["applicability_conditions"] = meta.get("conditions")
+        detail["established_scope"] = meta.get("established_scope")
+        detail["instrument"] = meta.get("instrument")
+        detail["provenance"] = meta.get("provenance")
+        iv = meta.get("intervention_ref")
+        detail["intervention_ref"] = iv
+        binding = None
+        if isinstance(iv, str) and ":" in iv:
+            _, _, inum = iv.rpartition(":")
+            if inum.isdigit():
+                parent = led.entry_get(int(inum))
+                if parent is not None:
+                    try:
+                        pmeta = json.loads(parent["notes"] or "{}")
+                    except json.JSONDecodeError:
+                        pmeta = {}
+                    binding = pmeta.get("governing_design")
+        detail["design_binding"] = binding
+    elif kind == "receipt":
+        detail["design_binding"] = meta.get("governing_design")
+        detail["validity_conditions"] = meta.get("validity_conditions")
+        detail["revalidation_guidance"] = meta.get("revalidation_guidance")
+        detail["ladder_rung"] = meta.get("ladder_rung")
+        detail["execution_ref"] = meta.get("execution_ref")
+        detail["claims"] = meta.get("claims")
+    else:  # evidence
+        detail["file"] = meta.get("file")
+        detail["sha"] = meta.get("sha")
+        detail["phase"] = meta.get("phase")
+    return detail
+
+
+def _close_evidence_view(led: Ledger, cited: Optional[list]) -> dict:
+    """The close's evidence accounting across ALL record kinds.
+
+    A measurement-shaped investigation records its evidence as
+    observations and receipts, not as ingested evidence files — a close
+    that counted only ``evidence``-kind rows reported "none" over a ledger
+    full of grounded measurements. Existence is not sufficiency, though:
+    the basis separates records the conclusion CITES (via evidence_refs)
+    from records that merely exist and are active. Cited refs must exist
+    and be active at close time; an inactive citation refuses (citing a
+    voided or superseded record is exactly the corruption the check
+    prevents)."""
+    active_obs, inactive_obs = [], {}
+    for e in led.entries():
+        if e["kind"] != "observation":
+            continue
+        try:
+            meta = json.loads(e["notes"]) if e["notes"] else {}
+        except json.JSONDecodeError:
+            meta = {}
+        ref = f"observation:{e['id']}"
+        if meta.get("voided_by") or meta.get("superseded_by"):
+            inactive_obs[ref] = ("voided" if meta.get("voided_by")
+                                 else "superseded")
+        else:
+            active_obs.append(ref)
+    receipts = [f"receipt:{e['id']}" for e in led.entries()
+                if e["kind"] == "receipt"]
+    evidence = _active_admissible_evidence(led)
+    evidence_refs = [row["ref"] for row in evidence]
+
+    cited_valid = []
+    for ref in (cited or []):
+        kind, _, num = str(ref).rpartition(":")
+        if not num.isdigit():
+            raise InvestigateError(
+                f"malformed evidence ref {ref!r}: expected "
+                "'<kind>:<id>' (observation, receipt, or evidence)", 2)
+        if kind == "observation":
+            if ref in inactive_obs:
+                raise InvestigateError(
+                    f"refused: cited {ref} is {inactive_obs[ref]} — a "
+                    "conclusion cannot rest on a record that is not "
+                    "active", 3)
+            if ref not in active_obs:
+                raise InvestigateError(
+                    f"refused: cited {ref} does not exist", 3)
+        elif kind == "receipt":
+            if ref not in receipts:
+                raise InvestigateError(
+                    f"refused: cited {ref} does not exist", 3)
+        elif kind == "evidence":
+            if ref not in evidence_refs:
+                raise InvestigateError(
+                    f"refused: cited {ref} is not an active admissible "
+                    "evidence record", 3)
+        else:
+            raise InvestigateError(
+                f"cited ref {ref!r}: unsupported kind {kind!r} "
+                "(observation, receipt, or evidence)", 2)
+        cited_valid.append(ref)
+    return {
+        "cited": cited_valid,
+        "cited_detail": [_cited_record_detail(led, r) for r in cited_valid],
+        "cited_kinds": {
+            "observations": sum(1 for r in cited_valid
+                                if r.startswith("observation:")),
+            "receipts": sum(1 for r in cited_valid
+                            if r.startswith("receipt:")),
+            "evidence": sum(1 for r in cited_valid
+                            if r.startswith("evidence:")),
+        },
+        "active_uncited": {
+            "observations": [r for r in active_obs
+                             if r not in cited_valid],
+            "receipts": [r for r in receipts if r not in cited_valid],
+            "evidence": [r for r in evidence_refs
+                         if r not in cited_valid],
+        },
+        "active_counts": {
+            "observations": len(active_obs),
+            "receipts": len(receipts),
+            "evidence": len(evidence_refs),
+        },
+        "inactive_observations": inactive_obs,
+    }
+
+
+def _basis_string(view: dict) -> str:
+    """Render the accounting honestly: cited vs present-but-uncited."""
+    if not any(view["active_counts"].values()):
+        return "none"
+    c = view["cited_kinds"]
+    a = view["active_counts"]
+    cited = (f"{c['observations']} cited observation(s), "
+             f"{c['receipts']} cited receipt(s), "
+             f"{c['evidence']} cited evidence file(s)")
+    present = (f"{a['observations']} active observation(s), "
+               f"{a['receipts']} receipt(s), "
+               f"{a['evidence']} admissible evidence file(s) in ledger")
+    if any(c.values()):
+        return f"{cited} — of {present}"
+    return (f"0 cited records — {present}; existence is not sufficiency: "
+            "cite what supports the conclusion via --evidence-refs")
+
+
 def close(outcome: str, rationale: Optional[str] = None,
           limitations: Optional[str] = None, decision: Optional[str] = None,
-          root=None, actor: Optional[str] = None) -> dict:
+          root=None, actor: Optional[str] = None,
+          evidence_refs: Optional[list] = None) -> dict:
     """Close under a pre-committed stopping-rule outcome.
 
     Authority rules: the design must be locked and its baseline
@@ -964,6 +1128,8 @@ def close(outcome: str, rationale: Optional[str] = None,
                 (prior.get("outcome") or "").lower() == outcome.lower()
                 and (prior.get("rationale") or "") == (rationale or "")
                 and (prior.get("limitations") or "") == (limitations or "")
+                and (prior.get("cited_evidence") or []) ==
+                sorted(evidence_refs or [])
                 and decision in (None, prior.get("decision")))
             if identical:
                 return {"record_type": "closed", "id": active_close["id"],
@@ -988,23 +1154,32 @@ def close(outcome: str, rationale: Optional[str] = None,
                 "replacement is an explicit, auditable version", 3)
         admissible = _active_admissible_evidence(led)
         disposition, _rule = E.normalize_outcome(outcome)
-        evidence_basis = (f"{len(admissible)} active admissible evidence "
-                          f"record(s)") if admissible else "none"
+        ev_view = _close_evidence_view(led, evidence_refs)
+        evidence_basis = _basis_string(ev_view)
         # An outcome label alone does not establish truth: a confirmed/
         # refuted close resting on zero recorded evidence is allowed (F0
         # analytical and arm-run acquisitions may legitimately carry no
         # evidence-kind entry) but is flagged here and in the episode so
-        # every downstream consumer sees the basis it rests on.
+        # every downstream consumer sees the basis it rests on. Cited
+        # observations/receipts count as basis — a measurement-shaped
+        # investigation's close no longer reads as resting on nothing.
         evidence_warning = None
-        if not admissible and disposition in E.EVIDENCE_REQUIRED_DISPOSITIONS:
+        backing = len(admissible) + sum(ev_view["cited_kinds"].values())
+        if (not backing) and disposition in E.EVIDENCE_REQUIRED_DISPOSITIONS:
             evidence_warning = (
-                "closed with zero admissible evidence records; this label "
-                "asserts a finding nothing in the ledger recorded")
+                "closed with zero cited or admissible evidence records; "
+                "this label asserts a finding nothing in the ledger "
+                "recorded")
         close_data = {"outcome": outcome, "decision": match.get("decision"),
                       "prereg_ref": f"preregistration:{pr['id']}",
                       "investigation_id": iid,
                       "evidence_basis": evidence_basis,
-                      "evidence_refs": admissible}
+                      "evidence_refs": admissible,
+                      "evidence_accounting": {
+                          k: ev_view[k] for k in
+                          ("cited", "cited_kinds", "cited_detail", "active_counts")}}
+        if ev_view["cited"]:
+            close_data["cited_evidence"] = sorted(ev_view["cited"])
         if evidence_warning:
             close_data["evidence_warning"] = evidence_warning
         if rationale:
