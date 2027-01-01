@@ -57,7 +57,9 @@ def cmd_decide(args) -> int:
             return 0
         if args.submit:
             _print_json(K.decide_submit(_load_json(args.submit), args.actor,
-                                        getattr(args, "amendment_note", None)))
+                                        getattr(args, "amendment_note", None),
+                                        objective_ref=getattr(
+                                            args, "objective", None)))
             return 0
         if args.lock:
             _print_json(K.decide_lock())
@@ -67,6 +69,46 @@ def cmd_decide(args) -> int:
         return e.code
     print("decide needs --render-prompt | --submit FILE | --lock", file=sys.stderr)
     return 2
+
+
+def cmd_objective(args) -> int:
+    from . import objective as OBJ
+    root = Path.cwd()
+    try:
+        if args.action == "create":
+            _print_json(OBJ.create_objective(root, _load_json(args.spec)))
+        elif args.action == "show":
+            path = OBJ.find_objective(root)
+            if path is None:
+                print(f"no objective.json at or above {root}", file=sys.stderr)
+                return 2
+            _print_json(OBJ.load_objective(path))
+        elif args.action == "revise":
+            _print_json(OBJ.revise_objective(
+                root, _load_json(args.spec) if args.spec else {},
+                args.note or ""))
+        elif args.action == "advance-baseline":
+            _print_json(OBJ.advance_baseline(
+                root, args.config, args.evidence or [],
+                args.decision, args.note or ""))
+        elif args.action == "opportunity":
+            if args.set_status:
+                _print_json(OBJ.set_opportunity_status(
+                    root, args.opportunity_id, args.set_status,
+                    args.rationale or ""))
+            elif args.opportunity_id:
+                _print_json(next(o for o in OBJ.opportunities(root)
+                                 if o["id"] == args.opportunity_id))
+            else:
+                _print_json(OBJ.add_opportunity(
+                    root, args.hypothesis, args.discriminator,
+                    args.est_cost, args.expected_benefit or "unknown"))
+        elif args.action == "report":
+            _print_json(OBJ.objective_report(root))
+    except InvestigateError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    return 0
 
 
 def cmd_challenge(args) -> int:
@@ -1366,7 +1408,51 @@ def main() -> int:
                    help="who authored this pre-registration (default: agent)")
     s.add_argument("--amendment-note", default=None,
                    help="required reason when superseding a locked pre-reg")
+    s.add_argument("--objective", metavar="ID@VERSION", default=None,
+                   help="bind this design to a workspace objective version "
+                        "(investigate objective show); the binding records "
+                        "the objective's digest and refuses stale versions")
     s.set_defaults(func=cmd_decide)
+
+    s = sub.add_parser(
+        "objective",
+        help="persistent engineering objective: one stable, digested "
+             "statement of what 'better' means, shared by every "
+             "investigation under this workspace")
+    s.add_argument("action", choices=["create", "show", "revise",
+                                      "advance-baseline", "opportunity",
+                                      "report"])
+    s.add_argument("--spec", metavar="FILE",
+                   help="objective spec JSON (create; full or partial "
+                        "overlay for revise)")
+    s.add_argument("--note", default="",
+                   help="revision note (revise) or context (advance-baseline)")
+    s.add_argument("--config", help="new preferred baseline configuration "
+                                    "(advance-baseline)")
+    s.add_argument("--evidence", action="append", default=None,
+                   help="evidence reference supporting the advancement "
+                        "(repeatable)")
+    s.add_argument("--decision", default=None,
+                   help="decision reference that advances the baseline "
+                        "(investigation id or close:<id>)")
+    s.add_argument("--hypothesis",
+                   help="what the opportunity would establish (opportunity)")
+    s.add_argument("--discriminator",
+                   help="what result would refute it (opportunity)")
+    s.add_argument("--est-cost", dest="est_cost",
+                   help="rough cost estimate (opportunity)")
+    s.add_argument("--expected-benefit", dest="expected_benefit",
+                   default=None,
+                   help="expected benefit if it holds (opportunity; "
+                        "default 'unknown')")
+    s.add_argument("--set-status", dest="set_status", default=None,
+                   choices=["selected", "deferred", "dismissed", "proposed"],
+                   help="update an opportunity's status — selection is a "
+                        "recorded decision, distinct from any dispatch")
+    s.add_argument("--opportunity-id", dest="opportunity_id", default=None)
+    s.add_argument("--rationale", default="",
+                   help="why the status was set (opportunity --set-status)")
+    s.set_defaults(func=cmd_objective)
 
     s = sub.add_parser("challenge")
     s.add_argument("--render-prompt", action="store_true")

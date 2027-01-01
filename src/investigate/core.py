@@ -508,7 +508,8 @@ def decide_render_prompt(root=None) -> dict:
 
 
 def decide_submit(doc: dict, actor: Optional[str] = None,
-                  amendment_note: Optional[str] = None, root=None) -> dict:
+                  amendment_note: Optional[str] = None, root=None,
+                  objective_ref: Optional[str] = None) -> dict:
     led = Ledger(resolve_root(root))
     try:
         started = _now_pair()
@@ -523,6 +524,12 @@ def decide_submit(doc: dict, actor: Optional[str] = None,
         doc["_provenance"] = {"actor": actor or "agent", "recorded_at": utc_now()}
         if amendment_note:
             doc["_amendment_note"] = amendment_note
+        if objective_ref:
+            # Bind this investigation to a workspace objective version.
+            # binding_for refuses on stale/mismatched digest, so a binding
+            # always names an exact immutable version of the objective.
+            from . import objective as OBJ
+            doc["_objective_binding"] = OBJ.binding_for(led.root, objective_ref)
         try:
             P.validate_prereg(doc)
         except P.PreregError as e:
@@ -530,10 +537,13 @@ def decide_submit(doc: dict, actor: Optional[str] = None,
         pid = led.prereg_submit(doc)
         _finish_event(led.root, "design", started, f"preregistration:{pid}",
                       "ok", actor)
-        return {"record_type": "prereg_submitted", "id": pid,
-                "design_binding": prereg_binding(led.prereg_get(pid)),
-                "digest_algorithm": DESIGN_DIGEST_RECIPE,
-                "note": "validate + challenge, then lock the design"}
+        out = {"record_type": "prereg_submitted", "id": pid,
+               "design_binding": prereg_binding(led.prereg_get(pid)),
+               "digest_algorithm": DESIGN_DIGEST_RECIPE,
+               "note": "validate + challenge, then lock the design"}
+        if objective_ref:
+            out["objective_binding"] = doc["_objective_binding"]
+        return out
     finally:
         led.close()
 

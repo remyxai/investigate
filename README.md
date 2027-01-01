@@ -179,6 +179,45 @@ Knowledge reuse requires the `lc` extra: `pip install investigate-cli[lc]`.
 It writes portable records in the
 [Learning Contract](https://github.com/remyxai/learning-contract) format.
 
+## Persistent objectives across investigations
+
+Successive investigations answer different questions, but they often serve
+the same goal. A workspace-scope **objective** records that goal once —
+what "better" means, which metrics define it, and what must not regress —
+so each investigation binds to a stable reference instead of re-deciding
+what success is.
+
+```bash
+# one objective per workspace; digested, versioned
+investigate objective create --spec objective-spec.json
+investigate objective show
+
+# bind a design to an exact objective version (id@version)
+investigate decide --submit design.json --objective obj-x@1
+
+# the preferred baseline advances through decisions; the objective does not
+investigate objective advance-baseline --config "v2 pipeline" \
+    --decision inv-7 --evidence "close:12"
+
+# read-only report: decisions, reuse, unknowns — no ranking, no scores
+investigate objective report
+```
+
+Three properties are deliberate:
+
+- **Revisions are explicit.** An objective only changes via
+  `objective revise`, which records what it supersedes and flags whether
+  the change demands reassessing prior decisions. Bindings name an exact
+  version and digest; a stale or edited objective refuses to bind rather
+  than being silently reinterpreted.
+- **The baseline is not the objective.** Advancing the preferred
+  configuration (A → B → C) is an append-only history of adoption
+  decisions. The objective stays put while the baseline walks.
+- **Unknown is not negative.** The report separates what was recommended,
+  what was actually adopted, and what was observed afterward. Missing
+  evidence is reported as unknown; incomparable measurements are listed,
+  never ranked.
+
 ## How it works
 
 ```text
