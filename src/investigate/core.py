@@ -1119,7 +1119,7 @@ def close(outcome: str, rationale: Optional[str] = None,
         active_close = records["close"]
         if active_close:
             prior = records["close_doc"] or {}
-            # A conclusion is not silently replaceable (REMYX-424). An
+            # A conclusion is not silently replaceable. An
             # IDENTICAL retry is idempotent — it returns the original close
             # identity and mutates nothing. A DIFFERENT conclusion is a
             # correction and must go through the explicit revise workflow
@@ -2511,7 +2511,7 @@ def claim_capture_identity(
         category: Optional[str] = None) -> str:
     """Deterministic capture identity for idempotent claim capture.
 
-    REMYX-442: the same capture retried (network retry, agent replay,
+    The same capture retried (network retry, agent replay,
     session crash) must land on ONE active claim, not N. The identity is
     a content hash over every field the capture asserts — deliberately
     INCLUDING source_refs: a distinct source set is distinct provenance
@@ -2540,7 +2540,7 @@ def claim_capture_identity(
 
 
 def reconcile_claim_duplicates(root=None) -> dict:
-    """Explicit reconciliation of duplicate claim captures (REMYX-442).
+    """Explicit reconciliation of duplicate claim captures.
 
     For claims recorded BEFORE capture identity existed (and for any that
     bypassed it): compute each claim's identity, give the FIRST capture
@@ -2716,7 +2716,7 @@ def record_claim(statement: str, knowledge_type: str,
                         f"refused: {supersedes} is already superseded by "
                         f"this investigation's entry {e['id']}; supersede "
                         f"the active replacement instead", 3)
-        # REMYX-442 idempotent capture: an identical retry returns the
+        # Idempotent capture: an identical retry returns the
         # ORIGINAL claim (with duplicate_of metadata) and records an
         # audit event — it must not add a second active claim. The
         # claim_identity PK also makes concurrent identical captures

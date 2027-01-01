@@ -1,4 +1,4 @@
-"""MCP knowledge-authorization boundary tests (REMYX-420 / REMYX-424).
+"""MCP knowledge-authorization boundary tests.
 
 Review requirement: a recognizable directory structure is not, by itself,
 an authorization boundary. These tests pin that knowledge_dirs access is

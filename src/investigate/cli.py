@@ -1614,7 +1614,7 @@ def main() -> int:
     s.set_defaults(func=cmd_claim)
 
     s = sub.add_parser("reconcile-claims",
-                       help="reconcile duplicate claim captures (REMYX-442)")
+                       help="reconcile duplicate claim captures")
     s.set_defaults(func=cmd_reconcile_claims)
 
     s = sub.add_parser("apply",
