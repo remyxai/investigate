@@ -33,7 +33,8 @@ from . import dispatch as D
 from . import episodes as E
 from . import prereg as P
 from .intelligence import predict
-from .ledger import Ledger, find_root, utc_now
+from .ledger import (Ledger, find_root, utc_now, canonical_design_json,
+                     DESIGN_DIGEST_RECIPE)
 
 
 class InvestigateError(Exception):
@@ -180,10 +181,46 @@ def _active_admissible_evidence(led: Ledger) -> list[dict]:
 def prereg_binding(pr: dict) -> dict:
     """The exact design a challenge must be bound to at review time."""
     import hashlib
-    canonical = json.dumps(json.loads(pr["doc"]), ensure_ascii=False,
-                           sort_keys=True, separators=(",", ":"))
     return {"id": pr["id"],
-            "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+            "sha256": hashlib.sha256(
+                canonical_design_json(json.loads(pr["doc"])).encode()
+            ).hexdigest()}
+
+
+
+def verify_binding(prereg_id: int, sha256: str, root=None) -> dict:
+    """Out-of-band verification of a design digest: is `sha256` the
+    canonical digest of preregistration:<prereg_id> as stored?
+
+    Historical digests keep verifying forever — the recipe and the stored
+    rows are immutable, so a verdict bound to an amended-away design
+    version still checks against the row it named. A digest that does not
+    match names the CURRENT canonical digest for comparison."""
+    import hashlib
+    led = Ledger(resolve_root(root))
+    try:
+        pr = led.prereg_get(int(prereg_id))
+        if not pr:
+            raise InvestigateError(
+                f"no pre-registration with id {prereg_id}", 2)
+        doc = json.loads(pr["doc"])
+        computed = hashlib.sha256(
+            canonical_design_json(doc).encode()).hexdigest()
+        offered = (sha256 or "").strip().lower()
+        return {
+            "record_type": "binding_verification",
+            "prereg_ref": f"preregistration:{prereg_id}",
+            "digest_algorithm": DESIGN_DIGEST_RECIPE,
+            "computed_sha256": computed,
+            "offered_sha256": offered,
+            "matches": offered == computed,
+            "note": "" if offered == computed else
+                    "the offered digest does not match this design version; "
+                    "compare against computed_sha256, and remember the "
+                    "binding is over the LEDGER-stored document, not the "
+                    "authoring file"}
+    finally:
+        led.close()
 
 
 def doc_notes(row: Optional[dict]) -> Optional[dict]:
@@ -492,6 +529,8 @@ def decide_submit(doc: dict, actor: Optional[str] = None,
         _finish_event(led.root, "design", started, f"preregistration:{pid}",
                       "ok", actor)
         return {"record_type": "prereg_submitted", "id": pid,
+                "design_binding": prereg_binding(led.prereg_get(pid)),
+                "digest_algorithm": DESIGN_DIGEST_RECIPE,
                 "note": "validate + challenge, then lock the design"}
     finally:
         led.close()

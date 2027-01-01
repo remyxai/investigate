@@ -57,6 +57,27 @@ CREATE INDEX IF NOT EXISTS events_phase_idx ON events(phase);
 ROOT_DIRNAME = ".investigate"
 
 
+# The canonicalization the design digest hashes — published so out-of-band
+# verification never needs to reverse-engineer it (the W#3 challenge arc's
+# reviewers had to). Do not change: every recorded binding and every
+# historical verdict depends on this exact recipe.
+DESIGN_DIGEST_RECIPE = (
+    "sha256 over the UTF-8 encoding of the LEDGER-STORED pre-registration "
+    "document serialized as compact JSON: json.dumps(doc, ensure_ascii=False,"
+    " sort_keys=True, separators=(',', ':')). Server-injected bookkeeping "
+    "keys (_provenance, _amendment_note) are INCLUDED — they are part of the "
+    "stored document the binding was computed over. The on-disk authoring "
+    "file is NOT the hashed object; verify against the ledger copy "
+    "(preregistration:<id>).")
+
+
+def canonical_design_json(doc) -> str:
+    """The exact serialization DESIGN_DIGEST_RECIPE names — the one shared
+    canonicalization every digest computation and verification uses."""
+    return json.dumps(doc, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
