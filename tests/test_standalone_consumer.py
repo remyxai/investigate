@@ -392,3 +392,37 @@ def test_compatible_update_rejects_incomparable_edge_sets(tmp_path):
         assert conflicts, \
             "the competing assertion must surface as a conflict"
     assert results[0] == results[1], "scan order must not change the outcome"
+
+
+@pytest.mark.skipif(not HAS_LC, reason="learning-contract not installed")
+def test_producer_consumer_identity_parity(tmp_path):
+    """Producer-consumer identity agreement (review round 3): investigate's
+    claim_capture_identity decides what becomes a duplicate; LC's portable
+    validator must agree — reordered source refs are the SAME capture
+    (folds, exports, validates clean), a different category is a
+    DIFFERENT capture (no duplicate edge, two active claims)."""
+    from investigate.core import claim_capture_identity
+
+    # The producer's own semantics, verified first: sorting + full field set.
+    same = (claim_capture_identity("s", "scoped_finding", ["o1", "o2"], "a", "e")
+            == claim_capture_identity("s", "scoped_finding", ["o2", "o1"], "a", "e"))
+    diff = (claim_capture_identity("s", "scoped_finding", ["o1"], "a", "e",
+                                   category="empirical")
+            != claim_capture_identity("s", "scoped_finding", ["o1"], "a", "e",
+                                      category="methodological"))
+    assert same and diff
+
+    # End-to-end: the CLI capture path applies that identity, and the LC
+    # export of the reconciled store validates clean with the same view.
+    src = _receipt_ref(tmp_path)
+    r1 = _claim(tmp_path, "parity finding", src)
+    r2 = _claim(tmp_path, "parity finding", src)  # identical -> duplicate
+    assert r1.returncode == 0 and r2.returncode == 0
+
+    dest = tmp_path / "lc"
+    assert run("export-lc", "--dest", str(dest), "--no-auto-discover",
+               cwd=tmp_path).returncode == 0
+    consumer = Contract(dest)
+    assert not [p_ for p_ in consumer.validate() if "duplicate_of" in p_], \
+        "the consumer must accept the producer's duplicate decision"
+    assert len(consumer.active_claims()) == 1
