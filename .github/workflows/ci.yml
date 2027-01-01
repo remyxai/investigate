@@ -142,36 +142,25 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # The git: leg is the PAIRED RELEASE leg (duplicate-of interop): it
-        # installs learning-contract from the paired branch so the
-        # interoperability acceptance tests run UNSKIPPED against the
-        # actual new version — a skip there fails the job. Release legs
-        # tolerate exactly one skip reason (the paired capability is not
-        # in those wheels yet).
-        # The git: leg is pinned to the EXACT COMMIT of the paired branch (not the
-        # branch name, whose deletion would break this leg). Swap to the released
-        # learning-contract version once the paired PR ships a wheel.
-        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3", "git:c774eabecc54b5094836696d8292acc03f71d8af"]
+        # The 0.1.0a4 leg is the PAIRED RELEASE leg (duplicate-of interop):
+        # the wheel that ships the capability, so the interoperability
+        # acceptance tests run UNSKIPPED there — a skip fails the job.
+        # Older release legs tolerate exactly the documented floor gaps
+        # (capabilities their wheels predate).
+        lc-version: ["0.1.0a1", "0.1.0a2", "0.1.0a3", "0.1.0a4"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install the Learning Contract (release wheel or paired branch), then Investigate against it
+      - name: Install the Learning Contract release wheel, then Investigate against it
         run: |
           set -e
-          case "${{ matrix.lc-version }}" in
-            git:*)
-              ref="${{ matrix.lc-version }}"
-              ref="${ref#git:}"
-              pip install "learning-contract @ git+https://github.com/remyxai/learning-contract@$ref"
-              python -c "from learning_contract.contract import Contract; assert hasattr(Contract, 'active_claims'), 'paired leg requires the duplicate-lifecycle capability (active_claims)'"
-              ;;
-            *)
-              pip install "learning-contract==${{ matrix.lc-version }}"
-              pip show learning-contract | grep -qx "Version: ${{ matrix.lc-version }}"
-              ;;
-          esac
+          pip install "learning-contract==${{ matrix.lc-version }}"
+          pip show learning-contract | grep -qx "Version: ${{ matrix.lc-version }}"
+          if [ "${{ matrix.lc-version }}" = "0.1.0a4" ]; then
+            python -c "from learning_contract.contract import Contract; assert hasattr(Contract, 'active_claims'), 'paired release must carry the duplicate lifecycle (active_claims)'"
+          fi
           pip install -e ".[test,lc]"
       - name: Run the integration tests (a skip fails the job)
         run: |
@@ -186,8 +175,8 @@ jobs:
           # Tolerated skip reasons per leg (documented floor gaps):
           #   0.1.0a1 — predates learning_contract.access AND marker-in-ref-lists
           #   0.1.0a2 — predates marker-in-ref-lists (access module exists)
-          #   0.1.0a3 — tolerates only the paired-interop capability skip
-          #   git:*   — ZERO tolerance (the paired release has it)
+          #   0.1.0a3 — predates the duplicate lifecycle (the paired release)
+          #   0.1.0a4 — ZERO tolerance (the paired release has it)
           TOLERATED=""
           case "${{ matrix.lc-version }}" in
             0.1.0a1) TOLERATED="learning_contract.access|marker-in-ref-lists|duplicate lifecycle" ;;
