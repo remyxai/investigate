@@ -9,10 +9,12 @@ behavior — never a parallel path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import socket
+import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -2501,6 +2503,105 @@ def void_observation(entry_id: int, reason: str, root=None) -> dict:
 _CLAIM_SOURCE_KINDS = ("observation", "evidence", "receipt")
 
 
+def claim_capture_identity(
+        statement: str, knowledge_type: str, source_refs: list,
+        applicability_conditions: str, exclusion_conditions: str,
+        established_scope: Optional[str] = None,
+        claim_scope: Optional[str] = None,
+        category: Optional[str] = None) -> str:
+    """Deterministic capture identity for idempotent claim capture.
+
+    REMYX-442: the same capture retried (network retry, agent replay,
+    session crash) must land on ONE active claim, not N. The identity is
+    a content hash over every field the capture asserts — deliberately
+    INCLUDING source_refs: a distinct source set is distinct provenance
+    and is preserved as a separate claim (note: distinct provenance is
+    not, by itself, a claim of statistically independent corroboration).
+    Deliberately EXCLUDING nothing semantic and adding nothing volatile
+    (no timestamps, no entry ids): byte-identical captures collide,
+    applicability/exclusion edits do not. This is deterministic identity,
+    NOT semantic deduplication — rewording the same finding still lands
+    as a new claim.
+    """
+    basis = {
+        "statement": statement,
+        "knowledge_type": knowledge_type,
+        "category": category or "",
+        "established_scope": established_scope or "",
+        "claim_scope": claim_scope or "",
+        "applicability_conditions": applicability_conditions,
+        "exclusion_conditions": exclusion_conditions,
+        "source_refs": sorted(str(r) for r in source_refs),
+    }
+    return hashlib.sha256(
+        json.dumps(basis, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def reconcile_claim_duplicates(root=None) -> dict:
+    """Explicit reconciliation of duplicate claim captures (REMYX-442).
+
+    For claims recorded BEFORE capture identity existed (and for any that
+    bypassed it): compute each claim's identity, give the FIRST capture
+    (lowest rowid) ownership of it, and mark every later identical
+    capture ``duplicate_of`` the first. Duplicates are PRESERVED as audit
+    evidence — never deleted, never superseded (supersession asserts
+    correction; duplication asserts identity) — but they are excluded
+    from active-knowledge projections (context, registry, LC export) so
+    they cannot inflate apparent support.
+
+    Idempotent: a second run finds nothing new to reconcile.
+    """
+    led = Ledger(resolve_root(root))
+    seen: dict[str, int] = {}
+    pairs, skipped_superseded = [], 0
+    with led.db:
+        for e in led.entries():
+            if e["kind"] != "knowledge_claim":
+                continue
+            meta = doc_notes(e) or {}
+            if meta.get("duplicate_of"):
+                continue  # already reconciled
+            if meta.get("superseded_by"):
+                # A superseded chain member: its identity belongs to
+                # whichever version is ACTIVE; reconciling dead versions
+                # would mark the wrong thing duplicate.
+                skipped_superseded += 1
+                continue
+            identity = meta.get("capture_identity") or claim_capture_identity(
+                meta.get("statement", ""), meta.get("knowledge_type", ""),
+                meta.get("source_refs", []),
+                meta.get("applicability_conditions", ""),
+                meta.get("exclusion_conditions", ""),
+                meta.get("established_scope"), meta.get("claim_scope"),
+                meta.get("category"))
+            owner = seen.get(identity)
+            if owner is None:
+                seen[identity] = e["id"]
+                led.db.execute(
+                    "INSERT OR IGNORE INTO claim_identity"
+                    "(capture_identity, entry_id) VALUES(?,?)",
+                    (identity, e["id"]))
+                if not meta.get("capture_identity"):
+                    meta["capture_identity"] = identity
+                    led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                                   (json.dumps(meta), e["id"]))
+                continue
+            meta["duplicate_of"] = owner
+            if not meta.get("capture_identity"):
+                meta["capture_identity"] = identity
+            led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                           (json.dumps(meta), e["id"]))
+            pairs.append({"duplicate": e["id"], "kept": owner,
+                          "capture_identity": identity})
+    return {"record_type": "claim_duplicate_reconciliation",
+            "reconciled": len(pairs), "pairs": pairs,
+            "skipped_superseded_versions": skipped_superseded,
+            "note": ("duplicates preserved as audit evidence, excluded "
+                     "from active knowledge; rerun is idempotent")}
+
+
 def record_claim(statement: str, knowledge_type: str,
                  source_refs: list[str],
                  applicability_conditions: str,
@@ -2615,7 +2716,49 @@ def record_claim(statement: str, knowledge_type: str,
                         f"refused: {supersedes} is already superseded by "
                         f"this investigation's entry {e['id']}; supersede "
                         f"the active replacement instead", 3)
+        # REMYX-442 idempotent capture: an identical retry returns the
+        # ORIGINAL claim (with duplicate_of metadata) and records an
+        # audit event — it must not add a second active claim. The
+        # claim_identity PK also makes concurrent identical captures
+        # safe: exactly one transaction wins the insert.
+        identity = claim_capture_identity(
+            statement, knowledge_type, source_refs,
+            applicability_conditions, exclusion_conditions,
+            established_scope, claim_scope, category)
+        ident_row = led.db.execute(
+            "SELECT entry_id FROM claim_identity WHERE capture_identity=?",
+            (identity,)).fetchone()
+        if ident_row:
+            prior = led.entry_get(ident_row[0])
+            prior_meta = json.loads((prior or {}).get("notes") or "{}")
+            if prior_meta.get("superseded_by"):
+                raise InvestigateError(
+                    f"identical capture is entry {prior['id']}, already "
+                    f"superseded by {prior_meta['superseded_by']} — a "
+                    "superseded statement is not re-activated by verbatim "
+                    "re-capture; supersede the ACTIVE replacement with "
+                    "corrected content instead", 3)
+            now = utc_now()
+            led.db.execute(
+                "INSERT INTO events(phase, investigation_id, ref, "
+                "started_at, ended_at, wall_seconds, status, actor) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("claim_retry", led.investigation_id(),
+                 f"knowledge_claim:{prior['id']}", now, now, 0.0,
+                 "duplicate_returned", "record_claim"))
+            return {"record_type": "knowledge_claim",
+                    "entry": prior["id"],
+                    "version": prior_meta.get("version", 1),
+                    "idempotent_retry": True,
+                    "duplicate_of": prior["id"],
+                    "capture_identity": identity,
+                    "retry_note": ("identical capture retry — original "
+                                   "returned, no new active record; audit "
+                                   "event recorded"),
+                    **{k: v for k, v in prior_meta.items()
+                       if k != "version"}}
         meta = {"version": version,
+                "capture_identity": identity,
                 "statement": statement,
                 "knowledge_type": knowledge_type,
                 "source_refs": source_refs,
@@ -2638,17 +2781,40 @@ def record_claim(statement: str, knowledge_type: str,
         # transaction. If either fails, neither takes effect. External
         # supersedes have no local prior to mark — the link materializes
         # at export.
-        with led.db:
-            cur = led.db.execute(
-                "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
-                " VALUES(?,?,?,?,?,?)",
-                ("", "", "knowledge_claim", 0.0, json.dumps(meta), utc_now()))
-            eid = cur.lastrowid
-            if supersedes is not None and not external_supersedes:
-                prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
-                prior_meta["superseded_by"] = eid
-                led.db.execute("UPDATE entries SET notes=? WHERE id=?",
-                               (json.dumps(prior_meta), supersedes))
+        try:
+            with led.db:
+                cur = led.db.execute(
+                    "INSERT INTO entries(decision,arm,kind,value,notes,created_at)"
+                    " VALUES(?,?,?,?,?,?)",
+                    ("", "", "knowledge_claim", 0.0, json.dumps(meta), utc_now()))
+                eid = cur.lastrowid
+                led.db.execute(
+                    "INSERT INTO claim_identity(capture_identity, entry_id)"
+                    " VALUES(?,?)", (identity, eid))
+                if supersedes is not None and not external_supersedes:
+                    prior_meta = json.loads(led.entry_get(supersedes).get("notes") or "{}")
+                    prior_meta["superseded_by"] = eid
+                    led.db.execute("UPDATE entries SET notes=? WHERE id=?",
+                                   (json.dumps(prior_meta), supersedes))
+        except sqlite3.IntegrityError:
+            # Lost a concurrent race for the same identity: the winner's
+            # claim is this capture's claim. Return it idempotently.
+            row = led.db.execute(
+                "SELECT entry_id FROM claim_identity WHERE capture_identity=?",
+                (identity,)).fetchone()
+            if not row:
+                raise
+            winner = led.entry_get(row[0])
+            wmeta = json.loads((winner or {}).get("notes") or "{}")
+            return {"record_type": "knowledge_claim",
+                    "entry": winner["id"],
+                    "version": wmeta.get("version", 1),
+                    "idempotent_retry": True,
+                    "duplicate_of": winner["id"],
+                    "capture_identity": identity,
+                    "retry_note": "concurrent identical capture resolved "
+                                  "to the winner (unique identity)",
+                    **{k: v for k, v in wmeta.items() if k != "version"}}
         out = {"record_type": "knowledge_claim", "entry": eid,
                "version": version, **{k: v for k, v in meta.items()
                                       if k != "version"}}

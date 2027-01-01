@@ -550,6 +550,11 @@ def _knowledge_claims(ledger: Ledger) -> list:
         meta = _doc(e, "notes") or {}
         if meta.get("superseded_by"):
             continue
+        if meta.get("duplicate_of"):
+            # REMYX-442: a reconciled duplicate is audit evidence, not
+            # active knowledge — listing it here would double-count the
+            # same finding for a fresh session.
+            continue
         out.append({
             "ref": f"knowledge_claim:{e['id']}",
             "version": meta.get("version"),
