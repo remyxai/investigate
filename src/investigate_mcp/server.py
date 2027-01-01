@@ -202,11 +202,12 @@ def investigate_close(investigation_id: str, outcome: str,
                        "or markdown. With ref: resolve one stored record "
                        "instead. With knowledge_dirs: include compiled prior "
                        "claims from the local knowledge registry. knowledge_dirs "
-                       "entries are authorized when inside this investigation's "
-                       "workspace, or when a sibling directory is itself an "
-                       "investigation or LC store (the cross-investigation "
-                       "reuse unit); anything else is ignored and reported in "
-                       "knowledge_scan, never silently."))
+                       "entries are authorized only when inside this "
+                       "investigation's workspace or registered in the "
+                       "workspace's .investigate/authorized_stores.txt — "
+                       "directory markers are not authorization; anything "
+                       "else is ignored and reported in knowledge_scan, "
+                       "never silently."))
 def investigate_context(investigation_id: str, format: str = "json",
                         ref: Optional[str] = None,
                         knowledge_dirs: Optional[list[str]] = None) -> str:
@@ -230,37 +231,69 @@ def investigate_context(investigation_id: str, format: str = "json",
         if knowledge_dirs and ignored:
             # Reported outside the digest-covered context fields: the scan
             # report describes this call's authorization decisions, not
-            # investigation state.
+            # investigation state. An all-refused scan still states its
+            # zeros — a refused scan must be distinguishable from a scan
+            # that ran and indexed nothing.
             scan = body.setdefault("knowledge_scan", {})
+            if not authorized:
+                scan.update({"stores": 0, "claims_indexed": 0,
+                             "claims_returned": 0})
             scan["ignored"] = ignored
         return body
     return _guard(run)
 
 
+AUTHORIZED_STORES_FILENAME = "authorized_stores.txt"
+
+
+def _read_authorized_stores(root: Path) -> list[Path]:
+    """The workspace's explicit knowledge-store registration.
+
+    ``<workspace>/.investigate/authorized_stores.txt`` — one path per
+    line, ``#`` comments and blank lines ignored. Paths may be absolute
+    or relative to the workspace. Each entry authorizes the entry itself
+    and its subtree: the operator chooses how broad to grant. Entries are
+    resolved, so a symlinked entry authorizes exactly what it points at —
+    nothing wider. A missing file authorizes nothing beyond the workspace.
+    """
+    allowlist = Path(root) / AUTHORIZED_STORES_FILENAME
+    if not allowlist.is_file():
+        return []
+    workspace = root.parent.resolve()
+    roots = []
+    try:
+        text = allowlist.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        p = Path(entry)
+        if not p.is_absolute():
+            p = workspace / p
+        try:
+            roots.append(p.resolve())
+        except OSError:
+            continue
+    return roots
+
+
 def _authorize_knowledge_dirs(root: Path, knowledge_dirs: list):
     """Authorize caller-supplied knowledge directories.
 
-    The MCP surface must not scan arbitrary caller-supplied paths. A
-    directory is authorized when it is inside this investigation's
-    workspace, OR when a SIBLING directory is itself an investigation
-    (contains .investigate/) or directly holds an LC store
-    (learning_contract/ or jsonl record files) — exactly the documented
-    reuse unit: a new investigation consulting a prior sibling's export.
-    Anything else (including arbitrary host trees) is ignored and
-    reported, never silently dropped.
+    The MCP surface must not scan arbitrary caller-supplied paths, and a
+    recognizable directory structure is NOT an authorization boundary:
+    an ``.investigate/`` or Learning Contract marker only identifies a
+    candidate store; it grants nothing. A directory is authorized when it
+    is inside this investigation's workspace, OR when it is registered in
+    the workspace's ``.investigate/authorized_stores.txt`` (the entry or
+    its subtree). Anything else — including unregistered sibling
+    investigations and symlinked markers — is ignored and reported,
+    never silently dropped.
     """
-    from investigate.ledger import ROOT_DIRNAME
-    from investigate.registry import LC_RECORD_TYPES
-
-    def _is_reusable_sibling(resolved: Path) -> bool:
-        if (resolved / ROOT_DIRNAME).is_dir():
-            return True
-        if (resolved / "learning_contract").is_dir():
-            return True
-        return any((resolved / f"{rt}s.jsonl").is_file()
-                   for rt in LC_RECORD_TYPES)
-
     workspace = root.parent.resolve()
+    registered = _read_authorized_stores(root)
     authorized, ignored = [], []
     for d in knowledge_dirs:
         try:
@@ -270,13 +303,15 @@ def _authorize_knowledge_dirs(root: Path, knowledge_dirs: list):
             continue
         if resolved == workspace or workspace in resolved.parents:
             authorized.append(resolved)
-        elif resolved.parent == workspace.parent and _is_reusable_sibling(resolved):
+            continue
+        if any(resolved == r or r in resolved.parents for r in registered):
             authorized.append(resolved)
-        else:
-            ignored.append({
-                "dir": d,
-                "reason": "outside this workspace and not a sibling "
-                          "investigation or LC store"})
+            continue
+        ignored.append({
+            "dir": d,
+            "reason": "outside this workspace and not registered in "
+                      ".investigate/authorized_stores.txt (directory "
+                      "markers are not authorization)"})
     return authorized, ignored
 
 

@@ -1649,7 +1649,8 @@ def context(ref: Optional[str] = None, fmt: str = "json", root=None,
     if registry_dirs:
         from . import registry as R
         from . import compiler as Comp
-        reg = R.scan([Path(d) for d in registry_dirs])
+        scan_stats: dict = {}
+        reg = R.scan([Path(d) for d in registry_dirs], stats=scan_stats)
         question = led.meta("question") or ""
         design_ctx = ""
         pr = led.prereg_latest()
@@ -1670,12 +1671,19 @@ def context(ref: Optional[str] = None, fmt: str = "json", root=None,
         if compiled:
             ctx["prior_knowledge"] = compiled
         # Never silent: a scan that indexed nothing must say so, or an
-        # empty reuse result is indistinguishable from a no-op.
+        # empty reuse result is indistinguishable from a no-op. Dropped
+        # malformed content is reported too — its removal from retrieval
+        # is deliberate and visible, never silent.
         ctx["knowledge_scan"] = {
             "stores": len(reg),
             "claims_indexed": sum(len(e.get("claims", []))
                                   for e in reg),
             "claims_returned": len(compiled),
+            **({"records_dropped": scan_stats["dropped"]}
+               if scan_stats.get("dropped") else {}),
+            **({"symlinked_record_files_rejected":
+               scan_stats["symlinked_record_files"]}
+               if scan_stats.get("symlinked_record_files") else {}),
         }
         # Recompute using the SAME canonical digest function
         C.recompute_digest(ctx)
