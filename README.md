@@ -179,6 +179,60 @@ Knowledge reuse requires the `lc` extra: `pip install investigate-cli[lc]`.
 It writes portable records in the
 [Learning Contract](https://github.com/remyxai/learning-contract) format.
 
+## Persistent objectives across investigations
+
+Successive investigations answer different questions, but they often serve
+the same goal. A workspace-scope **objective** records that goal once —
+what "better" means, which metrics define it, and what must not regress —
+so each investigation binds to a stable reference instead of re-deciding
+what success is.
+
+```bash
+# one objective per workspace; digested, versioned, full history kept
+investigate objective create --spec objective-spec.json
+investigate objective show
+
+# bind a design to an exact objective version (id@version)
+investigate decide --submit design.json --objective obj-x@1
+
+# the preferred baseline advances through decisions; the objective does not.
+# the decision must resolve exactly (investigation + its close entry); resolution establishes decision identity, not deployment
+investigate objective advance-baseline --config "v2 pipeline" \
+    --investigation inv-7 --decision close:12 --evidence observation:34
+
+# read-only report: decisions, reuse, unknowns — no ranking, no scores
+investigate objective report
+```
+
+Four properties are deliberate:
+
+- **Revisions are explicit and fully preserved.** An objective only
+  changes via `objective revise`, which records what it supersedes and
+  flags whether the change demands reassessing prior decisions — and
+  every historical version stays recoverable, so a past decision can be
+  reconstructed against the metrics it was actually judged under.
+  Bindings name an exact version and digest; a stale or edited
+  objective refuses to bind rather than being silently reinterpreted.
+- **The baseline is not the objective.** Advancing the preferred
+  configuration (A → B → C) is an append-only history of adoption
+  decisions resting on resolvable evidence. A resolved decision
+  (`decision_resolved`) establishes decision identity — that the close
+  exists and its design bound this objective — not deployment; actual
+  adoption stays operator-reported unless separately evidenced.
+- **Reuse is measured in evidence levels, not mentions.** A finding
+  being available, being consulted (a structured `prior_findings`
+  reference in a design, investigation-qualified so independent
+  acquisitions of the same content keep their distinct provenance),
+  being applied (an application record with an applicability
+  assessment), being reported as influential, and demonstrably changing
+  an outcome are separate events — text mentions, bare hashes and
+  colliding local entry ids prove nothing.
+- **Unknown is not negative.** The report separates what was
+  recommended, what was actually adopted, and what was observed after
+  adoption — and a post-adoption observation only counts when it
+  explicitly links the decision it measures. Missing evidence is
+  unknown; incomparable measurements are listed, never ranked.
+
 ## How it works
 
 ```text

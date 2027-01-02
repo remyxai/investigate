@@ -75,7 +75,20 @@ jobs:
           cat > p.json <<'EOF'
           {"question":"Smoke question?","alternatives":[{"name":"a","description":"d"},{"name":"b","description":"i"}],"adversarial_baseline":{"name":"b","description":"i","why_strongest":"tuned","rejected_candidates":[{"name":"w","why_rejected":"weak"}]},"critical_unknowns":["u"],"experiment_ladder":[{"fidelity":0,"description":"read","est_cost":"5m"},{"fidelity":1,"description":"probe","est_cost":"15m"}],"budget":{"max_acquisition_minutes":30,"max_wall_hours":1},"stopping_rule":{"outcomes":[{"label":"adopt","decision":"a"},{"label":"reject","decision":"b"},{"label":"inconclusive","decision":"route"}]}}
           EOF
-          /tmp/clean/bin/investigate decide --submit p.json
+          cat > o.json <<'EOF'
+          {"objective_id":"obj-smoke","system_scope":"smoke","metrics":[{"id":"m","unit":"u","direction":"decrease"}],"hard_guardrails":["g"],"baseline":{"config":"a"},"owner":"smoke","validity_conditions":"smoke"}
+          EOF
+          /tmp/clean/bin/investigate objective create --spec o.json
+          /tmp/clean/bin/investigate decide --submit p.json --objective obj-smoke@1
+          /tmp/clean/bin/investigate objective report | python3 -c '
+          import json,sys
+          r=json.load(sys.stdin)
+          assert r["objective"]["objective_id"]=="obj-smoke", r["objective"]
+          assert r["decisions"]==[], "no close yet: a bound design is a binding, not a decision"
+          assert len(r["bindings"])==1, r["bindings"]
+          assert r["knowledge_reuse"]["levels"]["available"]["count"]==0
+          assert r["comparative_fitness"]["status"]=="unimplemented", r["comparative_fitness"]
+          print("objective create + bind + report: OK")'
           BINDING=$(/tmp/clean/bin/investigate challenge --render-prompt | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["review_binding"]))')
           python3 - "$BINDING" <<'EOF'
           import json,sys
