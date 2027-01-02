@@ -65,10 +65,16 @@ REQUIRED_FIELDS = (
     "hard_guardrails", "baseline", "owner", "validity_conditions",
 )
 
-# Structured prior-findings reference: a claim capture identity (32 hex,
-# the content identity producer and LC consumer already agree on),
-# optionally pinned to a version.
-_PRIOR_REF_RE = re.compile(r"^([0-9a-f]{32})(?::(\d+))?$")
+# Structured prior-findings reference: an INVESTIGATION-QUALIFIED claim
+# capture identity. The producer's capture hash covers content plus
+# source refs, but source refs are investigation-local (observation:2 in
+# two ledgers is two different observations), so identical content with
+# same-shaped local refs collides across investigations. Qualifying by
+# the originating investigation preserves distinct provenance — exactly
+# the distinction the Learning Contract work protects.
+_PRIOR_REF_RE = re.compile(
+    r"^([A-Za-z0-9._-]+):([0-9a-f]{32})(?::(\d+))?$")
+_PRIOR_BARE_RE = re.compile(r"^([0-9a-f]{32})(?::(\d+))?$")
 
 # Ledger entry kinds that can be referenced as decision/evidence refs.
 _ENTRY_REF_RE = re.compile(r"^([a-z_]+):(\d+)$")
@@ -324,7 +330,7 @@ def advance_baseline(directory: Path, config: str,
     `close:<n>` entry, whose preregistration binds this objective. An
     unresolvable reference is refused; passing --operator-reported
     records the adoption explicitly as unverified (the report keeps it
-    distinct from verified adoption and attributes it to nothing).
+    distinct from decision-resolved adoption and attributes it to nothing).
 
     Evidence refs of ledger-entry form (`<kind>:<id>`) must resolve in
     the same investigation's ledger; other strings are recorded as
@@ -334,7 +340,7 @@ def advance_baseline(directory: Path, config: str,
     evidence = evidence or []
 
     advancing = _resolve_decision_ref(directory, investigation, decision_ref)
-    verified_evidence: list[str] = []
+    resolved_evidence: list[str] = []
     unresolved: list[str] = []
     external: list[str] = []
 
@@ -371,7 +377,7 @@ def advance_baseline(directory: Path, config: str,
                 continue
             rows = _query(db, "select id from entries where kind=? and id=?",
                           (m.group(1), int(m.group(2))))
-            (verified_evidence if rows else unresolved).append(ref)
+            (resolved_evidence if rows else unresolved).append(ref)
         if unresolved and not operator_reported:
             raise ObjectiveError(
                 f"refused: evidence reference(s) {unresolved} do not resolve "
@@ -398,14 +404,19 @@ def advance_baseline(directory: Path, config: str,
     record = {
         "seq": (history[-1]["seq"] + 1) if history else 1,
         "config": config,
-        "evidence_refs": {"verified": verified_evidence,
+        "evidence_refs": {"resolved": resolved_evidence,
                           "external": external,
                           "unresolved": unresolved},
         "advancing_decision": (advancing if advancing is not None else {
             "investigation_dir": investigation,
             "close_ref": decision_ref,
             "resolution": "unresolved"}),
-        "adoption_status": ("verified" if advancing is not None
+        # Resolving the decision establishes decision IDENTITY — that
+        # the close exists and its preregistration binds this objective.
+        # It does NOT establish that the configuration was merged,
+        # deployed or otherwise adopted; actual adoption stays
+        # operator-reported unless separately evidenced.
+        "adoption_status": ("decision_resolved" if advancing is not None
                             else "operator_reported"),
         "note": note,
         "recorded_at": utc_now(),
@@ -534,9 +545,14 @@ def validate_binding(binding: dict, investigation_root: Path) -> dict:
 
 def workspace_claims(obj_dir: Path) -> list[dict]:
     """All knowledge claims in workspace ledgers, identity-qualified.
-    Uses the capture identity already recorded by the claim producer —
-    the content identity the LC consumer agrees on — never local entry
-    ids, which collide across investigations."""
+
+    Uses the capture identity already recorded by the claim producer,
+    qualified by the originating investigation: the producer's hash
+    includes source refs, which are investigation-local, so the bare
+    hash is only unique WITHIN one ledger. Cross-investigation
+    resolution always carries provenance; independently acquired
+    findings with identical content never merge silently (declaring
+    them the same finding is what the duplicate lifecycle is for)."""
     out = []
     for db in sorted(Path(obj_dir).rglob("ledger.db")):
         if db.parent.name != ".investigate":
@@ -554,6 +570,9 @@ def workspace_claims(obj_dir: Path) -> list[dict]:
                 "investigation_id": _investigation_identity(db, inv_dir.name),
                 "local_ref": f"knowledge_claim:{r['id']}",
                 "capture_identity": notes.get("capture_identity"),
+                "qualified_identity": (
+                    f"{inv_dir.name}:{notes['capture_identity']}"
+                    if notes.get("capture_identity") else None),
                 "version": notes.get("version"),
                 "retired_by": (notes.get("duplicate_of")
                                or notes.get("superseded_by")),
@@ -569,20 +588,24 @@ def _active_claims(claims: list[dict], before: str) -> tuple:
     Retirement follows the EXISTING ledger lifecycle semantics: claims
     marked duplicate_of / superseded_by are retired (preserved as audit
     evidence, excluded from active knowledge); among surviving claims
-    sharing a capture identity, the latest version is the active one and
-    earlier versions are retired by revision. Claims without a capture
+    sharing a capture identity WITHIN one investigation, the latest
+    version is active and earlier versions retire by revision. Across
+    investigations the identity is qualified — two investigations that
+    independently establish the same finding remain two findings with
+    distinct provenance; declaring them the same is the duplicate
+    lifecycle's job, not a hash collision's. Claims without a capture
     identity cannot be identified across investigations — they stay
-    visible but unidentified, never silently merged or counted as prior
-    findings for another investigation."""
+    visible but unidentified."""
     active, rev_retired, life_retired, unidentified = [], [], [], []
-    by_identity: dict[str, list[dict]] = {}
+    by_identity: dict[tuple, list[dict]] = {}
     for c in claims:
         if not c["capture_identity"]:
             unidentified.append(c)
         elif c.get("retired_by"):
             life_retired.append(c)
         elif (c["recorded_at"] or "") <= before:
-            by_identity.setdefault(c["capture_identity"], []).append(c)
+            by_identity.setdefault(
+                (c["investigation_id"], c["capture_identity"]), []).append(c)
     for ident, group in by_identity.items():
         group.sort(key=lambda c: (c["recorded_at"] or "",
                                   int(str(c["version"] or 0))))
@@ -603,25 +626,37 @@ def validate_prior_findings(investigation_root: Path,
     claims = workspace_claims(path.parent)
     now = utc_now()
     active, _rev, _life, _unident = _active_claims(claims, now)
-    known = {c["capture_identity"] for c in active}
-    versions = {c["capture_identity"]: str(c["version"]) for c in active}
+    by_qualified = {c["qualified_identity"]: c for c in active}
+    versions = {c["qualified_identity"]: str(c["version"]) for c in active}
     for ref in refs:
         m = _PRIOR_REF_RE.match(str(ref).strip())
         if not m:
+            if _PRIOR_BARE_RE.match(str(ref).strip()):
+                # the bare producer hash is only unique within one
+                # ledger; citing it cross-investigation is ambiguous
+                raise ObjectiveError(
+                    f"prior_findings entry {str(ref)[:20]}… is an "
+                    "unqualified capture identity: the same content hash "
+                    "can exist in several investigations with distinct "
+                    "provenance. Qualify it as "
+                    "<investigation-dir>:<identity> (:version to pin)",
+                    2)
             raise ObjectiveError(
-                f"prior_findings entries must be claim capture identities "
-                f"(32 hex, optional :version); got {ref!r}", 2)
-        ident, pinned = m.group(1), m.group(2)
-        if ident not in known:
+                f"prior_findings entries must be investigation-qualified "
+                f"claim identities (<investigation-dir>:<32-hex>, optional "
+                f":version); got {ref!r}", 2)
+        qualified = f"{m.group(1)}:{m.group(2)}"
+        if qualified not in by_qualified:
             raise ObjectiveError(
-                f"prior_findings references {ident[:12]}… which does not "
-                "resolve to an available workspace claim — consultation "
-                "must reference a finding that exists at decision time",
-                2)
-        if pinned and versions[ident] != pinned:
+                f"prior_findings references {qualified[:34]}… which does "
+                "not resolve to an available workspace claim — "
+                "consultation must reference a finding that exists at "
+                "decision time, with its provenance", 2)
+        if m.group(3) and versions[qualified] != m.group(3):
             raise ObjectiveError(
-                f"prior_findings pins {ident[:12]}… to version {pinned} "
-                f"but the available version is {versions[ident]}", 2)
+                f"prior_findings pins {qualified[:34]}… to version "
+                f"{m.group(3)} but the available version is "
+                f"{versions[qualified]}", 2)
 
 
 # ── the read-only report ──────────────────────────────────────────────────
@@ -713,40 +748,70 @@ def _observed_outcome(invs: list[dict], adopting_dir: str,
                       adopting_close_id: Optional[int],
                       baseline_seq: Optional[int],
                       after: Optional[str]) -> dict:
-    """Post-adoption observations count as outcome evidence ONLY with a
-    structured link naming the adopting decision (close:<id>) or the
-    baseline entry (baseline_ref) — a later timestamp alone establishes
-    nothing, and an unlinked observation never flips unknown→observed.
-    Observations may live in any bound investigation: the closing one
-    is closed, so follow-up measurement naturally happens later."""
-    attributed, unattributed = [], []
+    """Outcome attribution.
+
+    An observation is DECISION-LINKED only through a structured
+    reference naming this decision: the bare form `close:<id>` is local
+    to the adopting investigation (it must never match another
+    investigation's same-numbered close), and the workspace-qualified
+    form `<dir>:close:<id>` links from any investigation.
+
+    Without an adoption record, decision-linked observations are
+    reported separately — they speak to the decision, not to a
+    post-adoption outcome. With one, only observations recorded AFTER
+    adoption count as outcome evidence; a later timestamp alone, or an
+    unlinked observation, establishes nothing."""
+    decision_linked, unattributed, post_adoption = [], [], []
     for inv in invs:
         for ob in inv["observations"]:
             notes = ob["notes"]
-            if after and not (ob["created_at"] or "") > after:
-                continue
+            refs = notes.get("decision_refs") or []
             linked = False
             if adopting_close_id is not None:
-                refs = notes.get("decision_refs") or []
-                # same-investigation bare form, or the workspace-qualified
-                # form a later investigation uses to name this adoption
-                if f"close:{adopting_close_id}" in refs or \
-                        f"{adopting_dir}:close:{adopting_close_id}" in refs:
-                    linked = True
+                same_inv = inv["investigation_dir"] == adopting_dir
+                if same_inv and f"close:{adopting_close_id}" in refs:
+                    linked = True  # bare ref: valid only where it lives
+                if f"{adopting_dir}:close:{adopting_close_id}" in refs:
+                    linked = True  # qualified ref: valid from anywhere
             if baseline_seq is not None and \
                     str(notes.get("baseline_ref", "")) == str(baseline_seq):
                 linked = True
-            (attributed if linked else unattributed).append(
-                {"ref": f"observation:{ob['id']}",
-                 "in_investigation": inv["investigation_id"]})
-    if not attributed:
-        return {"status": "unknown",
-                "note": ("no observation is linked to this adoption; "
-                         "unknown is not negative"),
-                "subsequent_observations_unattributed": len(unattributed)}
-    return {"status": "observed",
-            "observations": attributed,
-            "subsequent_observations_unattributed": len(unattributed)}
+            if not linked:
+                if after and (ob["created_at"] or "") > after:
+                    unattributed.append(
+                        {"ref": f"observation:{ob['id']}",
+                         "in_investigation": inv["investigation_id"]})
+                continue
+            entry = {"ref": f"observation:{ob['id']}",
+                     "in_investigation": inv["investigation_id"]}
+            decision_linked.append(entry)
+            if after and (ob["created_at"] or "") > after:
+                post_adoption.append(entry)
+
+    out = {"subsequent_observations_unattributed": len(unattributed)}
+    if after is None:
+        # no adoption record: linked observations speak to the decision,
+        # not to an outcome of an adoption that is not recorded
+        out.update({
+            "status": "unknown",
+            "note": "no adoption recorded for this decision; linked "
+                    "observations are reported separately and unknown is "
+                    "not negative",
+            "decision_linked_observations": decision_linked,
+        })
+        return out
+    if not post_adoption:
+        out.update({
+            "status": "unknown",
+            "note": "no observation linked to this adoption; unknown is "
+                    "not negative",
+            "decision_linked_observations": decision_linked,
+        })
+        return out
+    out.update({"status": "observed",
+                "observations": post_adoption,
+                "decision_linked_observations": decision_linked})
+    return out
 
 
 def objective_report(root: Path) -> dict:
@@ -816,20 +881,29 @@ def objective_report(root: Path) -> dict:
     # the report itself, stamped explicitly.
     active, rev_retired, life_retired, unidentified = _active_claims(
         all_claims, utc_now())
-    identity_of = {c["capture_identity"]: c for c in all_claims
-                   if c["capture_identity"]}
+    by_qualified = {c["qualified_identity"]: c for c in all_claims
+                    if c["qualified_identity"]}
+    # bare capture identity -> claims carrying it, across investigations
+    # (more than one = independently acquired findings, NOT the same one)
+    by_bare: dict[str, list[dict]] = {}
+    for c in all_claims:
+        if c["capture_identity"]:
+            by_bare.setdefault(c["capture_identity"], []).append(c)
 
     for inv in invs:
         seen_consulted: set = set()
         for b in inv["bindings"]:
             for ref in b["prior_findings"]:
                 m = _PRIOR_REF_RE.match(str(ref).strip())
-                if not m or m.group(1) not in identity_of:
+                if not m:
                     continue  # validated at submit; skip defensively
-                c = identity_of[m.group(1)]
+                qualified = f"{m.group(1)}:{m.group(2)}"
+                c = by_qualified.get(qualified)
+                if c is None:
+                    continue
                 if c["investigation_id"] == inv["investigation_id"]:
                     continue  # only PRIOR findings count as reuse
-                key = (m.group(1), inv["investigation_id"])
+                key = (qualified, inv["investigation_id"])
                 if key in seen_consulted:
                     # an amended design re-citing the same finding is
                     # the same consultation event, not a second one —
@@ -837,7 +911,7 @@ def objective_report(root: Path) -> dict:
                     continue
                 seen_consulted.add(key)
                 consulted.append({
-                    "capture_identity": m.group(1),
+                    "claim": qualified,
                     "consulted_by": inv["investigation_id"],
                     "in_preregistration": b["prereg_id"]})
         for app in inv["applications"]:
@@ -848,18 +922,36 @@ def objective_report(root: Path) -> dict:
                 "applicability": app.get("applicability_assessment"),
             }
             resolved = None
+            ambiguity = None
             if ref.isdigit():
                 # local entry id: valid ONLY within this investigation
                 match = next((c for c in inv["claims"]
                               if c["local_ref"] == f"knowledge_claim:{int(ref)}"),
                              None)
-                resolved = (match or {}).get("capture_identity")
-            elif ref in identity_of:
-                resolved = ref
+                resolved = (match or {}).get("qualified_identity")
+            elif ref in by_qualified:
+                resolved = ref  # already investigation-qualified
+            elif ref in by_bare:
+                holders = by_bare[ref]
+                if len({h["investigation_id"] for h in holders}) == 1:
+                    # one holder: the bare hash points there — but only
+                    # within its own investigation is it unambiguous
+                    holder = holders[0]
+                    if holder["investigation_id"] == inv["investigation_id"]:
+                        resolved = holder["qualified_identity"]
+                    else:
+                        # cited cross-investigation without qualification:
+                        # resolvable today, one holder, provenance still
+                        # recoverable — resolve WITH the qualification
+                        resolved = holder["qualified_identity"]
+                else:
+                    ambiguity = (f"ambiguous: capture identity independently "
+                                 f"acquired in {len({h['investigation_id'] for h in holders})} "
+                                 f"investigations; provenance cannot be chosen")
             elif ref.startswith("lc_"):
-                resolved = None  # LC store identity: resolves at export time
+                ambiguity = "pending (LC store identity; no exported store scanned)"
             if resolved:
-                entry["capture_identity"] = resolved
+                entry["claim"] = resolved
                 applied_resolved.append(entry)
                 if app.get("action_influenced"):
                     reported_influence.append({
@@ -867,8 +959,7 @@ def objective_report(root: Path) -> dict:
                         "action_influenced": app.get("action_influenced"),
                         "basis": "actor-reported"})
             else:
-                entry["resolution"] = ("pending (LC store identity; "
-                                       "no exported store scanned)")
+                entry["resolution"] = ambiguity or "unresolved"
                 applied_unresolved.append(entry)
 
     reuse = {
@@ -876,20 +967,26 @@ def objective_report(root: Path) -> dict:
             "available": {
                 "as_of": utc_now(),
                 "count": len(active),
-                "claims": [{"capture_identity": c["capture_identity"],
+                "claims": [{"claim": c["qualified_identity"],
                             "version": c["version"],
                             "from_investigation": c["investigation_id"]}
                            for c in active],
                 "retired_by_revision": len(rev_retired),
                 "retired_by_lifecycle": len(life_retired),
                 "unidentified_local": len(unidentified),
-                "note": "active = identity-deduplicated claims with the "
+                "note": "active = investigation-qualified claims with the "
                         "ledger lifecycle respected (duplicates and "
                         "superseded findings retired, preserved as audit "
-                        "evidence); availability at a specific decision "
-                        "point is enforced when that decision cites a "
-                        "finding (prior_findings resolve against claims "
-                        "existing at submit time)",
+                        "evidence). Identities are qualified because the "
+                        "producer's capture hash covers investigation-"
+                        "local source refs: identical content acquired "
+                        "independently in two investigations stays two "
+                        "findings with distinct provenance — declaring "
+                        "them the same is the duplicate lifecycle's job. "
+                        "Availability at a specific decision point is "
+                        "enforced when that decision cites a finding "
+                        "(prior_findings resolve against claims existing "
+                        "at submit time)",
             },
             "consulted": consulted,
             "applied": applied_resolved,
@@ -897,9 +994,10 @@ def objective_report(root: Path) -> dict:
             "reported_influence": reported_influence,
             "demonstrated_impact": demonstrated_impact,
         },
-        "basis": ("capture identities recorded by the claim producer "
-                  "(ledger); LC lifecycle edges resolve through the "
-                  "registry at export time"),
+        "basis": ("investigation-qualified capture identities recorded by "
+                  "the claim producer (ledger); LC lifecycle edges and "
+                  "store aliases resolve through the registry at export "
+                  "time"),
         "note": "availability is not consultation is not application is "
                 "not reported influence is not demonstrated impact; each "
                 "level requires its own structured evidence",

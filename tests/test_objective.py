@@ -264,10 +264,10 @@ def test_advancement_requires_resolvable_exact_decision(workspace):
                                operator_reported=True)
     assert rec["adoption_status"] == "operator_reported"
     assert rec["advancing_decision"]["resolution"] == "unresolved"
-    # the verified path resolves the exact close and its prereg
+    # the resolved path (decision identity) resolves the exact close and its prereg
     rec = OBJ.advance_baseline(workspace, "config-C", "inv-1",
                                f"close:{close1['id']}")
-    assert rec["adoption_status"] == "verified"
+    assert rec["adoption_status"] == "decision_resolved"
     assert rec["advancing_decision"]["prereg_ref"] == "preregistration:1"
 
 
@@ -336,7 +336,7 @@ def test_acceptance_two_investigations_one_objective(workspace):
                  "--rationale", "measured effect is large and stable")
     adv = OBJ.advance_baseline(workspace, "config-B", "inv-1",
                                f"close:{close1['id']}", evidence=[ref1])
-    assert adv["adoption_status"] == "verified"
+    assert adv["adoption_status"] == "decision_resolved"
 
     # Investigation 2 against the SAME objective: consults inv-1's
     # finding through a structured reference, amends its design (binding
@@ -344,10 +344,10 @@ def test_acceptance_two_investigations_one_objective(workspace):
     inv2 = workspace / "inv-2"
     inv2.mkdir()
     cli(inv2, "init", "does the cached probe path hold under retry storms?")
-    out2 = submit_design(inv2, decide_doc(prior_findings=[identity]),
+    out2 = submit_design(inv2, decide_doc(prior_findings=[f"inv-1:{identity}"]),
                          objective="obj-test@1")
     binding2 = out2["objective_binding"]
-    doc = decide_doc(prior_findings=[identity],
+    doc = decide_doc(prior_findings=[f"inv-1:{identity}"],
                      critical_unknowns=["retry behavior"])
     doc["_objective_binding"] = binding2  # amendment carries the binding
     submit_design(inv2, doc, amendment="narrow the ladder to retry storms")
@@ -403,10 +403,10 @@ def test_acceptance_two_investigations_one_objective(workspace):
     assert set(by_dir) == {"inv-1", "inv-2"}
     assert len(report["bindings"]) == 3, "inv-1 x1 + inv-2 original+amended"
 
-    # adoption attributed exactly, verified
+    # adoption attributed exactly, decision-resolved
     d1 = by_dir["inv-1"]
     assert d1["actual_adoption"]["config"] == "config-B"
-    assert d1["actual_adoption"]["adoption_status"] == "verified"
+    assert d1["actual_adoption"]["adoption_status"] == "decision_resolved"
 
     # the linked observation counts as outcome evidence; the unrelated
     # one stays unattributed
@@ -416,6 +416,12 @@ def test_acceptance_two_investigations_one_objective(workspace):
         {"ref": f"observation:{linked['entry']}",
          "in_investigation": by_dir["inv-2"]["investigation_id"]}]
     assert outcome["subsequent_observations_unattributed"] >= 1
+
+    # a decision with no adoption record keeps decision-linked
+    # observations SEPARATE from outcome evidence — unknown either way
+    d2_outcome = by_dir["inv-2"]["observed_outcome"]
+    assert d2_outcome["status"] == "unknown"
+    assert d2_outcome["decision_linked_observations"] == []
 
     # decisions made under v1 remain reconstructible after revision
     assert d1["objective_version"] == 1
@@ -427,10 +433,10 @@ def test_acceptance_two_investigations_one_objective(workspace):
     levels = report["knowledge_reuse"]["levels"]
     inv2_id = by_dir["inv-2"]["investigation_id"]
     assert levels["consulted"] == [
-        {"capture_identity": identity, "consulted_by": inv2_id,
+        {"claim": f"inv-1:{identity}", "consulted_by": inv2_id,
          "in_preregistration": 1}]
     assert len(levels["applied"]) == 1
-    assert levels["applied"][0]["capture_identity"] == identity
+    assert levels["applied"][0]["claim"] == f"inv-1:{identity}"
     assert len(levels["reported_influence"]) == 1
     assert levels["reported_influence"][0]["basis"] == "actor-reported"
     assert levels["demonstrated_impact"] == [], \
@@ -445,6 +451,72 @@ def test_acceptance_two_investigations_one_objective(workspace):
     with pytest.raises(OBJ.ObjectiveError, match="no-op"):
         OBJ.advance_baseline(workspace, "config-B", "inv-2",
                              f"close:{close2['id']}")
+
+
+def test_independent_acquisitions_stay_distinct(workspace):
+    """The producer's capture hash covers investigation-LOCAL source
+    refs, so two investigations independently establishing identical
+    content (each citing its own observation:2) receive the same bare
+    hash despite distinct provenance. The report must keep them as two
+    findings, refuse to resolve cross-investigation references by the
+    bare hash alone, and never attribute one to the other."""
+    create_objective(workspace)
+    identities = []
+    for name in ("inv-1", "inv-2"):
+        inv = workspace / name
+        inv.mkdir()
+        cli(inv, "init", "q?")
+        full_lifecycle(inv, decide_doc(), "obj-test@1")
+        ref = measure(inv, 42, "probe_latency_ms")
+        # same statement, same shape of local source ref (observation:2
+        # in both ledgers), same scope fields -> same bare capture hash
+        cli(inv, "claim", "caching halves probe latency at stable hit-rate",
+            "--type", "scoped_finding", "--sources", ref,
+            "--scope", "this stack", "--applicability", "same path",
+            "--exclusions", "cold cache")
+        identities.append(next(c["capture_identity"] for c
+                               in OBJ.workspace_claims(workspace)
+                               if c["investigation_dir"] == name))
+    assert identities[0] == identities[1], \
+        "fixture premise: identical content + same-shaped local refs collide"
+
+    report = OBJ.objective_report(workspace)
+    available = report["knowledge_reuse"]["levels"]["available"]
+    # TWO findings with distinct provenance, not one merged claim
+    assert available["count"] == 2
+    assert len({c["from_investigation"]
+                for c in available["claims"]}) == 2
+    assert all(c["claim"].startswith(("inv-1:", "inv-2:"))
+               for c in available["claims"]), \
+        "available claims are investigation-qualified"
+
+    # consultation by the bare hash refuses with qualification guidance
+    inv3 = workspace / "inv-3"
+    inv3.mkdir()
+    cli(inv3, "init", "q?")
+    r = submit_raw(inv3, decide_doc(prior_findings=[identities[0]]),
+                   objective="obj-test@1")
+    assert r.returncode != 0 and "unqualified" in r.stderr
+    # qualified consultation resolves the INTENDED acquisition only
+    out = submit_design(inv3,
+                        decide_doc(prior_findings=[f"inv-1:{identities[0]}"]),
+                        objective="obj-test@1")
+    assert out["objective_binding"]["version"] == 1
+
+    # an application citing the bare hash cross-investigation cannot
+    # pick a provenance: it stays unresolved as ambiguous
+    decision = cli(inv3, "decide-apply", "apply it")
+    cli(inv3, "apply", "--claim", identities[0], "--decision", decision["id"],
+        "--applicability", "applicable", "--rationale", "r",
+        "--influenced", "i", "--revalidation", "x")
+    report = OBJ.objective_report(workspace)
+    levels = report["knowledge_reuse"]["levels"]
+    assert levels["applied"] == []
+    assert levels["applied_unresolved"] and "ambiguous" in \
+        levels["applied_unresolved"][0]["resolution"]
+    # the qualified consultation is the only reuse event counted
+    assert len(levels["consulted"]) == 1
+    assert levels["consulted"][0]["claim"] == f"inv-1:{identities[0]}"
 
 
 def test_duplicate_capture_retired_from_availability(workspace):
@@ -492,7 +564,14 @@ def test_unresolvable_prior_findings_refuse_at_submit(workspace):
     inv = workspace / "inv-1"
     inv.mkdir()
     cli(inv, "init", "q?")
+    # bare capture identity: ambiguous across investigations, refused
     r = submit_raw(inv, decide_doc(prior_findings=["0" * 32]),
+                   objective="obj-test@1")
+    assert r.returncode != 0
+    assert "unqualified" in r.stderr
+    assert "Traceback" not in r.stderr
+    # qualified but pointing at nothing that exists
+    r = submit_raw(inv, decide_doc(prior_findings=[f"inv-9:{'0' * 32}"]),
                    objective="obj-test@1")
     assert r.returncode != 0
     assert "does not resolve" in r.stderr
