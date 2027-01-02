@@ -84,9 +84,10 @@ jobs:
           import json,sys
           r=json.load(sys.stdin)
           assert r["objective"]["objective_id"]=="obj-smoke", r["objective"]
-          assert len(r["decisions"])==1, r["decisions"]
-          d=r["decisions"][0]
-          assert d["observed_outcome"]["status"]=="unknown", d
+          assert r["decisions"]==[], "no close yet: a bound design is a binding, not a decision"
+          assert len(r["bindings"])==1, r["bindings"]
+          assert r["knowledge_reuse"]["levels"]["available"]["count"]==0
+          assert r["comparative_fitness"]["status"]=="unimplemented", r["comparative_fitness"]
           print("objective create + bind + report: OK")'
           BINDING=$(/tmp/clean/bin/investigate challenge --render-prompt | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["review_binding"]))')
           python3 - "$BINDING" <<'EOF'

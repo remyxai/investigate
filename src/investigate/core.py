@@ -530,6 +530,19 @@ def decide_submit(doc: dict, actor: Optional[str] = None,
             # always names an exact immutable version of the objective.
             from . import objective as OBJ
             doc["_objective_binding"] = OBJ.binding_for(led.root, objective_ref)
+        elif doc.get("_objective_binding"):
+            # An amendment (or hand-authored design) carrying a prior
+            # binding: validate it through the same authoritative path
+            # instead of trusting whatever the document says.
+            from . import objective as OBJ
+            OBJ.validate_binding(doc["_objective_binding"], led.root)
+        if doc.get("prior_findings"):
+            # Structured consultation references: claim capture
+            # identities, resolvable against available workspace claims
+            # at submit time. Unresolvable refs are refused here rather
+            # than silently counting (or not counting) in a later report.
+            from . import objective as OBJ
+            OBJ.validate_prior_findings(led.root, doc["prior_findings"])
         try:
             P.validate_prereg(doc)
         except P.PreregError as e:
@@ -541,7 +554,9 @@ def decide_submit(doc: dict, actor: Optional[str] = None,
                "design_binding": prereg_binding(led.prereg_get(pid)),
                "digest_algorithm": DESIGN_DIGEST_RECIPE,
                "note": "validate + challenge, then lock the design"}
-        if objective_ref:
+        if doc.get("_objective_binding"):
+            # echoed both when freshly bound (--objective) and when an
+            # amendment carried a validated binding forward
             out["objective_binding"] = doc["_objective_binding"]
         return out
     finally:
@@ -2362,12 +2377,18 @@ def record_observation(measured_property: str, value, conditions: str,
                        established_scope: Optional[str] = None,
                        intervention_ref: Optional[str] = None,
                        supersedes: Optional[int] = None,
+                       decision_refs: Optional[list] = None,
                        root=None) -> dict:
     """Record an explicit measurement with its scope and provenance.
 
     intervention_ref is required (the LC contract requires it): the
     execution that produced this measurement must be recorded first.
     Validates at capture time.
+
+    decision_refs names the recorded DECISIONS this measurement speaks
+    to (close:<id> entries) — the structured link that lets a later
+    report attribute a post-adoption observation to the adoption it
+    measures, instead of guessing from timestamps.
 
     supersedes records a CORRECTION: the new observation replaces the
     mis-captured entry ``supersedes``. The original row is preserved with
@@ -2410,6 +2431,47 @@ def record_observation(measured_property: str, value, conditions: str,
             meta["established_scope"] = established_scope
         if intervention_ref:
             meta["intervention_ref"] = intervention_ref
+        if decision_refs:
+            validated_refs = []
+            # decision refs may cross investigations: a post-adoption
+            # observation usually happens in a LATER investigation than
+            # the adoption it measures. Cross-investigation refs are
+            # workspace-qualified (<investigation-dir>:close:<id>) so a
+            # bare local id can never be misread as another
+            # investigation's decision with the same number.
+            from .objective import find_objective
+            ws = find_objective(led.root)
+            ws = ws.parent if ws else led.root.parent
+            for dref in decision_refs:
+                target_dir, _, local = dref.partition(":close:")
+                if local:
+                    db_path = ws / target_dir / ".investigate" / "ledger.db"
+                    try:
+                        tdb = sqlite3.connect(
+                            f"file:{db_path}?mode=ro", uri=True)
+                        row = tdb.execute(
+                            "select kind from entries where id=?",
+                            (int(local),)).fetchone()
+                        tdb.close()
+                    except (sqlite3.Error, ValueError):
+                        row = None
+                    ok = row is not None and row[0] == "close"
+                else:
+                    kind, _, num = dref.partition(":")
+                    try:
+                        did = int(num)
+                    except ValueError:
+                        did = -1
+                    entry = led.entry_get(did) if did > 0 else None
+                    ok = (kind == "close" and entry is not None
+                          and entry["kind"] == "close")
+                if not ok:
+                    raise InvestigateError(
+                        f"decision_ref must be close:<id> in this ledger or "
+                        f"<investigation-dir>:close:<id> in this workspace; "
+                        f"got {dref!r}", 2)
+                validated_refs.append(dref)
+            meta["decision_refs"] = validated_refs
         affected_claims: list[dict] = []
         if supersedes is not None:
             prior = led.entry_get(supersedes)

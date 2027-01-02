@@ -89,8 +89,9 @@ def cmd_objective(args) -> int:
                 args.note or ""))
         elif args.action == "advance-baseline":
             _print_json(OBJ.advance_baseline(
-                root, args.config, args.evidence or [],
-                args.decision, args.note or ""))
+                root, args.config, args.investigation, args.decision,
+                evidence=args.evidence, note=args.note or "",
+                operator_reported=bool(args.operator_reported)))
         elif args.action == "opportunity":
             if args.set_status:
                 _print_json(OBJ.set_opportunity_status(
@@ -1207,7 +1208,8 @@ def cmd_observe(args) -> int:
             provenance=args.provenance or "directly_observed",
             established_scope=args.scope,
             intervention_ref=args.intervention_ref,
-            supersedes=args.supersedes)
+            supersedes=args.supersedes,
+            decision_refs=args.decision_ref)
     except InvestigateError as e:
         print(e, file=sys.stderr)
         return e.code
@@ -1427,14 +1429,25 @@ def main() -> int:
                         "overlay for revise)")
     s.add_argument("--note", default="",
                    help="revision note (revise) or context (advance-baseline)")
-    s.add_argument("--config", help="new preferred baseline configuration "
-                                    "(advance-baseline)")
+    s.add_argument("--config",
+                   help="new preferred baseline configuration "
+                        "(advance-baseline)")
+    s.add_argument("--investigation",
+                   help="investigation directory under this workspace whose "
+                        "decision advances the baseline (advance-baseline)")
     s.add_argument("--evidence", action="append", default=None,
                    help="evidence reference supporting the advancement "
-                        "(repeatable)")
-    s.add_argument("--decision", default=None,
-                   help="decision reference that advances the baseline "
-                        "(investigation id or close:<id>)")
+                        "(repeatable; ledger-entry refs like observation:4 "
+                        "must resolve in --investigation's ledger)")
+    s.add_argument("--decision", default=None, metavar="CLOSE_REF",
+                   help="the advancing decision as close:<id> in "
+                        "--investigation's ledger (advance-baseline)")
+    s.add_argument("--operator-reported", dest="operator_reported",
+                   action="store_true",
+                   help="record the adoption explicitly as unverified when "
+                        "the referenced decision or evidence does not "
+                        "resolve — the report keeps operator-reported "
+                        "adoption distinct from verified adoption")
     s.add_argument("--hypothesis",
                    help="what the opportunity would establish (opportunity)")
     s.add_argument("--discriminator",
@@ -1657,6 +1670,12 @@ def main() -> int:
                    help="what this measurement actually establishes")
     s.add_argument("--intervention-ref", dest="intervention_ref", default=None,
                    help="the execution that produced it (direct_execution:N)")
+    s.add_argument("--decision-ref", dest="decision_ref", action="append",
+                   default=None,
+                   help="recorded decision this measurement speaks to "
+                        "(close:<id>; repeatable) — the structured link "
+                        "that attributes a post-adoption observation to "
+                        "the adoption it measures")
     s.add_argument("--supersedes", type=int, default=None,
                    help="ENTRY_ID of the mis-captured observation this "
                         "corrects; the original is preserved with a "

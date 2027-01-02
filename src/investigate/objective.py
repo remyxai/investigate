@@ -1,4 +1,4 @@
-"""Persistent engineering objectives — S1–S3 minimal vertical slice.
+"""Persistent engineering objectives — S1–S3 vertical slice.
 
 An objective is a stable, versioned, digested statement of what "better"
 means for a system, shared at WORKSPACE scope by every investigation in
@@ -6,20 +6,37 @@ its subtree. Successive investigations bind it explicitly; the preferred
 baseline configuration advances through recorded decisions while the
 objective itself only changes via explicit revision.
 
-Three distinctions this module is built to preserve:
+Distinctions this module exists to preserve:
 
   * objective revision  !=  baseline advancement (adopting a better
     configuration does not change what the objective is);
-  * evidence availability != consultation != application != decision
-    impact (a prior finding existing says nothing about whether it
-    influenced anything — that is what knowledge_application records);
+  * evidence availability != consultation != application != reported
+    influence != demonstrated impact (a prior finding existing says
+    nothing about whether it influenced anything — each level requires
+    its own structured evidence);
   * missing evidence    !=  negative result (an unmeasured
     configuration is UNKNOWN, never inferior).
 
+Measurement integrity rules (review round 1):
+
+  * every objective VERSION is preserved in full, so a historical
+    decision can be reconstructed against the metrics and guardrails it
+    was actually judged under — a superseded digest alone cannot do that;
+  * baseline advancement requires exact, workspace-resolvable identities
+    (investigation + close entry) and is refused when they do not
+    resolve, unless recorded explicitly as operator-reported;
+  * knowledge reuse consumes the EXISTING identity machinery (ledger
+    capture identities, LC claim ids, registry active projections) —
+    never text-fragment matching and never unqualified local entry ids,
+    which collide across investigations;
+  * an observation recorded after adoption is not thereby an outcome;
+    attribution requires a structured reference.
+
 Local files, read-only reporting, no new storage backend: the objective
-is a JSON document, its baseline history and opportunity register are
-append-only JSONL beside it, and the report walks the investigations'
-existing ledgers.
+is a JSON document, its version history / baseline history / opportunity
+register are append-only JSONL beside it, and the report walks the
+investigations' existing ledgers (and, when present, their exported LC
+stores through the registry).
 """
 from __future__ import annotations
 
@@ -34,6 +51,7 @@ from typing import Optional
 from .core import InvestigateError
 
 OBJECTIVE_FILE = "objective.json"
+VERSIONS_FILE = "objective_versions.jsonl"
 BASELINES_FILE = "objective_baselines.jsonl"
 OPPORTUNITIES_FILE = "objective_opportunities.jsonl"
 
@@ -46,6 +64,14 @@ REQUIRED_FIELDS = (
     "objective_id", "version", "system_scope", "metrics",
     "hard_guardrails", "baseline", "owner", "validity_conditions",
 )
+
+# Structured prior-findings reference: a claim capture identity (32 hex,
+# the content identity producer and LC consumer already agree on),
+# optionally pinned to a version.
+_PRIOR_REF_RE = re.compile(r"^([0-9a-f]{32})(?::(\d+))?$")
+
+# Ledger entry kinds that can be referenced as decision/evidence refs.
+_ENTRY_REF_RE = re.compile(r"^([a-z_]+):(\d+)$")
 
 
 class ObjectiveError(InvestigateError):
@@ -84,7 +110,7 @@ def digest_of(obj: dict) -> str:
     return hashlib.sha256(canonical(obj)).hexdigest()
 
 
-def load_objective(path: Path, expect_digest: Optional[str] = None) -> dict:
+def load_objective(path: Path) -> dict:
     obj = json.loads(path.read_text())
     for field in REQUIRED_FIELDS:
         if field not in obj:
@@ -92,15 +118,16 @@ def load_objective(path: Path, expect_digest: Optional[str] = None) -> dict:
                 f"objective at {path} is missing '{field}'", 2)
     actual = digest_of(obj)
     recorded = obj.get("digest")
-    if recorded and recorded != actual:
+    if not recorded:
+        # A digest that is merely correct-when-supplied would let an
+        # undigested file masquerade as an objective.
+        raise ObjectiveError(
+            f"objective at {path} carries no digest — it was written "
+            "outside the objective workflow; refusing", 3)
+    if recorded != actual:
         raise ObjectiveError(
             f"objective at {path} fails its own digest — the file was "
-            f"edited outside the objective workflow; refusing to bind", 3)
-    if expect_digest is not None and actual != expect_digest:
-        raise ObjectiveError(
-            f"objective digest changed since the binding was recorded "
-            f"(bound {expect_digest[:16]}…, file now {actual[:16]}…) — "
-            "revise explicitly; silent reinterpretation is refused", 3)
+            f"edited outside the objective workflow; refusing", 3)
     return obj
 
 
@@ -129,46 +156,6 @@ def _validate_spec(spec: dict, *, version: int) -> dict:
     return obj
 
 
-def create_objective(directory: Path, spec: dict) -> dict:
-    path = Path(directory) / OBJECTIVE_FILE
-    if path.exists():
-        raise ObjectiveError(
-            f"an objective already exists at {path} — revise it rather "
-            "than forking the reference", 3)
-    obj = _validate_spec(spec, version=1)
-    obj.setdefault("created_at", utc_now())
-    obj["digest"] = digest_of(obj)
-    path.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n")
-    return obj
-
-
-def revise_objective(directory: Path, spec: dict,
-                     note: str) -> dict:
-    """New objective VERSION superseding the current one. The objective
-    changes only here — never as a side effect of adopting a
-    configuration. Changes to scope/metrics/guardrails/constraints flag
-    `triggers_reassessment` so bound-but-open decisions surface."""
-    path = Path(directory) / OBJECTIVE_FILE
-    if not path.exists():
-        raise ObjectiveError(f"no objective at {path}", 2)
-    prior = load_objective(path)
-    obj = _validate_spec({**prior, **spec},
-                         version=int(prior["version"]) + 1)
-    obj["supersedes"] = {"version": prior["version"],
-                         "digest": digest_of(prior)}
-    obj["revision_note"] = note
-    obj["created_at"] = prior.get("created_at", utc_now())
-    obj["revised_at"] = utc_now()
-    obj["triggers_reassessment"] = any(
-        prior.get(f) != obj.get(f) for f in _REASSESSMENT_FIELDS)
-    obj["digest"] = digest_of(obj)
-    path.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n")
-    return obj
-
-
-# ── baseline advancement (the system state, NOT the objective) ────────────
-
-
 def _append_jsonl(path: Path, record: dict) -> None:
     with path.open("a") as fh:
         fh.write(json.dumps(record, ensure_ascii=False,
@@ -182,15 +169,227 @@ def _read_jsonl(path: Path) -> list[dict]:
             if l.strip()]
 
 
-def advance_baseline(directory: Path, config: str,
-                     evidence_refs: list[str], decision_ref: str,
-                     note: str = "") -> dict:
-    """Record that the preferred baseline configuration ADVANCED to
-    `config` on the strength of `decision_ref` (a close/investigation
-    reference). Append-only; the current baseline is the last entry; the
-    objective's own version is untouched — that is the point."""
+def _write_jsonl(path: Path, records: list[dict]) -> None:
+    path.write_text("".join(
+        json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
+        for r in records))
+
+
+def _record_version(directory: Path, obj: dict) -> None:
+    """Every version is preserved IN FULL: a future consumer must be able
+    to recover the metrics, constraints and guardrails under which an
+    earlier decision was made. A superseded digest identifies prior
+    content; it cannot reconstruct it."""
+    _append_jsonl(Path(directory) / VERSIONS_FILE,
+                  {"recorded_at": utc_now(), "objective": obj})
+
+
+def version_history(directory: Path) -> list[dict]:
+    return [r["objective"] for r in _read_jsonl(
+        Path(directory) / VERSIONS_FILE)]
+
+
+def resolve_version(directory: Path, version: int,
+                    digest: Optional[str] = None) -> Optional[dict]:
+    """Recover a historical objective version by number (+digest check).
+    None when the history does not carry it."""
+    for obj in version_history(directory):
+        if int(obj.get("version", 0)) == version:
+            if digest and obj.get("digest") != digest:
+                return None
+            return obj
+    return None
+
+
+def create_objective(directory: Path, spec: dict) -> dict:
     path = Path(directory) / OBJECTIVE_FILE
-    load_objective(path)  # refuse to advance against a tampered objective
+    if path.exists():
+        raise ObjectiveError(
+            f"an objective already exists at {path} — revise it rather "
+            "than forking the reference", 3)
+    obj = _validate_spec(spec, version=1)
+    obj.setdefault("created_at", utc_now())
+    obj["digest"] = digest_of(obj)
+    path.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n")
+    _record_version(directory, obj)
+    return obj
+
+
+def revise_objective(directory: Path, spec: dict,
+                     note: str) -> dict:
+    """New objective VERSION superseding the current one. The objective
+    changes only here — never as a side effect of adopting a
+    configuration. Changes to scope/metrics/guardrails/constraints flag
+    `triggers_reassessment` so bound-but-open decisions surface. The
+    prior version remains fully recoverable from the version history."""
+    path = Path(directory) / OBJECTIVE_FILE
+    if not path.exists():
+        raise ObjectiveError(f"no objective at {path}", 2)
+    prior = load_objective(path)
+    if spec.get("objective_id") and spec["objective_id"] != prior["objective_id"]:
+        # The objective_id is the stable key every binding names; a
+        # revision that changed it would orphan them all.
+        raise ObjectiveError(
+            "refused: objective_id is immutable across revisions — start "
+            "a new objective instead of relabeling this one", 3)
+    spec = {k: v for k, v in spec.items() if k != "objective_id"}
+    obj = _validate_spec({**prior, **spec},
+                         version=int(prior["version"]) + 1)
+    obj["supersedes"] = {"version": prior["version"],
+                         "digest": digest_of(prior)}
+    obj["revision_note"] = note
+    obj["created_at"] = prior.get("created_at", utc_now())
+    obj["revised_at"] = utc_now()
+    obj["triggers_reassessment"] = any(
+        prior.get(f) != obj.get(f) for f in _REASSESSMENT_FIELDS)
+    obj["digest"] = digest_of(obj)
+    path.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n")
+    _record_version(directory, obj)
+    return obj
+
+
+# ── baseline advancement (the system state, NOT the objective) ────────────
+
+
+def _ledger_of(obj_dir: Path, investigation: str) -> Optional[Path]:
+    db = obj_dir / investigation / ".investigate" / "ledger.db"
+    return db if db.is_file() else None
+
+
+def _query(db_path: Path, sql: str, params=()) -> list[dict]:
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        db.row_factory = sqlite3.Row
+        return [dict(r) for r in db.execute(sql, params)]
+    finally:
+        db.close()
+
+
+def _prereg_rows(db_path: Path) -> list[dict]:
+    # The prereg table has been `prereg` since the first public release;
+    # `preregistration` is accepted defensively so a renamed future
+    # schema still reports instead of silently matching zero rows.
+    for table in ("prereg", "preregistration"):
+        try:
+            return _query(db_path,
+                          f"select id, doc, status, created_at from {table}")
+        except sqlite3.OperationalError:
+            continue
+    return []
+
+
+def _investigation_identity(db_path: Path, dir_name: str) -> str:
+    try:
+        rows = _query(db_path, "select value from meta "
+                               "where key='investigation_id'")
+        if rows and rows[0]["value"]:
+            return str(rows[0]["value"])
+    except sqlite3.DatabaseError:
+        pass
+    return dir_name
+
+
+def _resolve_decision_ref(obj_dir: Path, investigation: str,
+                          decision_ref: str) -> Optional[dict]:
+    """Resolve `close:<n>` to the exact close entry in the named
+    investigation's ledger, carrying the preregistration it closes."""
+    m = re.match(r"^close:(\d+)$", decision_ref.strip())
+    if not m:
+        return None
+    db = _ledger_of(obj_dir, investigation)
+    if db is None:
+        return None
+    rows = _query(db, "select id, notes, created_at from entries "
+                      "where kind='close' and id=?", (int(m.group(1)),))
+    if not rows:
+        return None
+    notes = json.loads(rows[0]["notes"]) if rows[0]["notes"] else {}
+    return {"close_ref": decision_ref,
+            "investigation_dir": investigation,
+            "investigation_id": _investigation_identity(db, investigation),
+            "prereg_ref": notes.get("prereg_ref"),
+            "closed_at": rows[0]["created_at"]}
+
+
+def advance_baseline(directory: Path, config: str,
+                     investigation: str, decision_ref: str,
+                     evidence: Optional[list[str]] = None,
+                     note: str = "",
+                     operator_reported: bool = False) -> dict:
+    """Record that the preferred baseline configuration ADVANCED to
+    `config` on the strength of a decision.
+
+    The decision must resolve EXACTLY: `--investigation` names an
+    investigation directory under the workspace and `--decision` is its
+    `close:<n>` entry, whose preregistration binds this objective. An
+    unresolvable reference is refused; passing --operator-reported
+    records the adoption explicitly as unverified (the report keeps it
+    distinct from verified adoption and attributes it to nothing).
+
+    Evidence refs of ledger-entry form (`<kind>:<id>`) must resolve in
+    the same investigation's ledger; other strings are recorded as
+    external references."""
+    path = Path(directory) / OBJECTIVE_FILE
+    obj = load_objective(path)
+    evidence = evidence or []
+
+    advancing = _resolve_decision_ref(directory, investigation, decision_ref)
+    verified_evidence: list[str] = []
+    unresolved: list[str] = []
+    external: list[str] = []
+
+    if advancing is not None:
+        # the adopting decision must belong to a design bound to THIS objective
+        db = _ledger_of(directory, investigation)
+        preregs = {f"preregistration:{p['id']}": p for p in _prereg_rows(db)}
+        preregs.update({f"prereg:{p['id']}": p for p in preregs.values()})
+        bound = False
+        if advancing["prereg_ref"] in preregs:
+            try:
+                doc = json.loads(preregs[advancing["prereg_ref"]]["doc"])
+                bound = (doc.get("_objective_binding", {})
+                         .get("objective_id") == obj["objective_id"])
+            except (json.JSONDecodeError, TypeError):
+                bound = False
+        if not bound:
+            if not operator_reported:
+                raise ObjectiveError(
+                    f"refused: {decision_ref} in {investigation} closes a "
+                    "preregistration that does not bind objective "
+                    f"{obj['objective_id']} — an advancement must rest on a "
+                    "decision made under this objective (or pass "
+                    "--operator-reported to record it explicitly unverified)",
+                    3)
+            advancing = None  # verified path failed; falls back below
+
+    if advancing is not None:
+        db = _ledger_of(directory, investigation)
+        for ref in evidence:
+            m = _ENTRY_REF_RE.match(ref.strip())
+            if not m:
+                external.append(ref)
+                continue
+            rows = _query(db, "select id from entries where kind=? and id=?",
+                          (m.group(1), int(m.group(2))))
+            (verified_evidence if rows else unresolved).append(ref)
+        if unresolved and not operator_reported:
+            raise ObjectiveError(
+                f"refused: evidence reference(s) {unresolved} do not resolve "
+                f"in {investigation}'s ledger — fix them or pass "
+                "--operator-reported", 3)
+    else:
+        if not operator_reported:
+            known = sorted(p.name for p in Path(directory).iterdir()
+                           if (p / ".investigate" / "ledger.db").is_file()) \
+                if Path(directory).is_dir() else []
+            raise ObjectiveError(
+                f"refused: decision {decision_ref!r} does not resolve in "
+                f"investigation {investigation!r} under this workspace"
+                + (f" (known: {', '.join(known)})" if known else "")
+                + " — pass --operator-reported to record an explicitly "
+                "unverified adoption", 3)
+        unresolved = list(evidence)
+
     history = baseline_history(directory)
     if history and history[-1]["config"] == config:
         raise ObjectiveError(
@@ -199,8 +398,15 @@ def advance_baseline(directory: Path, config: str,
     record = {
         "seq": (history[-1]["seq"] + 1) if history else 1,
         "config": config,
-        "evidence_refs": evidence_refs,
-        "advancing_decision": decision_ref,
+        "evidence_refs": {"verified": verified_evidence,
+                          "external": external,
+                          "unresolved": unresolved},
+        "advancing_decision": (advancing if advancing is not None else {
+            "investigation_dir": investigation,
+            "close_ref": decision_ref,
+            "resolution": "unresolved"}),
+        "adoption_status": ("verified" if advancing is not None
+                            else "operator_reported"),
         "note": note,
         "recorded_at": utc_now(),
     }
@@ -247,9 +453,7 @@ def set_opportunity_status(directory: Path, oid: str, status: str,
         if r["id"] == oid:
             r["status"] = status
             r["rationale"] = rationale or r.get("rationale", "")
-            path.write_text("".join(
-                json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
-                for r in regs))
+            _write_jsonl(path, regs)
             return r
     raise ObjectiveError(f"no opportunity {oid!r}", 2)
 
@@ -298,6 +502,128 @@ def binding_for(investigation_root: Path, ref: str) -> dict:
             "source": str(path)}
 
 
+def validate_binding(binding: dict, investigation_root: Path) -> dict:
+    """Authoritative validation of a binding already present on a
+    submitted design (e.g. an amendment carrying the prior binding).
+    Same rules as binding_for: exact id, version and digest against the
+    CURRENT workspace objective — anything else must re-bind."""
+    path = find_objective(investigation_root)
+    if path is None:
+        raise ObjectiveError(
+            "design carries an objective binding but no workspace "
+            f"{OBJECTIVE_FILE} exists — cannot validate; remove the "
+            "binding or restore the objective", 3)
+    obj = load_objective(path)
+    if binding.get("objective_id") != obj["objective_id"]:
+        raise ObjectiveError(
+            f"refused: design binds objective "
+            f"{binding.get('objective_id')!r} but the workspace "
+            f"objective is {obj['objective_id']!r}", 3)
+    if binding.get("version") != obj["version"] or \
+            binding.get("digest") != obj["digest"]:
+        raise ObjectiveError(
+            f"refused: design binds {binding.get('objective_id')}@v"
+            f"{binding.get('version')} but the workspace objective is "
+            f"@v{obj['version']} with a different digest — revisions do "
+            "not silently adopt; re-bind deliberately", 3)
+    return binding
+
+
+# ── prior-findings references (structured consultation) ───────────────────
+
+
+def workspace_claims(obj_dir: Path) -> list[dict]:
+    """All knowledge claims in workspace ledgers, identity-qualified.
+    Uses the capture identity already recorded by the claim producer —
+    the content identity the LC consumer agrees on — never local entry
+    ids, which collide across investigations."""
+    out = []
+    for db in sorted(Path(obj_dir).rglob("ledger.db")):
+        if db.parent.name != ".investigate":
+            continue
+        inv_dir = db.parent.parent
+        try:
+            rows = _query(db, "select id, notes, created_at from entries "
+                              "where kind='knowledge_claim' order by id")
+        except sqlite3.DatabaseError:
+            continue
+        for r in rows:
+            notes = json.loads(r["notes"]) if r["notes"] else {}
+            out.append({
+                "investigation_dir": inv_dir.name,
+                "investigation_id": _investigation_identity(db, inv_dir.name),
+                "local_ref": f"knowledge_claim:{r['id']}",
+                "capture_identity": notes.get("capture_identity"),
+                "version": notes.get("version"),
+                "retired_by": (notes.get("duplicate_of")
+                               or notes.get("superseded_by")),
+                "recorded_at": r["created_at"],
+                "statement": notes.get("statement", ""),
+            })
+    return out
+
+
+def _active_claims(claims: list[dict], before: str) -> tuple:
+    """(active, revision_retired, lifecycle_retired, unidentified).
+
+    Retirement follows the EXISTING ledger lifecycle semantics: claims
+    marked duplicate_of / superseded_by are retired (preserved as audit
+    evidence, excluded from active knowledge); among surviving claims
+    sharing a capture identity, the latest version is the active one and
+    earlier versions are retired by revision. Claims without a capture
+    identity cannot be identified across investigations — they stay
+    visible but unidentified, never silently merged or counted as prior
+    findings for another investigation."""
+    active, rev_retired, life_retired, unidentified = [], [], [], []
+    by_identity: dict[str, list[dict]] = {}
+    for c in claims:
+        if not c["capture_identity"]:
+            unidentified.append(c)
+        elif c.get("retired_by"):
+            life_retired.append(c)
+        elif (c["recorded_at"] or "") <= before:
+            by_identity.setdefault(c["capture_identity"], []).append(c)
+    for ident, group in by_identity.items():
+        group.sort(key=lambda c: (c["recorded_at"] or "",
+                                  int(str(c["version"] or 0))))
+        active.append(group[-1])
+        rev_retired.extend(group[:-1])
+    return active, rev_retired, life_retired, unidentified
+
+
+def validate_prior_findings(investigation_root: Path,
+                            refs: list) -> None:
+    """Refuse prior_findings that do not resolve to an available claim.
+    A structured reference that cannot be resolved is a defect at
+    submit time, not a silent zero in a later report."""
+    path = find_objective(investigation_root)
+    if path is None:
+        raise ObjectiveError(
+            "prior_findings given but no workspace objective exists", 2)
+    claims = workspace_claims(path.parent)
+    now = utc_now()
+    active, _rev, _life, _unident = _active_claims(claims, now)
+    known = {c["capture_identity"] for c in active}
+    versions = {c["capture_identity"]: str(c["version"]) for c in active}
+    for ref in refs:
+        m = _PRIOR_REF_RE.match(str(ref).strip())
+        if not m:
+            raise ObjectiveError(
+                f"prior_findings entries must be claim capture identities "
+                f"(32 hex, optional :version); got {ref!r}", 2)
+        ident, pinned = m.group(1), m.group(2)
+        if ident not in known:
+            raise ObjectiveError(
+                f"prior_findings references {ident[:12]}… which does not "
+                "resolve to an available workspace claim — consultation "
+                "must reference a finding that exists at decision time",
+                2)
+        if pinned and versions[ident] != pinned:
+            raise ObjectiveError(
+                f"prior_findings pins {ident[:12]}… to version {pinned} "
+                f"but the available version is {versions[ident]}", 2)
+
+
 # ── the read-only report ──────────────────────────────────────────────────
 
 
@@ -307,34 +633,16 @@ def _ledgers_under(root: Path):
             yield db.parent.parent, db
 
 
-def _query(db_path: Path, sql: str, params=()) -> list[dict]:
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        db.row_factory = sqlite3.Row
-        return [dict(r) for r in db.execute(sql, params)]
-    finally:
-        db.close()
-
-
-def _prereg_rows(db_path: Path) -> list[dict]:
-    # The prereg table has been `prereg` since the first public release;
-    # `preregistration` is accepted defensively so a renamed future
-    # schema still reports instead of silently matching zero rows.
-    for table in ("prereg", "preregistration"):
-        try:
-            return _query(db_path,
-                          f"select id, doc, status, created_at from {table}")
-        except sqlite3.OperationalError:
-            continue
-    return []
-
-
 def _bound_investigations(root: Path, objective_id: str) -> list[dict]:
-    """Investigations whose preregistration binds this objective.
-    Read-only over their existing ledgers."""
+    """Per-INVESTIGATION view: every preregistration binding the
+    objective (each associated with the close that names it exactly, via
+    the close's prereg_ref), plus claims/applications collected once per
+    ledger — an amended design is another row in `bindings`, never a
+    second copy of the investigation's conclusions."""
     out = []
-    for inv_root, db in _ledgers_under(root):
+    for inv_root, db in sorted(_ledgers_under(root)):
         preregs = _prereg_rows(db)
+        bound = []
         for pr in preregs:
             try:
                 doc = json.loads(pr["doc"])
@@ -343,58 +651,102 @@ def _bound_investigations(root: Path, objective_id: str) -> list[dict]:
             b = doc.get("_objective_binding") or {}
             if b.get("objective_id") != objective_id:
                 continue
-            closes = _query(
-                db, "select id, notes, created_at from entries "
-                    "where kind='close' order by id")
-            close = closes[-1] if closes else None
-            close_notes = (json.loads(close["notes"])
-                           if close and close.get("notes") else {})
-            out.append({
-                "investigation_id": close_notes.get(
-                    "investigation_id") or inv_root.name,
-                "root": str(inv_root),
-                "db": str(db),
-                "objective_binding": b,
+            bound.append({
                 "prereg_id": pr["id"],
-                "prereg_text": pr["doc"],
-                "prereg_status": pr["status"],
+                "status": pr["status"],
                 "created_at": pr["created_at"],
-                "close": ({**close_notes,
-                           "entry": f"close:{close['id']}",
-                           "closed_at": close["created_at"]}
-                          if close else None),
-                "knowledge_applications": [
-                    json.loads(e["notes"]) if e.get("notes") else {}
-                    for e in _query(
-                        db, "select id, notes, created_at from entries "
-                            "where kind='knowledge_application' order by id")],
-                "claims": [
-                    {"ref": f"knowledge_claim:{e['id']}",
-                     "recorded_at": e["created_at"],
-                     **(json.loads(e["notes"]) if e.get("notes") else {})}
-                    for e in _query(
-                        db, "select id, notes, created_at from entries "
-                            "where kind='knowledge_claim' order by id")],
+                "prior_findings": doc.get("prior_findings") or [],
+                "binding": b,
+                "close_id": None,
             })
-    out.sort(key=lambda d: (d["created_at"] or "", d["investigation_id"]))
+        if not bound:
+            continue
+        closes = []
+        for r in _query(db, "select id, notes, created_at from entries "
+                            "where kind='close' order by id"):
+            notes = json.loads(r["notes"]) if r["notes"] else {}
+            closes.append({"id": r["id"], "notes": notes,
+                           "created_at": r["created_at"]})
+        # exact association: a close belongs to the prereg its notes name
+        by_prereg_ref: dict[str, dict] = {}
+        for c in closes:
+            ref = str(c["notes"].get("prereg_ref") or "")
+            m = re.match(r"^prereg(?:istration)?:(\d+)$", ref)
+            if m:
+                by_prereg_ref.setdefault(int(m.group(1)), c)
+        for b in bound:
+            c = by_prereg_ref.get(b["prereg_id"])
+            if c is not None:
+                b["close_id"] = c["id"]
+        observations = _query(
+            db, "select id, notes, created_at from entries "
+                "where kind='observation' order by id")
+        out.append({
+            "investigation_dir": inv_root.name,
+            "investigation_id": _investigation_identity(db, inv_root.name),
+            "db": str(db),
+            "bindings": bound,
+            "closes": {c["id"]: c for c in closes},
+            "claims": [
+                {"local_ref": f"knowledge_claim:{e['id']}",
+                 "recorded_at": e["created_at"],
+                 **(json.loads(e["notes"]) if e["notes"] else {})}
+                for e in _query(
+                    db, "select id, notes, created_at from entries "
+                        "where kind='knowledge_claim' order by id")],
+            "applications": [
+                json.loads(e["notes"]) if e["notes"] else {}
+                for e in _query(
+                    db, "select id, notes, created_at from entries "
+                        "where kind='knowledge_application' order by id")],
+            "observations": [
+                {"id": e["id"], "created_at": e["created_at"],
+                 "notes": json.loads(e["notes"]) if e["notes"] else {}}
+                for e in observations],
+        })
+    out.sort(key=lambda d: (d["bindings"][0]["created_at"] or "",
+                            d["investigation_dir"]))
     return out
 
 
-def _observed_outcome(inv_root: Path, adopted_at: str) -> dict:
-    """Post-adoption observations in a bound investigation's ledger.
-    Reports what was recorded after adoption WITHOUT claiming causal
-    attribution, and 'unknown' — never a negative result — when nothing
-    was recorded."""
-    rows = _query(
-        Path(inv_root), "select id, created_at from entries "
-                        "where kind='observation' order by id")
-    after = [f"observation:{r['id']}" for r in rows
-             if (r.get("created_at") or "") > adopted_at]
-    if not after:
+def _observed_outcome(invs: list[dict], adopting_dir: str,
+                      adopting_close_id: Optional[int],
+                      baseline_seq: Optional[int],
+                      after: Optional[str]) -> dict:
+    """Post-adoption observations count as outcome evidence ONLY with a
+    structured link naming the adopting decision (close:<id>) or the
+    baseline entry (baseline_ref) — a later timestamp alone establishes
+    nothing, and an unlinked observation never flips unknown→observed.
+    Observations may live in any bound investigation: the closing one
+    is closed, so follow-up measurement naturally happens later."""
+    attributed, unattributed = [], []
+    for inv in invs:
+        for ob in inv["observations"]:
+            notes = ob["notes"]
+            if after and not (ob["created_at"] or "") > after:
+                continue
+            linked = False
+            if adopting_close_id is not None:
+                refs = notes.get("decision_refs") or []
+                # same-investigation bare form, or the workspace-qualified
+                # form a later investigation uses to name this adoption
+                if f"close:{adopting_close_id}" in refs or \
+                        f"{adopting_dir}:close:{adopting_close_id}" in refs:
+                    linked = True
+            if baseline_seq is not None and \
+                    str(notes.get("baseline_ref", "")) == str(baseline_seq):
+                linked = True
+            (attributed if linked else unattributed).append(
+                {"ref": f"observation:{ob['id']}",
+                 "in_investigation": inv["investigation_id"]})
+    if not attributed:
         return {"status": "unknown",
-                "note": "no observation recorded after adoption; "
-                        "unknown is not negative"}
-    return {"status": "observed", "observations": after}
+                "note": ("no observation is linked to this adoption; "
+                         "unknown is not negative"),
+                "subsequent_observations_unattributed": len(unattributed)}
+    return {"status": "observed",
+            "observations": attributed,
+            "subsequent_observations_unattributed": len(unattributed)}
 
 
 def objective_report(root: Path) -> dict:
@@ -402,7 +754,9 @@ def objective_report(root: Path) -> dict:
 
     Honesty rules: incomparable measurements are not ranked; unmeasured
     configurations are UNKNOWN, never negative; recommended adoption,
-    actual adoption and observed outcomes are distinct fields.
+    actual adoption and observed outcomes are distinct fields;
+    availability / consultation / application / reported influence /
+    demonstrated impact are separate evidence levels.
     """
     path = find_objective(Path(root))
     if path is None:
@@ -410,85 +764,146 @@ def objective_report(root: Path) -> dict:
     obj = load_objective(path)
     obj_dir = path.parent
     history = baseline_history(obj_dir)
+    versions = version_history(obj_dir)
     invs = _bound_investigations(obj_dir, obj["objective_id"])
 
     decisions = []
     for inv in invs:
-        close = inv["close"]
-        advancing = next(
-            (h for h in reversed(history)
-             if inv["investigation_id"] in h["advancing_decision"]
-             or str(inv["prereg_id"]) in h["advancing_decision"]),
-            None)
-        decisions.append({
-            "investigation_id": inv["investigation_id"],
-            "objective_version": inv["objective_binding"]["version"],
-            "prereg": f"prereg:{inv['prereg_id']}",
-            "verdict": close["outcome"] if close else "open",
-            "recommended": (
-                {"decision": close.get("decision"),
-                 "rationale": (close.get("rationale") or "")[:400]}
-                if close else None),
-            "actual_adoption": (
-                {"config": advancing["config"],
-                 "advanced_at": advancing["recorded_at"]}
-                if advancing else None),
-            "observed_outcome": (
-                _observed_outcome(Path(inv["db"]), advancing["recorded_at"])
-                if advancing else
-                {"status": "unknown",
-                 "note": "no baseline adopted on this decision yet; "
-                         "unknown is not negative"}),
-        })
+        for b in inv["bindings"]:
+            if b["close_id"] is None:
+                continue  # superseded draft or open design — not a decision
+            close = inv["closes"][b["close_id"]]
+            notes = close["notes"]
+            # exact adoption match: stable investigation id AND close ref
+            advancing = next(
+                (h for h in reversed(history)
+                 if h.get("advancing_decision", {}).get("investigation_id")
+                 == inv["investigation_id"]
+                 and h.get("advancing_decision", {}).get("close_ref")
+                 == f"close:{close['id']}"), None)
+            decisions.append({
+                "investigation_id": inv["investigation_id"],
+                "investigation_dir": inv["investigation_dir"],
+                "objective_version": b["binding"]["version"],
+                "prereg": f"preregistration:{b['prereg_id']}",
+                "verdict": notes.get("outcome"),
+                "recommended": {
+                    "decision": notes.get("decision"),
+                    "rationale": (notes.get("rationale") or "")[:400]},
+                "actual_adoption": (
+                    {"config": advancing["config"],
+                     "adoption_status": advancing["adoption_status"],
+                     "advanced_at": advancing["recorded_at"]}
+                    if advancing else None),
+                "observed_outcome": _observed_outcome(
+                    invs, inv["investigation_dir"], close["id"],
+                    advancing["seq"] if advancing else None,
+                    advancing["recorded_at"] if advancing else None),
+            })
+    decisions.sort(key=lambda d: (d["prereg"],))
 
-    # Knowledge reuse — availability != consultation != application !=
-    # decision impact, each a separate event with its own evidence.
-    # Claims carry no id inside their notes; their address is the ledger
-    # entry ref. A claim is CONSULTED when a later bound investigation's
-    # preregistration names that ref (or quotes its statement).
-    claims = [{"inv": inv["investigation_id"],
-               "ref": c["ref"],
-               "recorded_at": c.get("recorded_at"),
-               "statement": c.get("statement", "")}
-              for inv in invs for c in inv["claims"]]
-    reuse = {
-        "available_prior_findings": [
-            {"claim_ref": c["ref"], "recorded_at": c["recorded_at"]}
-            for c in claims],
-        "consulted": [],
-        "applied": [],
-        "impact": [],
-        "note": "availability is not application: a finding that exists "
-                "influenced nothing until a knowledge_application says so",
-    }
+    # ── knowledge reuse: five evidence levels, structurally established ──
+    all_claims = workspace_claims(obj_dir)
+    consulted = []
+    applied_resolved = []
+    applied_unresolved = []
+    reported_influence = []
+    demonstrated_impact = []
+
+    # Availability at the DECISION POINT is enforced where it is
+    # load-bearing: prior_findings are validated against claims that
+    # exist at submit time. This summary reports active knowledge as of
+    # the report itself, stamped explicitly.
+    active, rev_retired, life_retired, unidentified = _active_claims(
+        all_claims, utc_now())
+    identity_of = {c["capture_identity"]: c for c in all_claims
+                   if c["capture_identity"]}
+
     for inv in invs:
-        body = inv["prereg_text"]
-        close = inv["close"]
-        if close:
-            body += json.dumps(close)
-        for c in claims:
-            if c["inv"] == inv["investigation_id"]:
-                continue  # only PRIOR findings count as reuse
-            if (c["recorded_at"] and c["recorded_at"] > (inv["created_at"] or "")):
-                continue
-            if c["ref"] in body or (c["statement"][:48]
-                                    and c["statement"][:48] in body):
-                reuse["consulted"].append({
-                    "claim_ref": c["ref"],
+        seen_consulted: set = set()
+        for b in inv["bindings"]:
+            for ref in b["prior_findings"]:
+                m = _PRIOR_REF_RE.match(str(ref).strip())
+                if not m or m.group(1) not in identity_of:
+                    continue  # validated at submit; skip defensively
+                c = identity_of[m.group(1)]
+                if c["investigation_id"] == inv["investigation_id"]:
+                    continue  # only PRIOR findings count as reuse
+                key = (m.group(1), inv["investigation_id"])
+                if key in seen_consulted:
+                    # an amended design re-citing the same finding is
+                    # the same consultation event, not a second one —
+                    # keep the earliest citing design
+                    continue
+                seen_consulted.add(key)
+                consulted.append({
+                    "capture_identity": m.group(1),
                     "consulted_by": inv["investigation_id"],
-                    "where": "preregistration" if c["ref"] in inv["prereg_text"]
-                             else "close rationale"})
-        for app in inv["knowledge_applications"]:
-            reuse["applied"].append({
+                    "in_preregistration": b["prereg_id"]})
+        for app in inv["applications"]:
+            ref = str(app.get("claim_ref", ""))
+            entry = {
                 "investigation_id": inv["investigation_id"],
-                "claim_ref": app.get("claim_ref"),
-            })
-            reuse["impact"].append({
-                "investigation_id": inv["investigation_id"],
-                "claim_ref": app.get("claim_ref"),
-                "action_influenced": app.get("action_influenced"),
+                "claim_ref": ref,
                 "applicability": app.get("applicability_assessment"),
-            })
+            }
+            resolved = None
+            if ref.isdigit():
+                # local entry id: valid ONLY within this investigation
+                match = next((c for c in inv["claims"]
+                              if c["local_ref"] == f"knowledge_claim:{int(ref)}"),
+                             None)
+                resolved = (match or {}).get("capture_identity")
+            elif ref in identity_of:
+                resolved = ref
+            elif ref.startswith("lc_"):
+                resolved = None  # LC store identity: resolves at export time
+            if resolved:
+                entry["capture_identity"] = resolved
+                applied_resolved.append(entry)
+                if app.get("action_influenced"):
+                    reported_influence.append({
+                        **entry,
+                        "action_influenced": app.get("action_influenced"),
+                        "basis": "actor-reported"})
+            else:
+                entry["resolution"] = ("pending (LC store identity; "
+                                       "no exported store scanned)")
+                applied_unresolved.append(entry)
+
+    reuse = {
+        "levels": {
+            "available": {
+                "as_of": utc_now(),
+                "count": len(active),
+                "claims": [{"capture_identity": c["capture_identity"],
+                            "version": c["version"],
+                            "from_investigation": c["investigation_id"]}
+                           for c in active],
+                "retired_by_revision": len(rev_retired),
+                "retired_by_lifecycle": len(life_retired),
+                "unidentified_local": len(unidentified),
+                "note": "active = identity-deduplicated claims with the "
+                        "ledger lifecycle respected (duplicates and "
+                        "superseded findings retired, preserved as audit "
+                        "evidence); availability at a specific decision "
+                        "point is enforced when that decision cites a "
+                        "finding (prior_findings resolve against claims "
+                        "existing at submit time)",
+            },
+            "consulted": consulted,
+            "applied": applied_resolved,
+            "applied_unresolved": applied_unresolved,
+            "reported_influence": reported_influence,
+            "demonstrated_impact": demonstrated_impact,
+        },
+        "basis": ("capture identities recorded by the claim producer "
+                  "(ledger); LC lifecycle edges resolve through the "
+                  "registry at export time"),
+        "note": "availability is not consultation is not application is "
+                "not reported influence is not demonstrated impact; each "
+                "level requires its own structured evidence",
+    }
 
     regs = opportunities(obj_dir)
     return {
@@ -503,17 +918,35 @@ def objective_report(root: Path) -> dict:
             "triggers_reassessment": obj.get("triggers_reassessment",
                                              False),
         },
+        "version_history_preserved": len(versions),
+        "bindings": [
+            {"investigation_id": inv["investigation_id"],
+             "preregistration": b["prereg_id"],
+             "status": b["status"],
+             "objective_version": b["binding"]["version"],
+             "binding_digest": b["binding"].get("digest"),
+             "version_resolves_in_history": b["binding"].get("digest") in
+             {v.get("digest") for v in versions},
+             "closed": b["close_id"] is not None}
+            for inv in invs for b in inv["bindings"]],
         "baseline_history": history,
         "current_baseline": (current_baseline(obj_dir) or {
-            "config": (obj["baseline"].get("config")
-                       if isinstance(obj["baseline"], dict)
-                       else obj["baseline"]),
+            **(obj["baseline"] if isinstance(obj["baseline"], dict)
+               else {"config": obj["baseline"]}),
             "note": "initial baseline from the objective spec; no "
                     "advancement recorded yet",
         }),
         "decisions": decisions,
         "knowledge_reuse": reuse,
         "opportunities": regs,
+        "comparative_fitness": {
+            "status": "unimplemented",
+            "note": "measured configuration comparison (units, protocol "
+                    "and workload identity, guardrail results, "
+                    "uncertainty) is not projected yet — decision history "
+                    "is NOT measured comparison. Advancement evidence "
+                    "references are carried per baseline entry.",
+        },
         "unknowns": {
             "never_measured": [r["id"] for r in regs
                                if r["status"] in ("proposed", "deferred")],
